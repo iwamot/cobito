@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from cobito._events_logic import (
+    build_reply_from_post,
+    determine_thread_ts_to_reply,
+    is_post_from_bot,
+)
 from cobito._files import fetch_files
 from cobito._files_logic import (
     CONVERSE_FORMATS,
@@ -29,6 +34,7 @@ from cobito._thread_logic import (
     is_bot_reply,
     pick_display_name,
 )
+from cobito._threads import get_replies, is_addressed_to_bot
 from cobito._tools import PLAN_TITLE, ToolUse, tool_chunks
 
 try:
@@ -50,16 +56,21 @@ __all__ = [
     "WaitingReaction",
     "__version__",
     "apply_history_cut",
+    "build_reply_from_post",
     "build_reply_text",
     "close_open_streams",
     "collect_user_ids",
     "compact_to_payload_budget",
+    "determine_thread_ts_to_reply",
     "drop_older_turns",
     "fetch_display_names",
     "fetch_files",
     "file_payload_bytes",
+    "get_replies",
     "history_cut_metadata",
+    "is_addressed_to_bot",
     "is_bot_reply",
+    "is_post_from_bot",
     "note_after_reply",
     "parse_file_input_modalities",
     "pick_display_name",
