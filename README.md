@@ -5,7 +5,7 @@
 
 Turn a Slack thread into a conversation for your AI agent, and stream the agent's reply back into the thread.
 
-cobito is the Slack side of an agent bot, kept apart from how the bot calls its model or agent. It streams a reply of any length with Slack's chat streaming, shows tool calls as tasks in the reply, marks the post being worked on, and makes a conversation smaller when the agent cannot take it.
+cobito is the Slack side of an agent bot, kept apart from how the bot calls its model or agent. It streams a reply of any length with Slack's chat streaming, shows tool calls as tasks in the reply, marks the post being worked on, reads the files people attach, and makes a conversation smaller when the agent cannot take it.
 
 ## Install
 
@@ -55,6 +55,33 @@ finally:
 
 Both calls are best-effort: without the `reactions:write` scope the post goes unmarked.
 
+### Reading files from the thread
+
+`select_files` picks the files people attached to the thread, newest first, within what Amazon Bedrock Converse takes in one request: 20 images, 5 documents, and 1 video, each under a size limit (`MAX_BYTES_BY_MODALITY`). Nothing is selected without the `files:read` scope. `fetch_files` downloads them, retrying what a retry can clear, and hands each one base64-encoded to a function that shapes it for your model.
+
+```python
+from cobito import fetch_files, parse_file_input_modalities, select_files
+
+allowed = parse_file_input_modalities("image,document")  # e.g. from FILE_INPUT_MODALITIES
+
+selections = select_files(
+    replies,
+    bot_user_id=bot_user_id,
+    bot_scopes=authorize_result.bot_scopes,
+    allowed_modalities=allowed,
+)
+files = await fetch_files(
+    selections,
+    bot_token=bot_token,
+    build=lambda selection, data_base64: {
+        "format": selection.format,
+        "data": data_base64,
+    },
+)
+```
+
+`files` maps each Slack file ID to what `build` returned. A selection's `format` is a key of `CONVERSE_FORMATS`, and its `modality` is `image`, `document`, or `video`.
+
 ### Resending a conversation that is too long
 
 When the agent fails before sending anything back, the conversation may have been more than its model takes. Send it once more as it was, then drop the oldest turns with `drop_older_turns`, a tenth on the first try and twice as many on each try after. The newest turn is always kept, and a turn keeps a question together with the bot's replies to it.
@@ -98,6 +125,10 @@ while True:
 | `ToolUse`, `tool_chunks(completed=, started=, error=)` | The chunks that show a tool call starting and finishing |
 | `PLAN_TITLE` | The heading over the tool calls |
 | `WaitingReaction`, `WAITING_REACTION` | The reaction on the post being worked on |
+| `select_files(replies, bot_user_id=, bot_scopes=, allowed_modalities=)` | Pick the files to download from a thread |
+| `fetch_files(selections, bot_token=, build=)` | Download the picked files and shape each one |
+| `parse_file_input_modalities(value)` | Read a comma-separated list of modalities |
+| `FileToFetch`, `Modality`, `CONVERSE_FORMATS`, `MAX_SLOTS_BY_MODALITY`, `MAX_BYTES_BY_MODALITY` | The selection and its limits |
 | `history_cut_metadata(oldest_ts, event_type=)` | The message metadata recording where a conversation was cut |
 | `apply_history_cut(replies, bot_user_id=, event_type=)` | Keep the replies from the last recorded cut |
 | `drop_older_turns(replies, bot_user_id=, attempt=)` | Drop the oldest turns for one try |
