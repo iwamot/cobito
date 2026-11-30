@@ -21,6 +21,8 @@ classifiers = [
 dependencies = [
     # slack-sdk's async client (AsyncWebClient) runs on aiohttp.
     "aiohttp>=3.14.5",
+    # Reads each reply as the Markdown it shows.
+    "slack-as-markdown>=0.1.0",
     "slack-sdk>=3.48.0",
 ]
 

@@ -12,10 +12,17 @@ from cobito._files_logic import (
     parse_file_input_modalities,
     select_files,
 )
+from cobito._names import fetch_display_names
 from cobito._reaction import WAITING_REACTION, WaitingReaction
 from cobito._resend import apply_history_cut, drop_older_turns, history_cut_metadata
 from cobito._stream import RotatingChatStream, close_open_streams
 from cobito._stream_logic import note_after_reply
+from cobito._thread_logic import (
+    build_reply_text,
+    collect_user_ids,
+    is_bot_reply,
+    pick_display_name,
+)
 from cobito._tools import PLAN_TITLE, ToolUse, tool_chunks
 
 try:
@@ -36,12 +43,17 @@ __all__ = [
     "WaitingReaction",
     "__version__",
     "apply_history_cut",
+    "build_reply_text",
     "close_open_streams",
+    "collect_user_ids",
     "drop_older_turns",
+    "fetch_display_names",
     "fetch_files",
     "history_cut_metadata",
+    "is_bot_reply",
     "note_after_reply",
     "parse_file_input_modalities",
+    "pick_display_name",
     "select_files",
     "tool_chunks",
 ]

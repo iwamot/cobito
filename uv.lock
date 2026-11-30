@@ -184,6 +184,7 @@ name = "cobito"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
+    { name = "slack-as-markdown" },
     { name = "slack-sdk" },
 ]
 
@@ -197,6 +198,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.5" },
+    { name = "slack-as-markdown", specifier = ">=0.1.0" },
     { name = "slack-sdk", specifier = ">=3.48.0" },
 ]
 
@@ -762,6 +764,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/b1/51/a849f96e117386044471c8ec2bd6cfebacda285da9525c9106aeb28da671/pytest_cov-7.1.0.tar.gz", hash = "sha256:30674f2b5f6351aa09702a9c8c364f6a01c27aae0c1366ae8016160d1efc56b2", size = 55592, upload-time = "2026-03-21T20:11:16.284Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9d/7a/d968e294073affff457b041c2be9868a40c1c71f4a35fcc1e45e5493067b/pytest_cov-7.1.0-py3-none-any.whl", hash = "sha256:a0461110b7865f9a271aa1b51e516c9a95de9d696734a2f71e3e78f46e1d4678", size = 22876, upload-time = "2026-03-21T20:11:14.438Z" },
+]
+
+[[package]]
+name = "slack-as-markdown"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a4/7b/28c10695af58b946babfefa50278966ffb4447889f8e08dc97f213bf69d4/slack_as_markdown-0.1.0.tar.gz", hash = "sha256:fd272d03916eff13f82838846f9eab72c1119e8cc8ea4c4850bb1f6661246db7", size = 35426, upload-time = "2026-11-28T13:23:17.83Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d5/fc/3c83351e191d0720e1c63c1588844df3613d44906999d3477660dc36f613/slack_as_markdown-0.1.0-py3-none-any.whl", hash = "sha256:610890e5d8dab3c5cbf1dc0e8394c81f3ad55e4bb48365ddc6c799559730b595", size = 16587, upload-time = "2026-11-28T13:23:16.607Z" },
 ]
 
 [[package]]
