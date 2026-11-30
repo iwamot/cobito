@@ -1,0 +1,118 @@
+from __future__ import annotations
+
+from copy import deepcopy
+
+import pytest
+
+from cobito._events_logic import (
+    build_reply_from_post,
+    determine_thread_ts_to_reply,
+    is_post_from_bot,
+    is_post_in_dm,
+    is_post_mentioned,
+)
+
+
+@pytest.mark.parametrize(
+    "payload, expected",
+    [
+        ({"bot_id": "B123456"}, True),
+        ({"bot_id": ""}, True),
+        ({"bot_id": None}, False),
+        ({}, False),
+    ],
+)
+def test_is_post_from_bot(payload, expected):
+    result = is_post_from_bot(payload)
+
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    "payload, expected",
+    [
+        ({"channel_type": "im"}, True),
+        ({"channel_type": "channel"}, False),
+        ({"channel_type": None}, False),
+        ({}, False),
+    ],
+)
+def test_is_post_in_dm(payload, expected):
+    result = is_post_in_dm(payload)
+
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    "bot_user_id, post, expected",
+    [
+        ("U12345", {"text": "Hello <@U12345>"}, True),
+        ("U12345", {"text": "No mention here"}, False),
+        ("U12345", {"text": ""}, False),
+        ("U12345", {}, False),
+        ("U12345", None, False),
+        (None, {"text": "Hello <@U12345>"}, False),
+    ],
+)
+def test_is_post_mentioned(bot_user_id, post, expected):
+    result = is_post_mentioned(bot_user_id, post)
+
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    "payload, expected",
+    [
+        (
+            {"thread_ts": "123.456", "ts": "999.999", "channel_type": "channel"},
+            "123.456",
+        ),
+        ({"ts": "789.789", "channel_type": "channel"}, "789.789"),
+        (
+            {"thread_ts": "123.456", "ts": "999.999", "channel_type": "im"},
+            "123.456",
+        ),
+        # A DM post outside a thread starts a new conversation under its own
+        # timestamp (one thread = one conversation, in channels and DMs alike).
+        ({"ts": "789.789", "channel_type": "im"}, "789.789"),
+    ],
+)
+def test_determine_thread_ts_to_reply(payload, expected):
+    result = determine_thread_ts_to_reply(payload)
+
+    assert result == expected
+
+
+def test_a_post_outside_a_thread_becomes_the_reply_that_opens_it():
+    payload = {
+        "type": "message",
+        "ts": "1.1",
+        "text": "<@UBOT> hi",
+        "blocks": [{"type": "rich_text", "elements": []}],
+        "attachments": [{"text": "forwarded"}],
+        "files": [{"id": "F1"}],
+        "bot_id": None,
+        "channel_type": "channel",
+    }
+    original = deepcopy(payload)
+
+    assert build_reply_from_post(payload, "U0AAA") == {
+        "text": "<@UBOT> hi",
+        "blocks": [{"type": "rich_text", "elements": []}],
+        "attachments": [{"text": "forwarded"}],
+        "user": "U0AAA",
+        "bot_id": None,
+        "files": [{"id": "F1"}],
+    }
+    assert payload == original
+
+
+def test_what_a_post_leaves_out_reads_as_none():
+    assert build_reply_from_post({"text": "hi"}, "U0AAA") == {
+        "text": "hi",
+        "blocks": None,
+        "attachments": None,
+        "user": "U0AAA",
+        "bot_id": None,
+        "files": None,
+    }
