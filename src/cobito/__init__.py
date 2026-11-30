@@ -17,7 +17,7 @@ from cobito._files_logic import (
     parse_file_input_modalities,
     select_files,
 )
-from cobito._names import fetch_display_names
+from cobito._names import DisplayNames
 from cobito._payload_logic import (
     MAX_PAYLOAD_BYTES,
     compact_to_payload_budget,
@@ -39,7 +39,7 @@ from cobito._thread_logic import (
     is_bot_reply,
     pick_display_name,
 )
-from cobito._threads import get_replies, is_addressed_to_bot
+from cobito._threads import ParentMentions, get_replies, is_addressed_to_bot
 from cobito._tools import PLAN_TITLE, ToolUse, tool_chunks
 
 try:
@@ -55,8 +55,10 @@ __all__ = [
     "PLAN_TITLE",
     "WAITING_REACTION",
     "Arrival",
+    "DisplayNames",
     "FileToFetch",
     "Modality",
+    "ParentMentions",
     "RotatingChatStream",
     "ToolUse",
     "WaitingReaction",
@@ -69,7 +71,6 @@ __all__ = [
     "compact_to_payload_budget",
     "determine_thread_ts_to_reply",
     "drop_older_turns",
-    "fetch_display_names",
     "fetch_files",
     "file_payload_bytes",
     "get_replies",

@@ -11,13 +11,57 @@ from cobito._events_logic import (
     is_post_mentioned,
 )
 
-# Whether each thread's parent post mentions the bot, by (channel, thread).
-# Without this, every reply in every thread the bot can see would cost a
-# conversations.history call. A parent edited after the first check can
-# leave a stale entry; accepted, since edits to thread parents are rare and
-# the cache only spans the process. Oldest entries fall out first.
-_PARENT_MENTION_CACHE_MAX_SIZE = 1000
-_parent_mention_cache: dict[tuple[str, str], bool] = {}
+
+class ParentMentions:
+    """Whether each thread's parent post mentions the bot, as found so far.
+
+    Without this, every reply in every thread the bot can see would cost a
+    conversations.history call. A parent edited after the first check can
+    leave a stale entry; accepted, since edits to thread parents are rare
+    and it lasts only as long as the caller keeps it — typically one per
+    bot, made at startup. The oldest entries fall out once it is full.
+    """
+
+    def __init__(self, max_size: int = 1000) -> None:
+        """
+        Start with nothing found.
+
+        Args:
+            max_size (int): How many threads to remember at most.
+        """
+        self._max_size = max_size
+        self._mentioned: dict[tuple[str, str], bool] = {}
+
+    def get(self, channel_id: str, thread_ts: str) -> bool | None:
+        """
+        Give what was found for a thread, if anything was.
+
+        Args:
+            channel_id (str): The thread's channel.
+            thread_ts (str): The thread's timestamp.
+
+        Returns:
+            bool | None: Whether its parent mentions the bot, or None when
+                the thread has not been checked.
+        """
+        return self._mentioned.get((channel_id, thread_ts))
+
+    def remember(self, channel_id: str, thread_ts: str, mentioned: bool) -> None:
+        """
+        Keep what was found for a thread, making room if it is full.
+
+        Args:
+            channel_id (str): The thread's channel.
+            thread_ts (str): The thread's timestamp.
+            mentioned (bool): Whether its parent mentions the bot.
+
+        Returns:
+            None
+        """
+        key = (channel_id, thread_ts)
+        if key not in self._mentioned and len(self._mentioned) >= self._max_size:
+            del self._mentioned[next(iter(self._mentioned))]
+        self._mentioned[key] = mentioned
 
 
 async def is_addressed_to_bot(
@@ -26,6 +70,7 @@ async def is_addressed_to_bot(
     *,
     channel_id: str,
     bot_user_id: str | None,
+    parent_mentions: ParentMentions,
 ) -> bool:
     """
     Tell whether a post is meant for the bot.
@@ -38,6 +83,8 @@ async def is_addressed_to_bot(
         payload (dict): The Slack post payload.
         channel_id (str): The ID of the channel the post was made in.
         bot_user_id (str | None): The bot's own user ID.
+        parent_mentions (ParentMentions): What is known of threads' parent
+            posts, kept by the caller across posts.
 
     Returns:
         bool: True if the bot should answer the post.
@@ -46,7 +93,11 @@ async def is_addressed_to_bot(
         is_post_mentioned(bot_user_id, payload)
         or is_post_in_dm(payload)
         or await _has_parent_post_mentioned(
-            client, payload, channel_id=channel_id, bot_user_id=bot_user_id
+            client,
+            payload,
+            channel_id=channel_id,
+            bot_user_id=bot_user_id,
+            parent_mentions=parent_mentions,
         )
     )
 
@@ -97,13 +148,13 @@ async def _has_parent_post_mentioned(
     *,
     channel_id: str,
     bot_user_id: str | None,
+    parent_mentions: ParentMentions,
 ) -> bool:
     """Tell whether the parent post of the thread mentions the bot."""
     thread_ts = payload.get("thread_ts")
     if not isinstance(thread_ts, str):
         return False
-    key = (channel_id, thread_ts)
-    cached = _parent_mention_cache.get(key)
+    cached = parent_mentions.get(channel_id, thread_ts)
     if cached is not None:
         return cached
     response = await client.conversations_history(
@@ -111,7 +162,5 @@ async def _has_parent_post_mentioned(
     )
     posts: list[dict] = response.get("messages", [])
     mentioned = is_post_mentioned(bot_user_id, posts[0] if posts else None)
-    if len(_parent_mention_cache) >= _PARENT_MENTION_CACHE_MAX_SIZE:
-        del _parent_mention_cache[next(iter(_parent_mention_cache))]
-    _parent_mention_cache[key] = mentioned
+    parent_mentions.remember(channel_id, thread_ts, mentioned)
     return mentioned
