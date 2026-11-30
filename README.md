@@ -1,47 +1,107 @@
-# repo-template
+# cobito
 
-Starter template for repositories in iwamot's ecosystem.
+[![pypi](https://img.shields.io/pypi/v/cobito.svg)](https://pypi.org/project/cobito/)
+[![python](https://img.shields.io/pypi/pyversions/cobito.svg)](https://pypi.org/project/cobito/)
 
-## Files
+Turn a Slack thread into a conversation for your AI agent, and stream the agent's reply back into the thread.
 
-| Path | Purpose |
-|------|---------|
-| `.github/Oidefile` | Manifest of files this template distributes. `oide.yml` pulls every listed path into derived repos. |
-| `.github/release.yml` | Categories for GitHub's auto-generated release notes, keyed on the labels `auto-label.yml` sets. |
-| `.github/renovate.json` | Extends the `iwamot/renovate-config` preset. |
-| `.github/workflows/auto-label.yml` | Labels PRs from their Conventional Commit title. |
-| `.github/workflows/dco.yml` | Checks that every PR commit carries a DCO sign-off. |
-| `.github/workflows/dependabot-auto-merge.yml` | Auto-merges Dependabot PRs. |
-| `.github/workflows/dependency-review.yml` | Vulnerability and license review on PRs. |
-| `.github/workflows/oide.yml` | Pulls the files listed in `.github/Oidefile` from this template. See [Staying in sync](#staying-in-sync). |
-| `.github/workflows/release.yml` | Creates a GitHub Release when a `v*.*.*` tag is pushed, or from a manual run given the tag to create. |
-| `.github/workflows/renovate.yml` | Self-hosted Renovate runner (twice a day + on push to main). |
-| `.github/workflows/validate.yml` | Runs `validate.sh` via `iwamot/workflows` on push, on PR, and daily, so a new advisory fails the audit even when nothing changes. |
-| `CONTRIBUTING.md` | Contribution guide: local setup, DCO, and Conventional Commits. |
-| `LICENSE` | Project license. |
-| `SECURITY.md` | Minimal security policy. Directs vulnerability reports to GitHub Security Advisories. |
-| `mise.toml` | Pins mise minimum version and includes shared tasks from `iwamot/mise-tasks`. |
-| `validate.sh` | Lint entry point invoked by `iwamot/actions/mise-validate`. Add repo-specific lint at the marked location. |
+cobito is the Slack side of an agent bot, kept apart from how the bot calls its model or agent. It streams a reply of any length with Slack's chat streaming, shows tool calls as tasks in the reply, marks the post being worked on, and makes a conversation smaller when the agent cannot take it.
 
-## Staying in sync
+## Install
 
-This template owns the shared governance files — the paths listed in `.github/Oidefile`. Derived repositories track it through two automated flows:
+```sh
+pip install cobito
+```
 
-- **Governance files** — `.github/workflows/oide.yml` runs [`iwamot/oide`](https://github.com/iwamot/oide), which pulls every path listed in `.github/Oidefile` from this template and opens a PR. Its `SOURCES` input pins this template by tag, and Renovate tracks that pin, so tagging a new template release bumps it, which triggers the pull. `.github/Oidefile` lists itself, so adding a path to the template's manifest propagates to every derived repo in one pull.
-- **Version pins** — Renovate keeps the action SHAs in `.github/workflows/*.yml` and the task ref in `mise.toml` current.
+cobito is asynchronous and works with slack-sdk's `AsyncWebClient`, as Bolt's `AsyncApp` hands it to listeners.
 
-## Post-creation setup
+## Usage
 
-After clicking **Use this template**:
+### Streaming a reply
 
-1. **Replace this README.md** with the new repository's own description.
-2. **Install the Renovate App** (or your self-hosted equivalent) for the new repo.
-3. **Create a GitHub Environment named `production`** and add environment-scoped secrets:
-   - `RENOVATE_APP_CLIENT_ID` and `RENOVATE_APP_PRIVATE_KEY`, for `renovate.yml` (another environment can be named with its `environment` input)
-   - `OIDE_APP_CLIENT_ID` and `OIDE_APP_PRIVATE_KEY`, for `oide.yml` (always `production`)
-4. **Add a release workflow** if the repo ships artifacts. These also take an `environment` input — create additional environments as needed:
-   - `iwamot/workflows/.github/workflows/release-ghcr.yml` for GHCR
-   - `iwamot/workflows/.github/workflows/release-homebrew-tap.yml` for Homebrew tap
-5. **Add language-specific files** as needed: `Dockerfile`, `package.json`, `pyproject.toml`, `.gitignore`, etc.
-6. **Extend `validate.sh`** with repo-specific lint (e.g. `mise run docker-lint Dockerfile`, language linters).
-7. **Review `mise.toml`'s `min_version`**: the template provides a default, but the minimum mise version is each repository's own decision. Bump it if your tasks require a newer feature, or drop it if no constraint is needed. This is *not* auto-bumped by Renovate.
+`RotatingChatStream` has the append/stop surface of slack-sdk's `AsyncChatStream`. When a message nears Slack's length limit, the reply moves on to a new message in the same thread at a paragraph break, so no table or code block is cut in two.
+
+```python
+from cobito import RotatingChatStream, ToolUse, tool_chunks
+
+stream = RotatingChatStream(
+    client,
+    channel=channel_id,
+    thread_ts=thread_ts,
+    recipient_team_id=team_id,
+    recipient_user_id=user_id,
+    buffer_size=256,
+)
+await stream.append(chunks=tool_chunks(started=ToolUse(name="search", tool_use_id="t1")))
+await stream.append(chunks=tool_chunks(completed=ToolUse(name="search", tool_use_id="t1")))
+await stream.append(markdown_text="Here is what I found.")
+await stream.stop()
+```
+
+The stream opens on its first append, so a reply that fails before it has anything to show leaves no empty message behind. On shutdown, `close_open_streams(markdown_text=...)` closes every reply still streaming, with a note saying why.
+
+### Marking the post being worked on
+
+```python
+from cobito import WaitingReaction
+
+waiting = WaitingReaction(client, channel_id=channel_id, message_ts=message_ts)
+await waiting.add()
+try:
+    ...  # reply
+finally:
+    await waiting.clear()
+```
+
+Both calls are best-effort: without the `reactions:write` scope the post goes unmarked.
+
+### Resending a conversation that is too long
+
+When the agent fails before sending anything back, the conversation may have been more than its model takes. Send it once more as it was, then drop the oldest turns with `drop_older_turns`, a tenth on the first try and twice as many on each try after. The newest turn is always kept, and a turn keeps a question together with the bot's replies to it.
+
+```python
+from cobito import apply_history_cut, drop_older_turns, history_cut_metadata
+
+EVENT_TYPE = "my_bot_history"
+
+replies = apply_history_cut(replies, bot_user_id=bot_user_id, event_type=EVENT_TYPE)
+sent = replies
+resent_unchanged = False
+dropping_tries = 0
+while True:
+    cut = history_cut_metadata(sent[0]["ts"], event_type=EVENT_TYPE)
+    try:
+        await reply_with(sent, metadata=cut if dropping_tries else None)
+        break
+    except AgentFailedBeforeReplying:
+        if not resent_unchanged:
+            resent_unchanged = True
+            continue
+        dropping_tries += 1
+        shorter = drop_older_turns(
+            replies, bot_user_id=bot_user_id, attempt=dropping_tries
+        )
+        if shorter is None:
+            raise
+        sent = shorter
+```
+
+`history_cut_metadata` goes on the reply as message metadata (`stop(metadata=...)`), and `apply_history_cut` reads it back from the thread, so the next turn starts from what fitted. Read the thread with `conversations.replies(include_all_metadata=True)` for the metadata to be there. The event type is yours to name; a cut recorded under another type is ignored.
+
+## API
+
+| Name | What it does |
+|---|---|
+| `RotatingChatStream` | A streamed reply that continues in a new message when one fills up |
+| `close_open_streams(markdown_text=)` | Close every reply still streaming, for shutdown |
+| `note_after_reply(text)` | Set a note off from the reply it is appended to |
+| `ToolUse`, `tool_chunks(completed=, started=, error=)` | The chunks that show a tool call starting and finishing |
+| `PLAN_TITLE` | The heading over the tool calls |
+| `WaitingReaction`, `WAITING_REACTION` | The reaction on the post being worked on |
+| `history_cut_metadata(oldest_ts, event_type=)` | The message metadata recording where a conversation was cut |
+| `apply_history_cut(replies, bot_user_id=, event_type=)` | Keep the replies from the last recorded cut |
+| `drop_older_turns(replies, bot_user_id=, attempt=)` | Drop the oldest turns for one try |
+
+## License
+
+MIT
