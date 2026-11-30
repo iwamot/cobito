@@ -1,0 +1,16 @@
+name: 'Auto label by title'
+on:
+  pull_request:
+    types: [opened, edited]
+    branches: [ "main" ]
+
+permissions: {}
+
+jobs:
+  label:
+    permissions:
+      pull-requests: write  # to add a label to the PR
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    uses: iwamot/workflows/.github/workflows/auto-label.yml@b393f83d1bb294145aa8670ec24fe6c39906bc67 # v8.23.1
