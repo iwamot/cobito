@@ -19,20 +19,27 @@ cobito is asynchronous and works with slack-sdk's `AsyncWebClient`, as Bolt's `A
 
 ### Deciding whether to answer, and reading the conversation
 
-`is_addressed_to_bot` tells whether a post is meant for the bot: it mentions the bot, it is in a DM with the bot, or it is in a thread whose parent post mentions the bot. `get_replies` reads the conversation the post belongs to: the whole thread (its newest 1000 replies, with message metadata), or the post alone when it is outside a thread. Replies go in the thread `determine_thread_ts_to_reply` gives.
+`is_addressed_to_bot` tells whether a post is meant for the bot: it mentions the bot, it is in a DM with the bot, or it is in a thread whose parent post mentions the bot. `get_replies` reads the conversation the post belongs to: the whole thread (its newest 1000 replies, with message metadata), or the post alone when it is outside a thread. Replies go in the thread `determine_thread_ts_to_reply` gives. A `ParentMentions` remembers which threads' parent posts mention the bot, so a busy thread is not looked up on every reply; make one per bot and keep it.
 
 ```python
 from cobito import (
+    ParentMentions,
     determine_thread_ts_to_reply,
     get_replies,
     is_addressed_to_bot,
     is_post_from_bot,
 )
 
+parent_mentions = ParentMentions()  # once, at startup
+
 if is_post_from_bot(payload):
     return
 if not await is_addressed_to_bot(
-    client, payload, channel_id=channel_id, bot_user_id=bot_user_id
+    client,
+    payload,
+    channel_id=channel_id,
+    bot_user_id=bot_user_id,
+    parent_mentions=parent_mentions,
 ):
     return
 thread_ts = determine_thread_ts_to_reply(payload)
@@ -79,12 +86,14 @@ Both calls are best-effort: without the `reactions:write` scope the post goes un
 
 ### Reading the thread as a conversation
 
-`build_reply_text` reads a reply as the text the model is given: the Markdown it shows, the files it shows named under it as `[file: name]`, and everyone but the bot behind their name. Mentions of people and apps are written as `@name`, so a mention copied back into a reply never notifies anyone. `collect_user_ids` finds who a thread mentions, and `fetch_display_names` looks up what they are called.
+`build_reply_text` reads a reply as the text the model is given: the Markdown it shows, the files it shows named under it as `[file: name]`, and everyone but the bot behind their name. Mentions of people and apps are written as `@name`, so a mention copied back into a reply never notifies anyone. `collect_user_ids` finds who a thread mentions, and `DisplayNames.fetch` looks up what they are called through `users.info`. A `DisplayNames` remembers the names it found and the IDs that have none, but not lookups that failed for a passing reason, and stops looking up without the `users:read` scope; make one per bot and keep it.
 
 ```python
-from cobito import build_reply_text, collect_user_ids, fetch_display_names
+from cobito import DisplayNames, build_reply_text, collect_user_ids
 
-names = await fetch_display_names(
+display_names = DisplayNames()  # once, at startup
+
+names = await display_names.fetch(
     client, collect_user_ids(replies, bot_user_id=bot_user_id)
 )
 texts = [
@@ -198,7 +207,8 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 | Name | What it does |
 |---|---|
 | `is_post_from_bot(payload)` | Tell whether a post was made by a bot or an app |
-| `is_addressed_to_bot(client, payload, channel_id=, bot_user_id=)` | Tell whether a post is meant for the bot |
+| `is_addressed_to_bot(client, payload, channel_id=, bot_user_id=, parent_mentions=)` | Tell whether a post is meant for the bot |
+| `ParentMentions` | Remember which threads' parent posts mention the bot |
 | `determine_thread_ts_to_reply(payload)` | Say which thread to reply in |
 | `get_replies(client, payload, channel_id=, user_id=)` | Read the conversation a post belongs to |
 | `build_reply_from_post(payload, user_id)` | Take a post outside a thread as the reply that opens a conversation |
@@ -210,7 +220,7 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 | `WaitingReaction`, `WAITING_REACTION` | The reaction on the post being worked on |
 | `build_reply_text(reply, bot_user_id=, display_names=, rewrite=)` | Read a reply as the text the model is given |
 | `collect_user_ids(replies, bot_user_id=, rewrite=)` | Find the people and apps a thread mentions |
-| `fetch_display_names(client, user_ids)` | Look up what they are called |
+| `DisplayNames`, `DisplayNames.fetch(client, user_ids)` | Look up what they are called, remembering what was found |
 | `pick_display_name(user)` | Pick a name from a `users.info` user |
 | `is_bot_reply(reply, bot_user_id)` | Tell whether a reply is the bot's own |
 | `select_files(replies, bot_user_id=, bot_scopes=, allowed_modalities=)` | Pick the files to download from a thread |
