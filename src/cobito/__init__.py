@@ -13,6 +13,12 @@ from cobito._files_logic import (
     select_files,
 )
 from cobito._names import fetch_display_names
+from cobito._payload_logic import (
+    MAX_PAYLOAD_BYTES,
+    compact_to_payload_budget,
+    file_payload_bytes,
+    reply_payload_bytes,
+)
 from cobito._reaction import WAITING_REACTION, WaitingReaction
 from cobito._resend import apply_history_cut, drop_older_turns, history_cut_metadata
 from cobito._stream import RotatingChatStream, close_open_streams
@@ -33,6 +39,7 @@ except ImportError:
 __all__ = [
     "CONVERSE_FORMATS",
     "MAX_BYTES_BY_MODALITY",
+    "MAX_PAYLOAD_BYTES",
     "MAX_SLOTS_BY_MODALITY",
     "PLAN_TITLE",
     "WAITING_REACTION",
@@ -46,14 +53,17 @@ __all__ = [
     "build_reply_text",
     "close_open_streams",
     "collect_user_ids",
+    "compact_to_payload_budget",
     "drop_older_turns",
     "fetch_display_names",
     "fetch_files",
+    "file_payload_bytes",
     "history_cut_metadata",
     "is_bot_reply",
     "note_after_reply",
     "parse_file_input_modalities",
     "pick_display_name",
+    "reply_payload_bytes",
     "select_files",
     "tool_chunks",
 ]

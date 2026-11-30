@@ -5,7 +5,7 @@
 
 Turn a Slack thread into a conversation for your AI agent, and stream the agent's reply back into the thread.
 
-cobito is the Slack side of an agent bot, kept apart from how the bot calls its model or agent. It streams a reply of any length with Slack's chat streaming, shows tool calls as tasks in the reply, marks the post being worked on, reads the thread with names in place of mentions and the files people attach, and makes a conversation smaller when the agent cannot take it.
+cobito is the Slack side of an agent bot, kept apart from how the bot calls its model or agent. It streams a reply of any length with Slack's chat streaming, shows tool calls as tasks in the reply, marks the post being worked on, reads the thread with names in place of mentions and the files people attach, keeps it within one request, and makes a conversation smaller when the agent cannot take it.
 
 ## Install
 
@@ -111,6 +111,24 @@ files = await fetch_files(
 
 `files` maps each Slack file ID to what `build` returned. A selection's `format` is a key of `CONVERSE_FORMATS`, and its `modality` is `image`, `document`, or `video`.
 
+### Keeping a thread within one request
+
+`compact_to_payload_budget` cuts a thread down to what one request holds before anything is downloaded, working from Slack's size metadata. It drops from the oldest end: an older message's attachments, last attached first, then the message itself, then on to the next. The newest reply is always kept. `file_overhead_bytes` is what the JSON around one file adds in your request shape, at most.
+
+```python
+from cobito import compact_to_payload_budget
+
+replies, selections = compact_to_payload_budget(
+    replies,
+    selections,
+    bot_user_id=bot_user_id,
+    display_names=names,
+    file_overhead_bytes=320,
+)
+```
+
+The ceiling is `MAX_PAYLOAD_BYTES` (30,000,000), a little under what Amazon Bedrock Converse takes in one request; pass `max_payload_bytes` to change it, and `rewrite` if you pass one to `build_reply_text`. `reply_payload_bytes` and `file_payload_bytes` give the estimates it adds up.
+
 ### Resending a conversation that is too long
 
 When the agent fails before sending anything back, the conversation may have been more than its model takes. Send it once more as it was, then drop the oldest turns with `drop_older_turns`, a tenth on the first try and twice as many on each try after. The newest turn is always kept, and a turn keeps a question together with the bot's replies to it.
@@ -163,6 +181,8 @@ while True:
 | `fetch_files(selections, bot_token=, build=)` | Download the picked files and shape each one |
 | `parse_file_input_modalities(value)` | Read a comma-separated list of modalities |
 | `FileToFetch`, `Modality`, `CONVERSE_FORMATS`, `MAX_SLOTS_BY_MODALITY`, `MAX_BYTES_BY_MODALITY` | The selection and its limits |
+| `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=)` | Cut a thread down to one request |
+| `reply_payload_bytes(reply, bot_user_id=, display_names=, rewrite=)`, `file_payload_bytes(size, overhead_bytes=)`, `MAX_PAYLOAD_BYTES` | The estimates it adds up, and its default ceiling |
 | `history_cut_metadata(oldest_ts, event_type=)` | The message metadata recording where a conversation was cut |
 | `apply_history_cut(replies, bot_user_id=, event_type=)` | Keep the replies from the last recorded cut |
 | `drop_older_turns(replies, bot_user_id=, attempt=)` | Drop the oldest turns for one try |
