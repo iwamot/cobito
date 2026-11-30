@@ -25,8 +25,13 @@ from cobito._payload_logic import (
     reply_payload_bytes,
 )
 from cobito._reaction import WAITING_REACTION, WaitingReaction
+from cobito._replying import Arrival, send_with_resend
 from cobito._resend import apply_history_cut, drop_older_turns, history_cut_metadata
-from cobito._stream import RotatingChatStream, close_open_streams
+from cobito._stream import (
+    RotatingChatStream,
+    close_open_streams,
+    report_reply_failure,
+)
 from cobito._stream_logic import note_after_reply
 from cobito._thread_logic import (
     build_reply_text,
@@ -49,6 +54,7 @@ __all__ = [
     "MAX_SLOTS_BY_MODALITY",
     "PLAN_TITLE",
     "WAITING_REACTION",
+    "Arrival",
     "FileToFetch",
     "Modality",
     "RotatingChatStream",
@@ -75,6 +81,8 @@ __all__ = [
     "parse_file_input_modalities",
     "pick_display_name",
     "reply_payload_bytes",
+    "report_reply_failure",
     "select_files",
+    "send_with_resend",
     "tool_chunks",
 ]

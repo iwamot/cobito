@@ -317,3 +317,39 @@ async def close_open_streams(*, markdown_text: str) -> None:
             await stream.close_unfinished(markdown_text=note)
         except Exception:
             logger.exception("Failed to close a stream while shutting down")
+
+
+async def report_reply_failure(
+    client: AsyncWebClient,
+    *,
+    channel_id: str,
+    thread_ts: str,
+    streamer: RotatingChatStream | None,
+    text: str,
+) -> None:
+    """
+    Report a failed reply in its thread.
+
+    The caller logs the failure itself: its error text can carry internals,
+    so the thread gets only the note given here. If the reply has already
+    opened a message, the note finishes that message, so no half-open reply
+    is left behind; otherwise it is posted as a new reply.
+
+    Args:
+        client (AsyncWebClient): The Slack Web API client.
+        channel_id (str): The ID of the channel the reply belongs in.
+        thread_ts (str): The thread the reply belongs in.
+        streamer (RotatingChatStream | None): The reply's stream, if one was
+            created.
+        text (str): The note to leave.
+
+    Returns:
+        None
+    """
+    if streamer is not None and streamer.ts is not None:
+        try:
+            await streamer.stop(markdown_text=note_after_reply(text))
+            return
+        except Exception:
+            logger.debug("Failed to stop the stream", exc_info=True)
+    await client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=text)
