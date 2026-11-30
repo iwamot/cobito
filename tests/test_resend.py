@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from copy import deepcopy
 from itertools import product
 
@@ -115,86 +114,94 @@ def test_without_a_bot_id_no_cut_is_read():
 
 # --- drop_older_turns ---------------------------------------------------------
 
+# How many of the older turns the dropping tries drop in all, as the spec
+# says: the Fibonacci numbers without the repeated 1.
+SPEC_TOTALS = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610]
 
-def _thread(turns: int, answers: tuple[int, ...] | None = None) -> list[dict]:
-    """A thread of `turns` turns, each a question and `answers[i]` replies."""
-    replies = []
-    for i in range(turns):
+
+def _thread(answers: tuple[int, ...], *, leading_bot_replies: int = 0) -> list[dict]:
+    """A thread whose turn i is a question and `answers[i]` replies.
+
+    Leading bot replies stand before the first question, as an app's own
+    post can open a thread.
+    """
+    replies = [_reply(f"0.{k}", BOT) for k in range(1, leading_bot_replies + 1)]
+    for i, count in enumerate(answers, start=1):
         replies.append(_reply(f"{i}.1"))
-        for j in range(answers[i] if answers else 1):
-            replies.append(_reply(f"{i}.{j + 2}", BOT))
+        replies.extend(_reply(f"{i}.{j + 2}", BOT) for j in range(count))
     return replies
 
 
-@pytest.mark.parametrize(
-    "turns, attempt, kept_turns",
-    [
-        # A tenth of the older turns, at least one, then twice as many.
-        (2, 1, 1),
-        (2, 2, None),
-        (11, 1, 10),
-        (11, 2, 9),
-        (11, 3, 7),
-        (11, 4, 3),
-        (11, 5, 1),
-        (11, 6, None),
-        (101, 1, 91),
-        (101, 2, 81),
-        (101, 3, 61),
-        (101, 4, 21),
-        (101, 5, 1),
-        (1, 1, None),
-    ],
-)
-def test_drop_older_turns(turns, attempt, kept_turns):
-    replies = _thread(turns)
+def _turn_starts(replies: list[dict]) -> list[int]:
+    """Where each turn opens: the first reply, and each reply not the bot's."""
+    return [i for i, r in enumerate(replies) if i == 0 or r["user"] != BOT]
+
+
+def _tries(replies: list[dict]) -> list[list[dict]]:
+    """Every dropping try's result, until the tries say there is no more."""
+    results = []
+    for attempt in range(1, 50):
+        result = drop_older_turns(replies, bot_user_id=BOT, attempt=attempt)
+        if result is None:
+            return results
+        results.append(result)
+    raise AssertionError("the tries never ended")
+
+
+def _threads():
+    for count in range(1, 9):
+        for answers in product((0, 1, 2), repeat=min(count, 4)):
+            padded = answers + (1,) * (count - len(answers))
+            for leading in (0, 1):
+                yield _thread(padded, leading_bot_replies=leading)
+
+
+def test_every_try_keeps_the_newest_turn_whole_and_starts_on_a_turn():
+    for replies in _threads():
+        starts = _turn_starts(replies)
+        newest = replies[starts[-1] :]
+        for result in _tries(replies):
+            assert result == replies[len(replies) - len(result) :]
+            assert len(replies) - len(result) in starts
+            assert result[-len(newest) :] == newest
+
+
+def test_every_try_sends_less_than_the_one_before():
+    for replies in _threads():
+        lengths = [len(replies), *(len(r) for r in _tries(replies))]
+        assert lengths == sorted(set(lengths), reverse=True), replies
+
+
+def test_the_tries_drop_the_fibonacci_numbers_of_older_turns_in_all():
+    for replies in _threads():
+        older = len(_turn_starts(replies)) - 1
+        dropped = [
+            older - (len(_turn_starts(result)) - 1) for result in _tries(replies)
+        ]
+        expected = [min(older, total) for total in SPEC_TOTALS]
+        # The tries go on until every older turn is gone, and no further.
+        assert dropped == (expected[: expected.index(older) + 1] if older else [])
+
+
+def test_a_conversation_of_one_turn_has_nothing_to_drop():
+    assert _tries(_thread((1,))) == []
+    # Replies before the first question make a turn of their own.
+    assert _tries(_thread((), leading_bot_replies=2)) == []
+
+
+def test_a_long_thread_is_down_to_its_newest_turn_in_a_few_tries():
+    replies = _thread((1,) * 500)
+
+    tries = _tries(replies)
+
+    assert len(tries) == 14
+    assert tries[-1] == replies[-2:]
+
+
+def test_the_replies_are_not_changed():
+    replies = _thread((1, 2, 0, 1), leading_bot_replies=1)
     original = deepcopy(replies)
 
-    result = drop_older_turns(replies, bot_user_id=BOT, attempt=attempt)
+    _tries(replies)
 
     assert replies == original
-    if kept_turns is None:
-        assert result is None
-    else:
-        assert result == replies[len(replies) - 2 * kept_turns :]
-
-
-def test_dropping_keeps_whole_turns_and_ends_at_the_newest_one():
-    for count in range(1, 7):
-        for answers in product((0, 1, 2), repeat=count):
-            for leading in (0, 1):
-                head = [_reply(f"0.{k}", BOT) for k in range(1, leading + 1)]
-                replies = head + _thread(count, answers)
-                older = count - 1 + leading
-                newest = replies[len(replies) - 1 - answers[-1] :]
-                for attempt in range(1, 8):
-                    result = drop_older_turns(replies, bot_user_id=BOT, attempt=attempt)
-                    if attempt == 1 and older == 0:
-                        assert result is None
-                    if result is None:
-                        continue
-                    share = 0.1 * 2 ** (attempt - 1)
-                    dropped = min(older, max(1, math.ceil(older * share)))
-                    # A suffix of the thread, opening on someone's question,
-                    # with the newest turn whole and the dropped share gone.
-                    assert result == replies[len(replies) - len(result) :]
-                    assert result[0]["user"] == PERSON
-                    assert result[-len(newest) :] == newest
-                    kept_turns = sum(reply["user"] == PERSON for reply in result)
-                    assert kept_turns == count - (
-                        dropped - leading if leading else dropped
-                    )
-
-
-def test_the_tries_end_once_only_the_newest_turn_is_left():
-    replies = _thread(37)
-    kept = [
-        len(result)
-        for attempt in range(1, 20)
-        if (result := drop_older_turns(replies, bot_user_id=BOT, attempt=attempt))
-        is not None
-    ]
-
-    assert kept == sorted(kept, reverse=True)
-    assert kept[-1] == 2
-    assert len(kept) < 8

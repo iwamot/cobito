@@ -3,10 +3,12 @@
 An agent that fails before it sends anything back may have been handed more
 than its model takes, and the app that built the conversation is the one to
 make it smaller. It sends the same conversation once more first, so that a
-passing failure costs nothing, and then drops the oldest turns: about a
-tenth of them, then twice as many on each try, so a conversation that only
-just overflows keeps nearly all of it and one far too long still fits in a
-few tries. What fitted is recorded on the reply, in its message metadata,
+passing failure costs nothing, and then drops the oldest turns, as many in
+all as the Fibonacci numbers say: 1, then 2, 3, 5, 8, and so on. A
+conversation grows a turn at a time, so one that overflows has usually only
+just gone past what fitted the turn before, and dropping a turn or two puts
+it back; one far over still gets there in a few more tries. What fitted is
+recorded on the reply, in its message metadata,
 and the next turn starts from there instead of overflowing again. Nothing of
 this is shown in the thread.
 
@@ -20,12 +22,6 @@ their own.
 """
 
 from __future__ import annotations
-
-import math
-
-# The share of the older turns the first dropping try drops; each later try
-# drops twice as many.
-FIRST_DROP_SHARE = 0.1
 
 
 def history_cut_metadata(oldest_ts: str, *, event_type: str) -> dict:
@@ -108,10 +104,10 @@ def drop_older_turns(
     """
     Drop the oldest turns of a conversation for one dropping try.
 
-    The newest turn is always kept. Of the turns before it, the first try
-    drops a tenth (at least one), and each later try twice as many as the
-    one before, counted against the whole conversation rather than what the
-    previous try kept.
+    The newest turn is always kept. Of the turns before it, the tries drop
+    1, 2, 3, 5, 8, ... in all — the Fibonacci numbers without the repeated
+    1, so that every try sends less than the one before — or all of them
+    once there are fewer.
 
     Args:
         replies (list[dict]): Slack replies in chronological order.
@@ -133,9 +129,11 @@ def drop_older_turns(
 
 
 def _dropped(older: int, attempt: int) -> int:
-    """How many of the older turns a dropping try drops."""
-    share = FIRST_DROP_SHARE * 2 ** (attempt - 1)
-    return min(older, max(1, math.ceil(older * share)))
+    """How many of the older turns a dropping try drops in all."""
+    total, following = 1, 2
+    for _ in range(attempt - 1):
+        total, following = following, total + following
+    return min(older, total)
 
 
 def _turns(replies: list[dict], bot_user_id: str | None) -> list[list[dict]]:

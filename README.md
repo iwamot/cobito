@@ -153,36 +153,45 @@ The ceiling is `MAX_PAYLOAD_BYTES` (30,000,000), a little under what Amazon Bedr
 
 ### Resending a conversation that is too long
 
-When the agent fails before sending anything back, the conversation may have been more than its model takes. Send it once more as it was, then drop the oldest turns with `drop_older_turns`, a tenth on the first try and twice as many on each try after. The newest turn is always kept, and a turn keeps a question together with the bot's replies to it.
+When the agent fails before sending anything back, the conversation may have been more than its model takes. `send_with_resend` sends it once more as it was, then drops the oldest turns, as many in all as the Fibonacci numbers say: 1, then 2, 3, 5, 8, and so on. A conversation grows a turn at a time, so one that overflows has usually only just gone past what fitted before, and a turn or two puts it back. The newest turn is always kept, and a turn keeps a question together with the bot's replies to it. A failure after anything arrived is not resent, since the reply has started.
+
+You hand over how to send the conversation once. It gets the replies to send, the message metadata for the reply (set when the conversation was cut), and an `Arrival` to pass the reply's events through:
 
 ```python
-from cobito import apply_history_cut, drop_older_turns, history_cut_metadata
+from cobito import apply_history_cut, report_reply_failure, send_with_resend
 
 EVENT_TYPE = "my_bot_history"
 
 replies = apply_history_cut(replies, bot_user_id=bot_user_id, event_type=EVENT_TYPE)
-sent = replies
-resent_unchanged = False
-dropping_tries = 0
-while True:
-    cut = history_cut_metadata(sent[0]["ts"], event_type=EVENT_TYPE)
-    try:
-        await reply_with(sent, metadata=cut if dropping_tries else None)
-        break
-    except AgentFailedBeforeReplying:
-        if not resent_unchanged:
-            resent_unchanged = True
-            continue
-        dropping_tries += 1
-        shorter = drop_older_turns(
-            replies, bot_user_id=bot_user_id, attempt=dropping_tries
-        )
-        if shorter is None:
-            raise
-        sent = shorter
+
+
+async def send(sent, metadata, arrival):
+    # call_my_agent and stream_reply are yours: one calls the model or agent,
+    # the other renders its events into the RotatingChatStream.
+    events = arrival.watch(call_my_agent(sent))
+    await stream_reply(stream, events, metadata=metadata)
+
+
+try:
+    await send_with_resend(
+        replies,
+        send,
+        bot_user_id=bot_user_id,
+        event_type=EVENT_TYPE,
+        resendable=lambda error: not isinstance(error, TimeoutError),
+    )
+except Exception:
+    logger.exception("Failed to reply")
+    await report_reply_failure(
+        client,
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        streamer=stream,
+        text=":warning: Failed to reply.",
+    )
 ```
 
-`history_cut_metadata` goes on the reply as message metadata (`stop(metadata=...)`), and `apply_history_cut` reads it back from the thread, so the next turn starts from what fitted. Read the thread with `conversations.replies(include_all_metadata=True)` for the metadata to be there. The event type is yours to name; a cut recorded under another type is ignored.
+The metadata is `history_cut_metadata`; put it on the reply's last message (`stop(metadata=...)`), and `apply_history_cut` reads it back from the thread, so the next turn starts from what fitted. `get_replies` reads the thread with the metadata. The event type is yours to name; a cut recorded under another type is ignored. `resendable` leaves out failures no shorter conversation can avoid, and `counts` leaves out events that should not count as the reply having started, such as an error the agent streams as an event. `report_reply_failure` finishes a reply that has opened a message with the note, or posts the note as a new reply.
 
 ## API
 
@@ -210,6 +219,9 @@ while True:
 | `FileToFetch`, `Modality`, `CONVERSE_FORMATS`, `MAX_SLOTS_BY_MODALITY`, `MAX_BYTES_BY_MODALITY` | The selection and its limits |
 | `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=)` | Cut a thread down to one request |
 | `reply_payload_bytes(reply, bot_user_id=, display_names=, rewrite=)`, `file_payload_bytes(size, overhead_bytes=)`, `MAX_PAYLOAD_BYTES` | The estimates it adds up, and its default ceiling |
+| `send_with_resend(replies, send, bot_user_id=, event_type=, resendable=, counts=, log_suffix=)` | Send a conversation, and again smaller each time it fails before replying |
+| `Arrival` | Notes whether a reply's events have started arriving |
+| `report_reply_failure(client, channel_id=, thread_ts=, streamer=, text=)` | Report a failed reply in its thread |
 | `history_cut_metadata(oldest_ts, event_type=)` | The message metadata recording where a conversation was cut |
 | `apply_history_cut(replies, bot_user_id=, event_type=)` | Keep the replies from the last recorded cut |
 | `drop_older_turns(replies, bot_user_id=, attempt=)` | Drop the oldest turns for one try |
