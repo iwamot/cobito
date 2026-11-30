@@ -1,15 +1,45 @@
 """Pure logic for deciding whether to answer a Slack post, and where.
 
-Everything here reads the event payload alone, so it works the same under
-Bolt or anything else that hands over Slack's events.
+Everything here reads the event payload or the request's headers alone, so
+it works the same under Bolt or anything else that hands over Slack's
+events.
 """
 
 from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
 
 # The page asked of conversations.replies. 1000 is the cap it accepts, and a
 # page is taken from the thread's newest end, so this is also the most
 # replies any answer is built from.
 MAX_THREAD_REPLIES = 1000
+
+
+def is_retried_request(headers: Mapping[str, Sequence[str]]) -> bool:
+    """
+    Tell whether a request is Slack redelivering an event it sent before.
+
+    Slack redelivers an Events API event whose ack it never saw: over HTTP
+    when the ack misses its 3-second window, over Socket Mode when a
+    connection swap eats it. The first delivery has usually handed the work
+    off already, so answering the redelivery would reply twice. Over HTTP
+    the redelivery carries an `x-slack-retry-num` header, 1 and up; over
+    Socket Mode, Bolt mirrors the envelope's `retry_attempt` into the same
+    header, and that is 0 on the first delivery — so the value, not the
+    header's presence, marks a redelivery. Header names are expected in
+    lowercase, as Bolt normalizes them.
+
+    Args:
+        headers (Mapping[str, Sequence[str]]): The request headers, each name
+            with its values.
+
+    Returns:
+        bool: True if the request is a redelivery.
+    """
+    values = headers.get("x-slack-retry-num")
+    if not values:
+        return False
+    return values[0] != "0"
 
 
 def is_post_from_bot(payload: dict) -> bool:

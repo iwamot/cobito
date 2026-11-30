@@ -6,6 +6,7 @@ from cobito._events_logic import (
     build_reply_from_post,
     determine_thread_ts_to_reply,
     is_post_from_bot,
+    is_retried_request,
 )
 from cobito._files import fetch_files
 from cobito._files_logic import (
@@ -33,6 +34,7 @@ from cobito._stream import (
     report_reply_failure,
 )
 from cobito._stream_logic import note_after_reply
+from cobito._texts import REPLY_FAILURE_TEXT, SHUTDOWN_TEXT, TIMEOUT_TEXT
 from cobito._thread_logic import (
     build_reply_text,
     collect_user_ids,
@@ -53,6 +55,9 @@ __all__ = [
     "MAX_PAYLOAD_BYTES",
     "MAX_SLOTS_BY_MODALITY",
     "PLAN_TITLE",
+    "REPLY_FAILURE_TEXT",
+    "SHUTDOWN_TEXT",
+    "TIMEOUT_TEXT",
     "WAITING_REACTION",
     "Arrival",
     "DisplayNames",
@@ -78,6 +83,7 @@ __all__ = [
     "is_addressed_to_bot",
     "is_bot_reply",
     "is_post_from_bot",
+    "is_retried_request",
     "note_after_reply",
     "parse_file_input_modalities",
     "pick_display_name",

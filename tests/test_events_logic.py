@@ -10,6 +10,7 @@ from cobito._events_logic import (
     is_post_from_bot,
     is_post_in_dm,
     is_post_mentioned,
+    is_retried_request,
 )
 
 
@@ -116,3 +117,23 @@ def test_what_a_post_leaves_out_reads_as_none():
         "bot_id": None,
         "files": None,
     }
+
+
+@pytest.mark.parametrize(
+    "headers, expected",
+    [
+        ({"x-slack-retry-num": ["1"]}, True),
+        ({"x-slack-retry-num": ["2"], "x-slack-retry-reason": ["http_timeout"]}, True),
+        # Socket Mode mirrors the envelope's retry_attempt, 0 on the first
+        # delivery — presence alone must not read as a redelivery.
+        ({"x-slack-retry-num": ["0"]}, False),
+        ({"x-slack-retry-num": []}, False),
+        ({}, False),
+        (
+            {"x-slack-signature": ["v0=abc"], "content-type": ["application/json"]},
+            False,
+        ),
+    ],
+)
+def test_is_retried_request(headers: dict[str, list[str]], expected: bool):
+    assert is_retried_request(headers) is expected

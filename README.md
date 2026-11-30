@@ -67,7 +67,7 @@ await stream.append(markdown_text="Here is what I found.")
 await stream.stop()
 ```
 
-The stream opens on its first append, so a reply that fails before it has anything to show leaves no empty message behind. On shutdown, `close_open_streams(markdown_text=...)` closes every reply still streaming, with a note saying why.
+The stream opens on its first append, so a reply that fails before it has anything to show leaves no empty message behind. On shutdown, `close_open_streams()` closes every reply still streaming, with a note saying why (`SHUTDOWN_TEXT` unless you pass another).
 
 ### Marking the post being worked on
 
@@ -192,20 +192,17 @@ try:
 except Exception:
     logger.exception("Failed to reply")
     await report_reply_failure(
-        client,
-        channel_id=channel_id,
-        thread_ts=thread_ts,
-        streamer=stream,
-        text=":warning: Failed to reply.",
+        client, channel_id=channel_id, thread_ts=thread_ts, streamer=stream
     )
 ```
 
-The metadata is `history_cut_metadata`; put it on the reply's last message (`stop(metadata=...)`), and `apply_history_cut` reads it back from the thread, so the next turn starts from what fitted. `get_replies` reads the thread with the metadata. The event type is yours to name; a cut recorded under another type is ignored. `resendable` leaves out failures no shorter conversation can avoid, and `counts` leaves out events that should not count as the reply having started, such as an error the agent streams as an event. `report_reply_failure` finishes a reply that has opened a message with the note, or posts the note as a new reply.
+The metadata is `history_cut_metadata`; put it on the reply's last message (`stop(metadata=...)`), and `apply_history_cut` reads it back from the thread, so the next turn starts from what fitted. `get_replies` reads the thread with the metadata. The event type is yours to name; a cut recorded under another type is ignored. `resendable` leaves out failures no shorter conversation can avoid, and `counts` leaves out events that should not count as the reply having started, such as an error the agent streams as an event. `report_reply_failure` finishes a reply that has opened a message with a note, or posts the note as a new reply. The note is `REPLY_FAILURE_TEXT` unless you pass another; pass `TIMEOUT_TEXT` for a reply that went quiet. `close_open_streams` closes the replies still streaming on shutdown with `SHUTDOWN_TEXT`. The three notes are fixed, so the frame around the conversation reads the same on every app built on cobito.
 
 ## API
 
 | Name | What it does |
 |---|---|
+| `is_retried_request(headers)` | Tell whether a request is Slack redelivering an event it sent before |
 | `is_post_from_bot(payload)` | Tell whether a post was made by a bot or an app |
 | `is_addressed_to_bot(client, payload, channel_id=, bot_user_id=, parent_mentions=)` | Tell whether a post is meant for the bot |
 | `ParentMentions` | Remember which threads' parent posts mention the bot |
@@ -213,7 +210,7 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 | `get_replies(client, payload, channel_id=, user_id=)` | Read the conversation a post belongs to |
 | `build_reply_from_post(payload, user_id)` | Take a post outside a thread as the reply that opens a conversation |
 | `RotatingChatStream` | A streamed reply that continues in a new message when one fills up |
-| `close_open_streams(markdown_text=)` | Close every reply still streaming, for shutdown |
+| `close_open_streams(markdown_text=SHUTDOWN_TEXT)` | Close every reply still streaming, for shutdown |
 | `note_after_reply(text)` | Set a note off from the reply it is appended to |
 | `ToolUse`, `tool_chunks(completed=, started=, error=)` | The chunks that show a tool call starting and finishing |
 | `PLAN_TITLE` | The heading over the tool calls |
@@ -229,9 +226,10 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 | `FileToFetch`, `Modality`, `CONVERSE_FORMATS`, `MAX_SLOTS_BY_MODALITY`, `MAX_BYTES_BY_MODALITY` | The selection and its limits |
 | `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=)` | Cut a thread down to one request |
 | `reply_payload_bytes(reply, bot_user_id=, display_names=, rewrite=)`, `file_payload_bytes(size, overhead_bytes=)`, `MAX_PAYLOAD_BYTES` | The estimates it adds up, and its default ceiling |
+| `REPLY_FAILURE_TEXT`, `TIMEOUT_TEXT`, `SHUTDOWN_TEXT` | The fixed notes for a reply that does not finish |
 | `send_with_resend(replies, send, bot_user_id=, event_type=, resendable=, counts=, log_suffix=)` | Send a conversation, and again smaller each time it fails before replying |
 | `Arrival` | Notes whether a reply's events have started arriving |
-| `report_reply_failure(client, channel_id=, thread_ts=, streamer=, text=)` | Report a failed reply in its thread |
+| `report_reply_failure(client, channel_id=, thread_ts=, streamer=, text=REPLY_FAILURE_TEXT)` | Report a failed reply in its thread |
 | `history_cut_metadata(oldest_ts, event_type=)` | The message metadata recording where a conversation was cut |
 | `apply_history_cut(replies, bot_user_id=, event_type=)` | Keep the replies from the last recorded cut |
 | `drop_older_turns(replies, bot_user_id=, attempt=)` | Drop the oldest turns for one try |
