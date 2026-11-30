@@ -1,0 +1,109 @@
+[project]
+name = "cobito"
+dynamic = ["version"]
+description = "Turn a Slack thread into a conversation for your AI agent, and stream the agent's reply back into the thread"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [{ name = "Takashi Iwamoto" }]
+keywords = ["slack", "slack-bot", "ai-agents", "llm", "streaming"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Communications :: Chat",
+    "Typing :: Typed",
+]
+dependencies = [
+    # slack-sdk's async client (AsyncWebClient) runs on aiohttp.
+    "aiohttp>=3.14.5",
+    "slack-sdk>=3.48.0",
+]
+
+[project.urls]
+Repository = "https://github.com/iwamot/cobito"
+Issues = "https://github.com/iwamot/cobito/issues"
+
+# The dev group is included by `uv sync` and `uv run` by default, and —
+# unlike a dev extra — is not published in the wheel metadata.
+[dependency-groups]
+dev = [
+    "pip-licenses==5.5.5",
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+]
+
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.hooks.vcs]
+version-file = "src/cobito/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cobito"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/.codecov.yml",
+    "/.github",
+    "/compatibility.sh",
+    "/mise.lock",
+    "/mise.toml",
+    "/uv.lock",
+    "/validate.sh",
+]
+
+[tool.uv]
+exclude-newer = "1 day"
+
+[tool.uv.audit]
+# Check the locked packages against OSV malware advisories before any sync
+# installs them, so a compromised release cannot run its install hooks here.
+malware-check = true
+
+[tool.ruff]
+include = ["*.py", "src/**/*.py", "tests/**/*.py"]
+
+[tool.ruff.lint]
+# Reference: https://pydevtools.com/handbook/how-to/how-to-configure-recommended-ruff-defaults/
+extend-select = [
+    "F",    # Pyflakes rules
+    "W",    # PyCodeStyle warnings
+    "I",    # Sort imports properly
+    "UP",   # Warn if certain things can changed due to newer Python versions
+    "B",    # Likely bugs
+    "C4",   # Catch incorrect use of comprehensions, dict, list, etc
+    "FA",   # Enforce from __future__ import annotations
+    "ISC",  # Good use of string concatenation
+    "ICN",  # Use common import conventions
+    "RET",  # Good return practices
+    "TID",  # Some good import practices
+    "PTH",  # Use pathlib instead of os.path
+    "TD",   # Be diligent with TODO comments
+    "S",    # flake8-bandit (security)
+]
+ignore = [
+    "S101",  # Allow assert in tests (pytest standard practice)
+]
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["cobito"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
