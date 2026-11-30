@@ -31,6 +31,7 @@ from cobito._stream_logic import (
     open_fence,
     split_point,
 )
+from cobito._texts import REPLY_FAILURE_TEXT, SHUTDOWN_TEXT
 
 logger = logging.getLogger(__name__)
 
@@ -295,7 +296,7 @@ class RotatingChatStream:
 _open_streams: set[RotatingChatStream] = set()
 
 
-async def close_open_streams(*, markdown_text: str) -> None:
+async def close_open_streams(*, markdown_text: str = SHUTDOWN_TEXT) -> None:
     """
     Close every stream still open, appending markdown_text to each.
 
@@ -305,7 +306,8 @@ async def close_open_streams(*, markdown_text: str) -> None:
     stands, saying so. One that fails to close does not stop the rest.
 
     Args:
-        markdown_text (str): Markdown to append before closing each.
+        markdown_text (str): Markdown to append before closing each;
+            `SHUTDOWN_TEXT` when omitted.
 
     Returns:
         None
@@ -325,7 +327,7 @@ async def report_reply_failure(
     channel_id: str,
     thread_ts: str,
     streamer: RotatingChatStream | None,
-    text: str,
+    text: str = REPLY_FAILURE_TEXT,
 ) -> None:
     """
     Report a failed reply in its thread.
@@ -341,7 +343,8 @@ async def report_reply_failure(
         thread_ts (str): The thread the reply belongs in.
         streamer (RotatingChatStream | None): The reply's stream, if one was
             created.
-        text (str): The note to leave.
+        text (str): The note to leave; `REPLY_FAILURE_TEXT` when omitted,
+            `TIMEOUT_TEXT` for a reply that went quiet.
 
     Returns:
         None
