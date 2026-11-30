@@ -5,7 +5,7 @@
 
 Turn a Slack thread into a conversation for your AI agent, and stream the agent's reply back into the thread.
 
-cobito is the Slack side of an agent bot, kept apart from how the bot calls its model or agent. It streams a reply of any length with Slack's chat streaming, shows tool calls as tasks in the reply, marks the post being worked on, reads the files people attach, and makes a conversation smaller when the agent cannot take it.
+cobito is the Slack side of an agent bot, kept apart from how the bot calls its model or agent. It streams a reply of any length with Slack's chat streaming, shows tool calls as tasks in the reply, marks the post being worked on, reads the thread with names in place of mentions and the files people attach, and makes a conversation smaller when the agent cannot take it.
 
 ## Install
 
@@ -54,6 +54,35 @@ finally:
 ```
 
 Both calls are best-effort: without the `reactions:write` scope the post goes unmarked.
+
+### Reading the thread as a conversation
+
+`build_reply_text` reads a reply as the text the model is given: the Markdown it shows, the files it shows named under it as `[file: name]`, and everyone but the bot behind their name. Mentions of people and apps are written as `@name`, so a mention copied back into a reply never notifies anyone. `collect_user_ids` finds who a thread mentions, and `fetch_display_names` looks up what they are called.
+
+```python
+from cobito import build_reply_text, collect_user_ids, fetch_display_names
+
+names = await fetch_display_names(
+    client, collect_user_ids(replies, bot_user_id=bot_user_id)
+)
+texts = [
+    build_reply_text(reply, bot_user_id=bot_user_id, display_names=names)
+    for reply in replies
+]
+```
+
+A `rewrite` function changes a reply's words before the speaker and names are put in, with mentions still in Slack's form (`<@U0123>`), for example to mask what the model should not see:
+
+```python
+import re
+
+def mask_emails(text: str) -> str:
+    return re.sub(r"\S+@\S+", "[EMAIL]", text)
+
+text = build_reply_text(
+    reply, bot_user_id=bot_user_id, display_names=names, rewrite=mask_emails
+)
+```
 
 ### Reading files from the thread
 
@@ -125,6 +154,11 @@ while True:
 | `ToolUse`, `tool_chunks(completed=, started=, error=)` | The chunks that show a tool call starting and finishing |
 | `PLAN_TITLE` | The heading over the tool calls |
 | `WaitingReaction`, `WAITING_REACTION` | The reaction on the post being worked on |
+| `build_reply_text(reply, bot_user_id=, display_names=, rewrite=)` | Read a reply as the text the model is given |
+| `collect_user_ids(replies, bot_user_id=, rewrite=)` | Find the people and apps a thread mentions |
+| `fetch_display_names(client, user_ids)` | Look up what they are called |
+| `pick_display_name(user)` | Pick a name from a `users.info` user |
+| `is_bot_reply(reply, bot_user_id)` | Tell whether a reply is the bot's own |
 | `select_files(replies, bot_user_id=, bot_scopes=, allowed_modalities=)` | Pick the files to download from a thread |
 | `fetch_files(selections, bot_token=, build=)` | Download the picked files and shape each one |
 | `parse_file_input_modalities(value)` | Read a comma-separated list of modalities |
