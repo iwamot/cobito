@@ -23,6 +23,7 @@ from slack_sdk.models.messages.chunk import MarkdownTextChunk
 from slack_sdk.web.async_chat_stream import AsyncChatStream
 from slack_sdk.web.async_client import AsyncWebClient
 
+from cobito._render_logic import ReplyEvent, plan_event, plan_finish
 from cobito._stream_logic import (
     SOFT_MESSAGE_LENGTH,
     PendingAppends,
@@ -32,6 +33,7 @@ from cobito._stream_logic import (
     split_point,
 )
 from cobito._texts import REPLY_FAILURE_TEXT, SHUTDOWN_TEXT
+from cobito._tools import ToolUse
 
 logger = logging.getLogger(__name__)
 
@@ -356,3 +358,55 @@ async def report_reply_failure(
         except Exception:
             logger.debug("Failed to stop the stream", exc_info=True)
     await client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=text)
+
+
+class ReplyRenderer:
+    """Streams a reply's events into a `RotatingChatStream`.
+
+    Text is appended as Markdown, and each tool call shows as a task, in
+    progress while it runs and complete (or failed) once it ends. An app
+    whose events include kinds of its own handles those itself and hands
+    the rest here.
+    """
+
+    def __init__(self, streamer: RotatingChatStream) -> None:
+        """
+        Bind the renderer to the reply's stream.
+
+        Args:
+            streamer (RotatingChatStream): The stream for this reply.
+        """
+        self._streamer = streamer
+        self._active: ToolUse | None = None
+
+    async def handle(self, event: ReplyEvent) -> None:
+        """
+        Append what one event shows.
+
+        Args:
+            event (ReplyEvent): A `TextDelta`, `ToolUse`, or `ToolResult`.
+
+        Returns:
+            None
+        """
+        self._active, appends = plan_event(self._active, event)
+        for append in appends:
+            await self._streamer.append(
+                markdown_text=append.markdown_text, chunks=append.chunks
+            )
+
+    async def finish(self, *, metadata: dict | None = None) -> None:
+        """
+        Close the reply, completing the task of any tool still showing.
+
+        A reply whose events stopped with an exception is not finished here;
+        the caller reports the failure instead (`report_reply_failure`).
+
+        Args:
+            metadata (dict | None): Message metadata for the reply's last
+                message.
+
+        Returns:
+            None
+        """
+        await self._streamer.stop(chunks=plan_finish(self._active), metadata=metadata)
