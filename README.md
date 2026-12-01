@@ -69,6 +69,21 @@ await stream.stop()
 
 The stream opens on its first append, so a reply that fails before it has anything to show leaves no empty message behind. On shutdown, `close_open_streams()` closes every reply still streaming, with a note saying why (`SHUTDOWN_TEXT` unless you pass another).
 
+### Rendering the reply's events
+
+A reply usually arrives as events: text as the model writes it, and each tool call as it starts and ends. `ReplyRenderer` streams them into the `RotatingChatStream`: text as Markdown, and each tool call as a task, in progress while it runs and complete or failed once it ends. Text closes whatever tool was still showing, and a later event of the same call can name a task that started unnamed.
+
+```python
+from cobito import ReplyRenderer, TextDelta, ToolResult, ToolUse
+
+renderer = ReplyRenderer(stream)
+async for event in my_events():  # TextDelta, ToolUse, and ToolResult
+    await renderer.handle(event)
+await renderer.finish()
+```
+
+Events of kinds your app adds — an error the agent streams, a file it made — are yours to handle before passing the rest on.
+
 ### Marking the post being worked on
 
 ```python
@@ -212,6 +227,8 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 | `RotatingChatStream` | A streamed reply that continues in a new message when one fills up |
 | `close_open_streams(markdown_text=SHUTDOWN_TEXT)` | Close every reply still streaming, for shutdown |
 | `note_after_reply(text)` | Set a note off from the reply it is appended to |
+| `ReplyRenderer`, `ReplyRenderer.handle(event)`, `ReplyRenderer.finish(metadata=)` | Stream a reply's text and tool events into a `RotatingChatStream` |
+| `ReplyEvent`, `TextDelta`, `ToolResult` | The events it takes, with `ToolUse` |
 | `ToolUse`, `tool_chunks(completed=, started=, error=)` | The chunks that show a tool call starting and finishing |
 | `PLAN_TITLE` | The heading over the tool calls |
 | `WaitingReaction`, `WAITING_REACTION` | The reaction on the post being worked on |
