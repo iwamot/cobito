@@ -7,7 +7,7 @@ import pytest
 
 from cobito._resend import (
     apply_history_cut,
-    drop_older_turns,
+    drop_older_replies,
     history_cut_metadata,
 )
 
@@ -112,36 +112,18 @@ def test_without_a_bot_id_no_cut_is_read():
     assert apply_history_cut(replies, bot_user_id=None, event_type=EVENT) == replies
 
 
-# --- drop_older_turns ---------------------------------------------------------
+# --- drop_older_replies -------------------------------------------------------
 
-# How many of the older turns the dropping tries drop in all, as the spec
+# How many of the older replies the dropping tries drop in all, as the spec
 # says: the Fibonacci numbers without the repeated 1.
-SPEC_TOTALS = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610]
-
-
-def _thread(answers: tuple[int, ...], *, leading_bot_replies: int = 0) -> list[dict]:
-    """A thread whose turn i is a question and `answers[i]` replies.
-
-    Leading bot replies stand before the first question, as an app's own
-    post can open a thread.
-    """
-    replies = [_reply(f"0.{k}", BOT) for k in range(1, leading_bot_replies + 1)]
-    for i, count in enumerate(answers, start=1):
-        replies.append(_reply(f"{i}.1"))
-        replies.extend(_reply(f"{i}.{j + 2}", BOT) for j in range(count))
-    return replies
-
-
-def _turn_starts(replies: list[dict]) -> list[int]:
-    """Where each turn opens: the first reply, and each reply not the bot's."""
-    return [i for i, r in enumerate(replies) if i == 0 or r["user"] != BOT]
+SPEC_TOTALS = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597]
 
 
 def _tries(replies: list[dict]) -> list[list[dict]]:
     """Every dropping try's result, until the tries say there is no more."""
     results = []
     for attempt in range(1, 50):
-        result = drop_older_turns(replies, bot_user_id=BOT, attempt=attempt)
+        result = drop_older_replies(replies, attempt=attempt)
         if result is None:
             return results
         results.append(result)
@@ -149,21 +131,17 @@ def _tries(replies: list[dict]) -> list[list[dict]]:
 
 
 def _threads():
-    for count in range(1, 9):
-        for answers in product((0, 1, 2), repeat=min(count, 4)):
-            padded = answers + (1,) * (count - len(answers))
-            for leading in (0, 1):
-                yield _thread(padded, leading_bot_replies=leading)
+    """Threads of 1 to 9 replies, with every order of who wrote them."""
+    for count in range(1, 10):
+        for authors in product((PERSON, BOT), repeat=count):
+            yield [_reply(f"{i}.0", user) for i, user in enumerate(authors, 1)]
 
 
-def test_every_try_keeps_the_newest_turn_whole_and_starts_on_a_turn():
+def test_every_try_keeps_the_newest_replies_and_the_newest_one():
     for replies in _threads():
-        starts = _turn_starts(replies)
-        newest = replies[starts[-1] :]
         for result in _tries(replies):
             assert result == replies[len(replies) - len(result) :]
-            assert len(replies) - len(result) in starts
-            assert result[-len(newest) :] == newest
+            assert result[-1] is replies[-1]
 
 
 def test_every_try_sends_less_than_the_one_before():
@@ -172,36 +150,65 @@ def test_every_try_sends_less_than_the_one_before():
         assert lengths == sorted(set(lengths), reverse=True), replies
 
 
-def test_the_tries_drop_the_fibonacci_numbers_of_older_turns_in_all():
+def test_the_tries_drop_the_fibonacci_numbers_of_older_replies_in_all():
     for replies in _threads():
-        older = len(_turn_starts(replies)) - 1
-        dropped = [
-            older - (len(_turn_starts(result)) - 1) for result in _tries(replies)
-        ]
+        older = len(replies) - 1
+        dropped = [len(replies) - len(result) for result in _tries(replies)]
         expected = [min(older, total) for total in SPEC_TOTALS]
-        # The tries go on until every older turn is gone, and no further.
+        # The tries go on until every older reply is gone, and no further.
         assert dropped == (expected[: expected.index(older) + 1] if older else [])
 
 
-def test_a_conversation_of_one_turn_has_nothing_to_drop():
-    assert _tries(_thread((1,))) == []
-    # Replies before the first question make a turn of their own.
-    assert _tries(_thread((), leading_bot_replies=2)) == []
+def test_who_wrote_the_replies_does_not_change_what_is_dropped():
+    for replies in _threads():
+        by_person = [_reply(r["ts"]) for r in replies]
+        assert [_ts(r) for r in _tries(replies)] == [_ts(r) for r in _tries(by_person)]
 
 
-def test_a_long_thread_is_down_to_its_newest_turn_in_a_few_tries():
-    replies = _thread((1,) * 500)
+@pytest.mark.parametrize(
+    "authors, expected",
+    [
+        # A thread the bot opened: what is kept may open on either side.
+        (
+            ["B1", "U1", "B2", "U2", "B3", "U3"],
+            [
+                ["U1", "B2", "U2", "B3", "U3"],
+                ["B2", "U2", "B3", "U3"],
+                ["U2", "B3", "U3"],
+                ["U3"],
+            ],
+        ),
+        # People talking among themselves before calling the bot.
+        (
+            ["U1", "U2", "U3", "B1", "U4"],
+            [["U2", "U3", "B1", "U4"], ["U3", "B1", "U4"], ["B1", "U4"], ["U4"]],
+        ),
+    ],
+)
+def test_the_tries_on_threads_as_they_come(authors, expected):
+    replies = [_reply(label, BOT if label[0] == "B" else PERSON) for label in authors]
+
+    assert [_ts(r) for r in _tries(replies)] == expected
+
+
+def test_a_conversation_of_one_reply_has_nothing_to_drop():
+    assert _tries([_reply("1.0")]) == []
+    assert _tries([_reply("1.0", BOT)]) == []
+
+
+def test_a_long_thread_is_down_to_its_newest_reply_in_a_few_tries():
+    replies = [_reply(f"{i}.0") for i in range(1, 1001)]
 
     tries = _tries(replies)
 
-    assert len(tries) == 14
-    assert tries[-1] == replies[-2:]
+    assert len(tries) == 16
+    assert tries[-1] == replies[-1:]
 
 
-def test_the_replies_are_not_changed():
-    replies = _thread((1, 2, 0, 1), leading_bot_replies=1)
-    original = deepcopy(replies)
+def test_dropping_leaves_the_replies_alone():
+    replies = [_reply(f"{i}.0") for i in range(1, 6)]
+    before = deepcopy(replies)
 
     _tries(replies)
 
-    assert replies == original
+    assert replies == before

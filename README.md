@@ -177,7 +177,7 @@ The ceiling is `MAX_PAYLOAD_BYTES` (30,000,000), a little under what Amazon Bedr
 
 ### Resending a conversation that is too long
 
-When the agent fails before sending anything back, the conversation may have been more than its model takes. `send_with_resend` sends it once more as it was, then drops the oldest turns, as many in all as the Fibonacci numbers say: 1, then 2, 3, 5, 8, and so on. A conversation grows a turn at a time, so one that overflows has usually only just gone past what fitted before, and a turn or two puts it back. The newest turn is always kept, and a turn keeps a question together with the bot's replies to it. A failure after anything arrived is not resent, since the reply has started.
+When the agent fails before sending anything back, the conversation may have been more than its model takes. `send_with_resend` sends it once more as it was, then drops the oldest replies, as many in all as the Fibonacci numbers say: 1, then 2, 3, 5, 8, and so on. A conversation grows a reply or two at a time, so one that overflows has usually only just gone past what fitted before, and a reply or two puts it back, while a failure no shorter conversation avoids gives up after a few tries. The newest reply is always kept. Replies are dropped one by one, whoever wrote them, so what is sent may open on the bot's reply. A failure after anything arrived is not resent, since the reply has started.
 
 You hand over how to send the conversation once. It gets the replies to send, the message metadata for the reply (set when the conversation was cut), and an `Arrival` to pass the reply's events through:
 
@@ -200,7 +200,6 @@ try:
     await send_with_resend(
         replies,
         send,
-        bot_user_id=bot_user_id,
         event_type=EVENT_TYPE,
         resendable=lambda error: not isinstance(error, TimeoutError),
     )
@@ -244,12 +243,12 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 | `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=)` | Cut a thread down to one request |
 | `reply_payload_bytes(reply, bot_user_id=, display_names=, rewrite=)`, `file_payload_bytes(size, overhead_bytes=)`, `MAX_PAYLOAD_BYTES` | The estimates it adds up, and its default ceiling |
 | `REPLY_FAILURE_TEXT`, `TIMEOUT_TEXT`, `SHUTDOWN_TEXT` | The fixed notes for a reply that does not finish |
-| `send_with_resend(replies, send, bot_user_id=, event_type=, resendable=, counts=, log_suffix=)` | Send a conversation, and again smaller each time it fails before replying |
+| `send_with_resend(replies, send, event_type=, resendable=, counts=, log_suffix=)` | Send a conversation, and again smaller each time it fails before replying |
 | `Arrival` | Notes whether a reply's events have started arriving |
 | `report_reply_failure(client, channel_id=, thread_ts=, streamer=, text=REPLY_FAILURE_TEXT)` | Report a failed reply in its thread |
 | `history_cut_metadata(oldest_ts, event_type=)` | The message metadata recording where a conversation was cut |
 | `apply_history_cut(replies, bot_user_id=, event_type=)` | Keep the replies from the last recorded cut |
-| `drop_older_turns(replies, bot_user_id=, attempt=)` | Drop the oldest turns for one try |
+| `drop_older_replies(replies, attempt=)` | Drop the oldest replies for one try |
 
 ## License
 
