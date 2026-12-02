@@ -212,6 +212,19 @@ except Exception:
 
 The metadata is `history_cut_metadata`; put it on the reply's last message (`stop(metadata=...)`), and `apply_history_cut` reads it back from the thread, so the next turn starts from what fitted. `get_replies` reads the thread with the metadata. The event type is yours to name; a cut recorded under another type is ignored. `resendable` leaves out failures no shorter conversation can avoid, and `counts` leaves out events that should not count as the reply having started, such as an error the agent streams as an event. `report_reply_failure` finishes a reply that has opened a message with a note, or posts the note as a new reply. The note is `REPLY_FAILURE_TEXT` unless you pass another; pass `TIMEOUT_TEXT` for a reply that went quiet. `close_open_streams` closes the replies still streaming on shutdown with `SHUTDOWN_TEXT`. The three notes are fixed, so the frame around the conversation reads the same on every app built on cobito.
 
+### Answering a request from outside Slack
+
+A request can reach the bot without anyone mentioning it, as a message on a queue: a JSON object with `channel` and `text`, and optionally `title`, `user`, and `thread_ts`. `parse_queued_request` reads it as a `QueuedRequest`, and raises `NotARequestError` (a `ValueError`) for a body that is not one, which no later try reads differently. `post_opening` posts the answer's opening — the title in bold, or the text as it came — at the top of the channel, or into the thread the request names, and returns the thread to stream the reply into. Stream it there as you would a reply to a mention, handing the agent the request's text as a person's message.
+
+```python
+from cobito import parse_queued_request, post_opening
+
+request = parse_queued_request(body)
+thread_ts = await post_opening(client, request)
+```
+
+The opening post stays in the thread, so later turns read what the bot was asked, and since the bot made it, people carry the thread on without mentioning the bot. Slack takes about 12,000 characters in one post, so a longer text needs a `title`.
+
 ## API
 
 | Name | What it does |
@@ -249,6 +262,8 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 | `history_cut_metadata(oldest_ts, event_type=)` | The message metadata recording where a conversation was cut |
 | `apply_history_cut(replies, bot_user_id=, event_type=)` | Keep the replies from the last recorded cut |
 | `drop_older_replies(replies, attempt=)` | Drop the oldest replies for one try |
+| `parse_queued_request(body)`, `QueuedRequest`, `NotARequestError` | Read a queued message's body as a request |
+| `post_opening(client, request)`, `opening_text(request)` | Post the opening of the answer to a request, and say what it reads |
 
 ## License
 
