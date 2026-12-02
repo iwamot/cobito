@@ -58,8 +58,9 @@ def build_reply_text(
 
     Returns:
         str: The bot's own reply as its blocks read, everyone else's as they
-            typed it behind their name. Empty only for a reply of the bot's
-            that says nothing — anyone else's always carries its speaker.
+            typed it behind their name, or alone when it has no speaker.
+            Empty only for a reply of the bot's that says nothing, or for one
+            with no speaker that says nothing.
     """
     return _named(_said(reply, bot_user_id, rewrite), display_names or {})
 
@@ -137,10 +138,14 @@ def _behind_speaker(reply: dict, text: str) -> str:
     """Put a reply's speaker in front of its words.
 
     An ID goes as the mention that `_named` goes on to name, and anything
-    else as the name it already is: an incoming webhook posts under one.
+    else as the name it already is: an incoming webhook posts under one. A
+    reply with no speaker at all, such as a request an app hands over on
+    nobody's behalf, is its words alone.
     """
     speaker = reply.get("user", reply.get("username"))
-    if isinstance(speaker, str) and _SLACK_ID.fullmatch(speaker):
+    if not isinstance(speaker, str):
+        return text
+    if _SLACK_ID.fullmatch(speaker):
         return f"<@{speaker}>: {text}"
     return f"@{speaker}: {text}"
 
