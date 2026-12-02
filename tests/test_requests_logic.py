@@ -18,7 +18,6 @@ def test_a_full_request_is_read_whole():
             "channel": "C1",
             "text": "Summarize yesterday's issues.",
             "title": "Yesterday's issues",
-            "user": "U1",
             "thread_ts": "1796208575.627849",
         }
     )
@@ -27,7 +26,6 @@ def test_a_full_request_is_read_whole():
         channel="C1",
         text="Summarize yesterday's issues.",
         title="Yesterday's issues",
-        user="U1",
         thread_ts="1796208575.627849",
     )
 
@@ -39,15 +37,14 @@ def test_a_request_needs_only_a_channel_and_text():
 
 
 def test_optional_fields_sent_as_null_are_absent():
-    body = json.dumps(
-        {"channel": "C1", "text": "hi", "title": None, "user": None, "thread_ts": None}
-    )
+    body = json.dumps({"channel": "C1", "text": "hi", "title": None, "thread_ts": None})
 
     assert parse_queued_request(body) == QueuedRequest(channel="C1", text="hi")
 
 
 def test_keys_a_request_does_not_have_are_left_alone():
-    body = json.dumps({"channel": "C1", "text": "hi", "priority": 3})
+    # A user included: a request is nobody's, whoever it names.
+    body = json.dumps({"channel": "C1", "text": "hi", "priority": 3, "user": "U1"})
 
     assert parse_queued_request(body) == QueuedRequest(channel="C1", text="hi")
 
@@ -63,7 +60,6 @@ def test_keys_a_request_does_not_have_are_left_alone():
         json.dumps({"channel": 1, "text": "hi"}),
         json.dumps({"channel": "C1", "text": ["hi"]}),
         json.dumps({"channel": "C1", "text": "hi", "title": 1}),
-        json.dumps({"channel": "C1", "text": "hi", "user": {"id": "U1"}}),
         json.dumps({"channel": "C1", "text": "hi", "thread_ts": 1796208575.627849}),
     ],
 )

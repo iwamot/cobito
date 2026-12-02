@@ -214,7 +214,7 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 
 ### Answering a request from outside Slack
 
-A request can reach the bot without anyone mentioning it, as a message on a queue: a JSON object with `channel` and `text`, and optionally `title`, `user`, and `thread_ts`. `parse_queued_request` reads it as a `QueuedRequest`, and raises `NotARequestError` (a `ValueError`) for a body that is not one, which no later try reads differently. `post_opening` posts the answer's opening — the title in bold, or the text as it came — at the top of the channel, or into the thread the request names, and returns the thread to stream the reply into. Stream it there as you would a reply to a mention, handing the agent the request's text as a person's message.
+A request can reach the bot without anyone mentioning it, as a message on a queue: a JSON object with `channel` and `text`, and optionally `title` and `thread_ts`. `parse_queued_request` reads it as a `QueuedRequest`, and raises `NotARequestError` (a `ValueError`) for a body that is not one, which no later try reads differently. `post_opening` posts the answer's opening — the title in bold, or the text as it came — at the top of the channel, or into the thread the request names, and returns the thread to stream the reply into. Stream it there as you would a reply to a mention, handing the agent the request's text as a message from nobody in particular: whoever sends it is no Slack user anything can verify, so a request names none.
 
 ```python
 from cobito import parse_queued_request, post_opening
