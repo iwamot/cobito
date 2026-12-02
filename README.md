@@ -223,7 +223,7 @@ request = parse_queued_request(body)
 thread_ts = await post_opening(client, request)
 ```
 
-The opening post stays in the thread, so later turns read what the bot was asked, and since the bot made it, people carry the thread on without mentioning the bot. Slack takes about 12,000 characters in one post, so a longer text needs a `title`.
+The opening post stays in the thread, and since the bot made it, people carry the thread on without mentioning the bot. The text itself is not posted, so later turns read the opening post alone, which is just the title when there is one. Slack takes about 12,000 characters in one post, so a longer text needs a `title`.
 
 `poll_queue` takes the requests off an Amazon SQS FIFO queue and answers each with `answer`, until cancelled. You make the SQS client, such as boto3's, so the AWS SDK, the credentials and the region are yours; cobito does not depend on them. `answer` gets the request and the thread, streams the reply there, and reports its own failures in the thread:
 
