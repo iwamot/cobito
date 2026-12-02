@@ -45,9 +45,10 @@ def test_only_the_bots_user_id_makes_a_bot_reply():
     [
         ({"user": "U0123456", "text": "hello"}, "@U0123456: hello"),
         # Whoever is not an ID is a name already: an incoming webhook posts
-        # under one, and a message from nobody at all has none.
+        # under one.
         ({"username": "some-webhook", "text": "hi"}, "@some-webhook: hi"),
-        ({"text": "yo"}, "@None: yo"),
+        # A message from nobody at all is its words alone.
+        ({"text": "yo"}, "yo"),
     ],
 )
 def test_everyone_but_the_bot_speaks_behind_their_name(reply, expected):
