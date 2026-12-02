@@ -19,7 +19,7 @@ cobito is asynchronous and works with slack-sdk's `AsyncWebClient`, as Bolt's `A
 
 ### Deciding whether to answer, and reading the conversation
 
-`is_addressed_to_bot` tells whether a post is meant for the bot: it mentions the bot, it is in a DM with the bot, or it is in a thread whose parent post mentions the bot. `get_replies` reads the conversation the post belongs to: the whole thread (its newest 1000 replies, with message metadata), or the post alone when it is outside a thread. Replies go in the thread `determine_thread_ts_to_reply` gives. A `ParentMentions` remembers which threads' parent posts mention the bot, so a busy thread is not looked up on every reply; make one per bot and keep it.
+`is_addressed_to_bot` tells whether a post is meant for the bot: it mentions the bot, it is in a DM with the bot, or it is in a thread whose parent post mentions the bot or was made by the bot, so that people can carry on a thread the bot started without mentioning it. `get_replies` reads the conversation the post belongs to: the whole thread (its newest 1000 replies, with message metadata), or the post alone when it is outside a thread. Replies go in the thread `determine_thread_ts_to_reply` gives. A `ParentMentions` remembers which threads' parent posts make them the bot's, so a busy thread is not looked up on every reply; make one per bot and keep it.
 
 ```python
 from cobito import (
@@ -220,7 +220,7 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 | `is_retried_request(headers)` | Tell whether a request is Slack redelivering an event it sent before |
 | `is_post_from_bot(payload)` | Tell whether a post was made by a bot or an app |
 | `is_addressed_to_bot(client, payload, channel_id=, bot_user_id=, parent_mentions=)` | Tell whether a post is meant for the bot |
-| `ParentMentions` | Remember which threads' parent posts mention the bot |
+| `ParentMentions` | Remember which threads' parent posts make them the bot's |
 | `determine_thread_ts_to_reply(payload)` | Say which thread to reply in |
 | `get_replies(client, payload, channel_id=, user_id=)` | Read the conversation a post belongs to |
 | `build_reply_from_post(payload, user_id)` | Take a post outside a thread as the reply that opens a conversation |

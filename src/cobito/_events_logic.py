@@ -82,6 +82,22 @@ def is_post_mentioned(bot_user_id: str | None, post: dict | None) -> bool:
     return post is not None and f"<@{bot_user_id}>" in post.get("text", "")
 
 
+def is_own_post(bot_user_id: str | None, post: dict | None) -> bool:
+    """
+    Tell whether a post was made by the bot itself.
+
+    Args:
+        bot_user_id (str | None): The bot's own user ID.
+        post (dict | None): The Slack post, if there is one.
+
+    Returns:
+        bool: True if the post's author is the bot.
+    """
+    return (
+        bot_user_id is not None and post is not None and post.get("user") == bot_user_id
+    )
+
+
 def determine_thread_ts_to_reply(payload: dict) -> str:
     """
     Say which thread to reply in.
