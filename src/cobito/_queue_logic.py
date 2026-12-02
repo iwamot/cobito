@@ -1,0 +1,60 @@
+"""Pure logic for taking requests off a queue.
+
+A message stays on the queue, out of sight, while it is being answered, and
+comes off once it is done with. Hidden but not removed, it holds back the
+messages behind it in its FIFO message group, so the requests for one thread
+are answered in the order they were sent. The time it stays hidden is renewed
+while the answer runs, however long that is.
+"""
+
+from __future__ import annotations
+
+from typing import NotRequired, TypedDict
+
+# How long a received message stays hidden from other receives, and how often
+# that is renewed while it is answered. The renewal comes well inside the
+# time, so a slow call to renew it does not let the message reappear.
+VISIBILITY_SECONDS = 300
+RENEW_EVERY_SECONDS = 120
+
+# A receive waits this long for a message before coming back empty: the most
+# SQS allows, so an idle queue costs the fewest requests.
+WAIT_SECONDS = 20
+
+# The most messages one receive takes, which is also SQS's cap.
+MAX_MESSAGES_PER_RECEIVE = 10
+
+# How long to wait before receiving again after receives keep failing.
+MAX_RECEIVE_BACKOFF_SECONDS = 60
+
+
+def receive_backoff_seconds(failures: int) -> int:
+    """
+    Say how long to wait after a run of failed receives.
+
+    Doubles from one second with each failure in a row, up to a minute, so a
+    queue that cannot be read does not turn into a tight loop.
+
+    Args:
+        failures (int): The failed receives in a row so far, from 1.
+
+    Returns:
+        int: The seconds to wait before the next receive.
+    """
+    return min(MAX_RECEIVE_BACKOFF_SECONDS, 2 ** min(failures - 1, 16))
+
+
+class ReceivedMessage(TypedDict):
+    """The part of a received SQS message this reads."""
+
+    Body: str
+    ReceiptHandle: str
+
+
+class ReceiveMessageResponse(TypedDict):
+    """The part of a ReceiveMessage response this reads.
+
+    `Messages` is left out when the receive came back empty.
+    """
+
+    Messages: NotRequired[list[ReceivedMessage]]
