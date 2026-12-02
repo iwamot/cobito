@@ -25,10 +25,9 @@ class QueuedRequest:
 
     Attributes:
         channel (str): The ID of the channel to answer in.
-        text (str): What the bot is asked, handed to the agent as a person's
-            message.
+        text (str): What the bot is asked, handed to the agent as a message
+            from nobody in particular.
         title (str | None): A heading for the opening post.
-        user (str | None): The ID of the person asking, if anyone is.
         thread_ts (str | None): The thread to answer in, when the request
             carries on an existing one.
     """
@@ -36,7 +35,6 @@ class QueuedRequest:
     channel: str
     text: str
     title: str | None = None
-    user: str | None = None
     thread_ts: str | None = None
 
 
@@ -45,7 +43,9 @@ def parse_queued_request(body: str) -> QueuedRequest:
     Read a queued message's body as a request.
 
     The body is a JSON object with `channel` and `text`, and optionally
-    `title`, `user`, and `thread_ts`, all strings. Other keys are left alone.
+    `title` and `thread_ts`, all strings. Other keys are left alone. A
+    request is nobody's in particular: whoever sends it is no Slack user
+    anything can verify.
 
     Args:
         body (str): The message body.
@@ -66,7 +66,6 @@ def parse_queued_request(body: str) -> QueuedRequest:
         channel=_string(data, "channel"),
         text=_string(data, "text"),
         title=_optional_string(data, "title"),
-        user=_optional_string(data, "user"),
         thread_ts=_optional_string(data, "thread_ts"),
     )
 
