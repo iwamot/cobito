@@ -28,6 +28,13 @@ from cobito._payload_logic import (
 from cobito._reaction import WAITING_REACTION, WaitingReaction
 from cobito._render_logic import ReplyEvent, TextDelta, ToolResult
 from cobito._replying import Arrival, send_with_resend
+from cobito._requests import post_opening
+from cobito._requests_logic import (
+    NotARequestError,
+    QueuedRequest,
+    opening_text,
+    parse_queued_request,
+)
 from cobito._resend import apply_history_cut, drop_older_replies, history_cut_metadata
 from cobito._stream import (
     ReplyRenderer,
@@ -65,7 +72,9 @@ __all__ = [
     "DisplayNames",
     "FileToFetch",
     "Modality",
+    "NotARequestError",
     "ParentMentions",
+    "QueuedRequest",
     "ReplyEvent",
     "ReplyRenderer",
     "RotatingChatStream",
@@ -91,8 +100,11 @@ __all__ = [
     "is_post_from_bot",
     "is_retried_request",
     "note_after_reply",
+    "opening_text",
     "parse_file_input_modalities",
+    "parse_queued_request",
     "pick_display_name",
+    "post_opening",
     "reply_payload_bytes",
     "report_reply_failure",
     "select_files",
