@@ -25,6 +25,7 @@ from cobito._payload_logic import (
     file_payload_bytes,
     reply_payload_bytes,
 )
+from cobito._queue import QueueClient, answer_queued_message, poll_queue
 from cobito._reaction import WAITING_REACTION, WaitingReaction
 from cobito._render_logic import ReplyEvent, TextDelta, ToolResult
 from cobito._replying import Arrival, send_with_resend
@@ -74,6 +75,7 @@ __all__ = [
     "Modality",
     "NotARequestError",
     "ParentMentions",
+    "QueueClient",
     "QueuedRequest",
     "ReplyEvent",
     "ReplyRenderer",
@@ -83,6 +85,7 @@ __all__ = [
     "ToolUse",
     "WaitingReaction",
     "__version__",
+    "answer_queued_message",
     "apply_history_cut",
     "build_reply_from_post",
     "build_reply_text",
@@ -104,6 +107,7 @@ __all__ = [
     "parse_file_input_modalities",
     "parse_queued_request",
     "pick_display_name",
+    "poll_queue",
     "post_opening",
     "reply_payload_bytes",
     "report_reply_failure",

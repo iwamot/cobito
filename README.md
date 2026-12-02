@@ -225,6 +225,25 @@ thread_ts = await post_opening(client, request)
 
 The opening post stays in the thread, so later turns read what the bot was asked, and since the bot made it, people carry the thread on without mentioning the bot. Slack takes about 12,000 characters in one post, so a longer text needs a `title`.
 
+`poll_queue` takes the requests off an Amazon SQS FIFO queue and answers each with `answer`, until cancelled. You make the SQS client, such as boto3's, so the AWS SDK, the credentials and the region are yours; cobito does not depend on them. `answer` gets the request and the thread, streams the reply there, and reports its own failures in the thread:
+
+```python
+import asyncio
+
+import boto3
+from cobito import poll_queue
+
+
+async def answer(request, thread_ts):
+    ...  # stream the reply into thread_ts, the request's text as a person's message
+
+
+sqs = boto3.client("sqs")
+asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
+```
+
+A receive waits up to 20 seconds, so a request is taken up as soon as it arrives. A message stays hidden while it is answered, renewed for as long as that takes, so the requests in one FIFO message group are answered in the order they were sent. It comes off the queue once the opening is posted and the answer has run, whether or not the answer succeeded, so nothing is answered twice; a message whose opening could not be posted is left for the queue to deliver again, and one that is not a request is dropped. Give the queue a dead-letter queue (`maxReceiveCount`) for messages that keep failing. Where the messages arrive some other way, such as an AWS Lambda SQS trigger, `answer_queued_message` does the same for one message and tells whether it is done with.
+
 ## API
 
 | Name | What it does |
@@ -264,6 +283,8 @@ The opening post stays in the thread, so later turns read what the bot was asked
 | `drop_older_replies(replies, attempt=)` | Drop the oldest replies for one try |
 | `parse_queued_request(body)`, `QueuedRequest`, `NotARequestError` | Read a queued message's body as a request |
 | `post_opening(client, request)`, `opening_text(request)` | Post the opening of the answer to a request, and say what it reads |
+| `poll_queue(sqs, queue_url, client, answer, max_in_flight=)`, `QueueClient` | Answer the requests that arrive on an SQS queue, until cancelled |
+| `answer_queued_message(client, body, answer)` | Answer one queued message, and tell whether it is done with |
 
 ## License
 
