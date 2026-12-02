@@ -15,10 +15,10 @@ this is shown in the thread.
 The metadata's event type is the app's to name, so that each app reads only
 the cuts it recorded itself.
 
-A turn opens with a reply from someone other than the bot and holds the
-bot's replies to it, so a question is never kept without its answer or the
-other way round. Replies before the first such reply count as a turn of
-their own.
+Replies are dropped one by one, whoever wrote them: a thread is not a strict
+exchange of questions and answers — people talk among themselves before
+calling the bot, and the bot can open a thread itself — so what is kept may
+open on the bot's reply as well as on a person's.
 """
 
 from __future__ import annotations
@@ -98,50 +98,34 @@ def _ts_key(ts: str) -> tuple[int, int]:
     return int(seconds), int(fraction.ljust(6, "0")[:6]) if fraction else 0
 
 
-def drop_older_turns(
-    replies: list[dict], *, bot_user_id: str | None, attempt: int
-) -> list[dict] | None:
+def drop_older_replies(replies: list[dict], *, attempt: int) -> list[dict] | None:
     """
-    Drop the oldest turns of a conversation for one dropping try.
+    Drop the oldest replies of a conversation for one dropping try.
 
-    The newest turn is always kept. Of the turns before it, the tries drop
+    The newest reply is always kept. Of the replies before it, the tries drop
     1, 2, 3, 5, 8, ... in all — the Fibonacci numbers without the repeated
     1, so that every try sends less than the one before — or all of them
     once there are fewer.
 
     Args:
         replies (list[dict]): Slack replies in chronological order.
-        bot_user_id (str | None): The bot's own user ID.
         attempt (int): Which dropping try this is, from 1.
 
     Returns:
         list[dict] | None: The newer replies, or None when the previous try
-            already left only the newest turn, so there is nothing more to
+            already left only the newest reply, so there is nothing more to
             drop.
     """
-    turns = _turns(replies, bot_user_id)
-    older = len(turns) - 1
+    older = len(replies) - 1
     previous = 0 if attempt == 1 else _dropped(older, attempt - 1)
     if previous >= older:
         return None
-    kept = turns[_dropped(older, attempt) :]
-    return [reply for turn in kept for reply in turn]
+    return replies[_dropped(older, attempt) :]
 
 
 def _dropped(older: int, attempt: int) -> int:
-    """How many of the older turns a dropping try drops in all."""
+    """How many of the older replies a dropping try drops in all."""
     total, following = 1, 2
     for _ in range(attempt - 1):
         total, following = following, total + following
     return min(older, total)
-
-
-def _turns(replies: list[dict], bot_user_id: str | None) -> list[list[dict]]:
-    """Group replies into turns, each opening with a reply not from the bot."""
-    turns: list[list[dict]] = []
-    for reply in replies:
-        from_bot = bot_user_id is not None and reply.get("user") == bot_user_id
-        if not from_bot or not turns:
-            turns.append([])
-        turns[-1].append(reply)
-    return turns

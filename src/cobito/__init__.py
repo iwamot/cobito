@@ -28,7 +28,7 @@ from cobito._payload_logic import (
 from cobito._reaction import WAITING_REACTION, WaitingReaction
 from cobito._render_logic import ReplyEvent, TextDelta, ToolResult
 from cobito._replying import Arrival, send_with_resend
-from cobito._resend import apply_history_cut, drop_older_turns, history_cut_metadata
+from cobito._resend import apply_history_cut, drop_older_replies, history_cut_metadata
 from cobito._stream import (
     ReplyRenderer,
     RotatingChatStream,
@@ -81,7 +81,7 @@ __all__ = [
     "collect_user_ids",
     "compact_to_payload_budget",
     "determine_thread_ts_to_reply",
-    "drop_older_turns",
+    "drop_older_replies",
     "fetch_files",
     "file_payload_bytes",
     "get_replies",
