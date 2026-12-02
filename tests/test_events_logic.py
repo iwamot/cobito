@@ -7,6 +7,7 @@ import pytest
 from cobito._events_logic import (
     build_reply_from_post,
     determine_thread_ts_to_reply,
+    is_own_post,
     is_post_from_bot,
     is_post_in_dm,
     is_post_mentioned,
@@ -57,6 +58,28 @@ def test_is_post_in_dm(payload, expected):
 )
 def test_is_post_mentioned(bot_user_id, post, expected):
     result = is_post_mentioned(bot_user_id, post)
+
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    "bot_user_id, post, expected",
+    [
+        # A post the bot made, as conversations.history returns it.
+        ("U12345", {"user": "U12345", "bot_id": "B1", "text": "Today"}, True),
+        # Another app's bot, and a person: not the bot's own.
+        ("U12345", {"user": "U99999", "bot_id": "B2", "text": "Today"}, False),
+        ("U12345", {"user": "U67890", "text": "Today"}, False),
+        # A legacy bot message carries no user at all.
+        ("U12345", {"bot_id": "B1", "subtype": "bot_message"}, False),
+        ("U12345", None, False),
+        # Without its own ID the bot cannot tell, even from a post with no user.
+        (None, {"bot_id": "B1", "subtype": "bot_message"}, False),
+        (None, {"user": "U12345"}, False),
+    ],
+)
+def test_is_own_post(bot_user_id, post, expected):
+    result = is_own_post(bot_user_id, post)
 
     assert result == expected
 

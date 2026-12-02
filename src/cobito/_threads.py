@@ -7,13 +7,16 @@ from slack_sdk.web.async_client import AsyncWebClient
 from cobito._events_logic import (
     MAX_THREAD_REPLIES,
     build_reply_from_post,
+    is_own_post,
     is_post_in_dm,
     is_post_mentioned,
 )
 
 
 class ParentMentions:
-    """Whether each thread's parent post mentions the bot, as found so far.
+    """Whether each thread's parent post makes the thread the bot's, as found so far.
+
+    A parent post does when it mentions the bot or was made by the bot.
 
     Without this, every reply in every thread the bot can see would cost a
     conversations.history call. A parent edited after the first check can
@@ -41,8 +44,8 @@ class ParentMentions:
             thread_ts (str): The thread's timestamp.
 
         Returns:
-            bool | None: Whether its parent mentions the bot, or None when
-                the thread has not been checked.
+            bool | None: Whether its parent makes the thread the bot's, or
+                None when the thread has not been checked.
         """
         return self._mentioned.get((channel_id, thread_ts))
 
@@ -53,7 +56,7 @@ class ParentMentions:
         Args:
             channel_id (str): The thread's channel.
             thread_ts (str): The thread's timestamp.
-            mentioned (bool): Whether its parent mentions the bot.
+            mentioned (bool): Whether its parent makes the thread the bot's.
 
         Returns:
             None
@@ -76,7 +79,9 @@ async def is_addressed_to_bot(
     Tell whether a post is meant for the bot.
 
     It is when it mentions the bot, when it is made in a DM with the bot, or
-    when it is made in a thread whose parent post mentions the bot.
+    when it is made in a thread whose parent post mentions the bot or was
+    made by the bot. A thread the bot started is one people continue
+    without mentioning it.
 
     Args:
         client (AsyncWebClient): The Slack Web API client.
@@ -92,7 +97,7 @@ async def is_addressed_to_bot(
     return (
         is_post_mentioned(bot_user_id, payload)
         or is_post_in_dm(payload)
-        or await _has_parent_post_mentioned(
+        or await _is_bots_thread(
             client,
             payload,
             channel_id=channel_id,
@@ -142,7 +147,7 @@ async def get_replies(
     return response.get("messages", [])
 
 
-async def _has_parent_post_mentioned(
+async def _is_bots_thread(
     client: AsyncWebClient,
     payload: dict,
     *,
@@ -150,7 +155,7 @@ async def _has_parent_post_mentioned(
     bot_user_id: str | None,
     parent_mentions: ParentMentions,
 ) -> bool:
-    """Tell whether the parent post of the thread mentions the bot."""
+    """Tell whether the thread's parent post mentions the bot or is the bot's own."""
     thread_ts = payload.get("thread_ts")
     if not isinstance(thread_ts, str):
         return False
@@ -161,6 +166,7 @@ async def _has_parent_post_mentioned(
         channel=channel_id, latest=thread_ts, limit=1, inclusive=True
     )
     posts: list[dict] = response.get("messages", [])
-    mentioned = is_post_mentioned(bot_user_id, posts[0] if posts else None)
-    parent_mentions.remember(channel_id, thread_ts, mentioned)
-    return mentioned
+    parent = posts[0] if posts else None
+    bots = is_post_mentioned(bot_user_id, parent) or is_own_post(bot_user_id, parent)
+    parent_mentions.remember(channel_id, thread_ts, bots)
+    return bots
