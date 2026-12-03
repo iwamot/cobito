@@ -97,7 +97,8 @@ def add_request(
 
     The request is nobody's, so it carries no user, and reaches the agent as
     its words alone. An opening that posted the prompt gives way to it, so
-    that the agent is not told the same thing twice.
+    that the agent is not told the same thing twice. That is the newest
+    opening, which people may have written after already.
 
     Args:
         replies (list[dict]): The thread's replies, the opening among them.
@@ -107,10 +108,14 @@ def add_request(
     Returns:
         list[dict]: The replies, ending on the request.
     """
-    newest = replies[-1]
-    repeated = not request.slack_message and is_opening_post(newest, bot_user_id)
-    kept = replies[:-1] if repeated else replies
-    return [*kept, {"text": request.prompt, "ts": newest["ts"]}]
+    openings = [
+        index
+        for index, reply in enumerate(replies)
+        if is_opening_post(reply, bot_user_id)
+    ]
+    repeated = openings[-1:] if not request.slack_message else []
+    kept = [reply for index, reply in enumerate(replies) if index not in repeated]
+    return [*kept, {"text": request.prompt, "ts": replies[-1]["ts"]}]
 
 
 def _string(data: dict, key: str) -> str:

@@ -21,6 +21,7 @@ outside Slack: the bot's replies that a try would open on are dropped with it.
 
 from __future__ import annotations
 
+from cobito._events_logic import is_own_post
 from cobito._thread_logic import is_bot_reply, start_on_a_person
 
 
@@ -108,8 +109,9 @@ def drop_older_replies(
 
     The tries drop 1, 2, 3, 5, 8, ... in all — the Fibonacci numbers without
     the repeated 1 — and then whatever replies of the bot's come next, so
-    that what is sent opens on a person's reply. The newest reply that is not
-    the bot's is always kept. A number that comes to the same conversation as
+    that what is sent opens on a person's reply. The newest reply that the bot
+    did not post is always kept: an opening posted after it is not what is
+    being answered. A number that comes to the same conversation as
     the one before is passed over, so every try sends less.
 
     Args:
@@ -122,9 +124,17 @@ def drop_older_replies(
             already left as little as there can be, so there is nothing more
             to drop.
     """
+    asked = max(
+        (
+            index
+            for index, reply in enumerate(replies)
+            if not is_own_post(bot_user_id, reply)
+        ),
+        default=len(replies) - 1,
+    )
     starts = [
         index
-        for index, reply in enumerate(replies)
+        for index, reply in enumerate(replies[: asked + 1])
         if index and not is_bot_reply(reply, bot_user_id)
     ]
     total, following = 1, 2

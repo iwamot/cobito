@@ -219,6 +219,19 @@ def test_an_opening_post_can_open_what_is_kept():
     assert [_ts(r) for r in _tries(replies)] == [["2.0", "3.0", "4.0"], ["4.0"]]
 
 
+def test_openings_posted_after_what_is_asked_never_stand_alone():
+    for count in range(1, 6):
+        for authors in product((PERSON, BOT), repeat=count):
+            asked = [_reply(f"{i}.0", user) for i, user in enumerate(authors, 1)]
+            late = [
+                _reply(f"{count + i}.0", BOT, metadata=OPENING_METADATA)
+                for i in range(1, 3)
+            ]
+            if PERSON in authors:
+                # The same tries, each with the openings behind it.
+                assert _tries(asked + late) == [r + late for r in _tries(asked)]
+
+
 def test_a_conversation_of_one_reply_has_nothing_to_drop():
     assert _tries([_reply("1.0")]) == []
     assert _tries([_reply("1.0", BOT)]) == []

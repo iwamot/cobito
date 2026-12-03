@@ -109,7 +109,9 @@ OPENING = {"user": BOT, "text": "posted", "ts": "2.0", "metadata": OPENING_METAD
         ([PERSONS, OPENING], None, ["hello", "Do it."]),
         # An earlier request's opening stays.
         ([OPENING, PERSONS, OPENING], "", ["posted", "hello", "Do it."]),
-        ([OPENING, PERSONS], None, ["posted", "hello", "Do it."]),
+        # Someone wrote before the thread was read.
+        ([OPENING, PERSONS], None, ["hello", "Do it."]),
+        ([OPENING, PERSONS], "posted", ["posted", "hello", "Do it."]),
     ],
 )
 def test_a_request_ends_the_conversation(replies, slack_message, expected):
