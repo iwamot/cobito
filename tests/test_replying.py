@@ -49,7 +49,9 @@ def _sender(outcomes: list[tuple[list[object], bool]]):
 
 
 def _run(send, replies: list[dict], **kwargs) -> None:
-    asyncio.run(send_with_resend(replies, send, event_type=EVENT, **kwargs))
+    asyncio.run(
+        send_with_resend(replies, send, bot_user_id=BOT, event_type=EVENT, **kwargs)
+    )
 
 
 def test_a_reply_that_succeeds_is_sent_once_uncut():
@@ -78,9 +80,9 @@ def test_then_the_oldest_replies_go_and_the_cut_is_recorded():
     _run(send, replies)
 
     sent, metadata = calls[2]
-    # The first dropping try drops the oldest reply.
-    assert sent == [r["ts"] for r in replies[1:]]
-    assert metadata == history_cut_metadata("0.2", event_type=EVENT)
+    # The first dropping try drops the oldest reply and the answer to it.
+    assert sent == [r["ts"] for r in replies[2:]]
+    assert metadata == history_cut_metadata("1.1", event_type=EVENT)
 
 
 def test_the_tries_end_with_the_last_failure_once_nothing_is_left_to_drop():
@@ -147,5 +149,5 @@ def test_each_resend_is_logged_with_the_suffix(caplog):
     resending = "The reply failed before anything arrived; resending"
     assert [r.getMessage() for r in caplog.records] == [
         f"{resending} 22 of 22 replies (session: s-1)",
-        f"{resending} 21 of 22 replies (session: s-1)",
+        f"{resending} 20 of 22 replies (session: s-1)",
     ]

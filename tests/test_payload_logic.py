@@ -125,6 +125,16 @@ def test_nothing_is_dropped_when_it_already_fits():
     assert _compact(replies, ["F1"], MAX_PAYLOAD_BYTES) == (["old", "new"], ["F1"])
 
 
+def test_the_bots_replies_go_with_what_they_answered():
+    replies = [
+        _reply("U0AAA", "x" * 1_000),
+        _reply("UBOT", "answer"),
+        _reply("U0AAA", "new"),
+    ]
+
+    assert _compact(replies, [], 1_000) == (["new"], [])
+
+
 def test_the_last_attachment_goes_before_any_message():
     replies = [
         _reply("U0AAA", "old", [("F1", 3_000_000), ("F2", 3_000_000)]),
@@ -299,14 +309,19 @@ def test_the_thread_that_survives_fits_and_is_cut_only_from_the_oldest_end():
                     restored = selected_of_oldest[len(kept_of_oldest)]
                     assert estimate + _file_bytes(sizes_by_id[restored]) > budget
                 elif len(kept_replies) < len(replies):
-                    restored_reply = replies[len(replies) - len(kept_replies) - 1]
+                    # The bot's replies go along with the person's before them.
+                    dropped = replies[: len(replies) - len(kept_replies)]
+                    people = [i for i, r in enumerate(dropped) if r["user"] != "UBOT"]
+                    restored_replies = dropped[people[-1] if people else 0 :]
                     assert (
                         estimate
-                        + reply_payload_bytes(
-                            restored_reply, bot_user_id="UBOT", display_names={}
+                        + sum(
+                            reply_payload_bytes(r, bot_user_id="UBOT", display_names={})
+                            for r in restored_replies
                         )
                         > budget
                     ), case
+                    assert kept_replies[0]["user"] != "UBOT" or len(kept_replies) == 1
 
 
 def test_a_file_several_replies_carry_is_counted_once_per_reply():

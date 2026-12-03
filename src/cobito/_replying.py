@@ -56,6 +56,7 @@ async def send_with_resend(
     replies: list[dict],
     send: Callable[[list[dict], dict | None, Arrival], Awaitable[None]],
     *,
+    bot_user_id: str | None,
     event_type: str,
     resendable: Callable[[Exception], bool] | None = None,
     counts: Callable[[object], bool] | None = None,
@@ -67,7 +68,7 @@ async def send_with_resend(
     A failure before anything arrived may be a conversation longer than the
     model takes. It is sent once more as it was, so that a passing failure
     costs nothing, and then with its oldest replies dropped
-    (`drop_older_replies`) until it is down to the newest reply. A try that sent a shortened
+    (`drop_older_replies`) until there is nothing more to drop. A try that sent a shortened
     conversation records where it was cut in the reply's metadata
     (`history_cut_metadata`), so the next turn starts from there. Each resend
     is logged as a warning; nothing is shown in the thread.
@@ -80,6 +81,7 @@ async def send_with_resend(
             to send, the metadata for the reply's message (None unless the
             conversation was cut), and an `Arrival` to watch the reply's
             events through. It raises when the reply fails.
+        bot_user_id (str | None): The bot's own user ID.
         event_type (str): The app's metadata event type for cuts.
         resendable (Callable[[Exception], bool] | None): Whether a failure is
             worth another try; every one is when omitted. A failure no
@@ -112,7 +114,9 @@ async def send_with_resend(
                 raise
             if resent_unchanged:
                 dropping_tries += 1
-                shorter = drop_older_replies(replies, attempt=dropping_tries)
+                shorter = drop_older_replies(
+                    replies, bot_user_id=bot_user_id, attempt=dropping_tries
+                )
                 if shorter is None:
                     raise
             else:
