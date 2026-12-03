@@ -33,6 +33,7 @@ from cobito._requests import post_opening
 from cobito._requests_logic import (
     NotARequestError,
     QueuedRequest,
+    add_request,
     opening_text,
     parse_queued_request,
 )
@@ -85,6 +86,7 @@ __all__ = [
     "ToolUse",
     "WaitingReaction",
     "__version__",
+    "add_request",
     "answer_queued_message",
     "apply_history_cut",
     "build_reply_from_post",

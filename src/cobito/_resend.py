@@ -15,13 +15,13 @@ this is shown in the thread.
 The metadata's event type is the app's to name, so that each app reads only
 the cuts it recorded itself.
 
-Replies are dropped one by one, whoever wrote them: a thread is not a strict
-exchange of questions and answers — people talk among themselves before
-calling the bot, and the bot can open a thread itself — so what is kept may
-open on the bot's reply as well as on a person's.
+What is kept opens on a person's reply, or on what reached the bot from
+outside Slack: the bot's replies that a try would open on are dropped with it.
 """
 
 from __future__ import annotations
+
+from cobito._thread_logic import is_bot_reply, start_on_a_person
 
 
 def history_cut_metadata(oldest_ts: str, *, event_type: str) -> dict:
@@ -45,7 +45,8 @@ def apply_history_cut(
     Keep the replies from where the bot last cut this conversation.
 
     The newest of the bot's replies that records a cut decides: everything
-    older than the reply it names is left out. A conversation never cut is
+    older than the reply it names is left out, and so are the bot's replies
+    that would then open the conversation. A conversation never cut is
     returned whole.
 
     Args:
@@ -60,11 +61,12 @@ def apply_history_cut(
     oldest = _latest_cut(replies, bot_user_id, event_type)
     if oldest is None:
         return replies
-    return [
+    kept = [
         reply
         for reply in replies
         if isinstance(reply.get("ts"), str) and _ts_key(reply["ts"]) >= oldest
     ]
+    return start_on_a_person(kept, bot_user_id=bot_user_id)
 
 
 def _latest_cut(
@@ -98,34 +100,39 @@ def _ts_key(ts: str) -> tuple[int, int]:
     return int(seconds), int(fraction.ljust(6, "0")[:6]) if fraction else 0
 
 
-def drop_older_replies(replies: list[dict], *, attempt: int) -> list[dict] | None:
+def drop_older_replies(
+    replies: list[dict], *, bot_user_id: str | None, attempt: int
+) -> list[dict] | None:
     """
     Drop the oldest replies of a conversation for one dropping try.
 
-    The newest reply is always kept. Of the replies before it, the tries drop
-    1, 2, 3, 5, 8, ... in all — the Fibonacci numbers without the repeated
-    1, so that every try sends less than the one before — or all of them
-    once there are fewer.
+    The tries drop 1, 2, 3, 5, 8, ... in all — the Fibonacci numbers without
+    the repeated 1 — and then whatever replies of the bot's come next, so
+    that what is sent opens on a person's reply. The newest reply that is not
+    the bot's is always kept. A number that comes to the same conversation as
+    the one before is passed over, so every try sends less.
 
     Args:
         replies (list[dict]): Slack replies in chronological order.
+        bot_user_id (str | None): The bot's own user ID.
         attempt (int): Which dropping try this is, from 1.
 
     Returns:
         list[dict] | None: The newer replies, or None when the previous try
-            already left only the newest reply, so there is nothing more to
-            drop.
+            already left as little as there can be, so there is nothing more
+            to drop.
     """
-    older = len(replies) - 1
-    previous = 0 if attempt == 1 else _dropped(older, attempt - 1)
-    if previous >= older:
-        return None
-    return replies[_dropped(older, attempt) :]
-
-
-def _dropped(older: int, attempt: int) -> int:
-    """How many of the older replies a dropping try drops in all."""
+    starts = [
+        index
+        for index, reply in enumerate(replies)
+        if index and not is_bot_reply(reply, bot_user_id)
+    ]
     total, following = 1, 2
-    for _ in range(attempt - 1):
-        total, following = following, total + following
-    return min(older, total)
+    for _ in range(attempt):
+        if not starts:
+            return None
+        start = next((index for index in starts if index >= total), starts[-1])
+        starts = [index for index in starts if index > start]
+        while total <= start:
+            total, following = following, total + following
+    return replies[start:]

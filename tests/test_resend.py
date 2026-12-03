@@ -10,6 +10,7 @@ from cobito._resend import (
     drop_older_replies,
     history_cut_metadata,
 )
+from cobito._thread_logic import OPENING_METADATA
 
 BOT = "UBOT000001"
 EVENT = "app_history"
@@ -112,6 +113,19 @@ def test_without_a_bot_id_no_cut_is_read():
     assert apply_history_cut(replies, bot_user_id=None, event_type=EVENT) == replies
 
 
+@pytest.mark.parametrize("oldest", ["2.0", "3.0"])
+def test_a_cut_at_the_bots_reply_starts_on_the_person_after_it(oldest):
+    cut = history_cut_metadata(oldest, event_type=EVENT)
+    replies = [
+        _reply("1.0"),
+        _reply("2.0", BOT),
+        _reply("3.0", BOT, metadata=cut),
+        _reply("4.0"),
+    ]
+
+    assert _ts(apply_history_cut(replies, bot_user_id=BOT, event_type=EVENT)) == ["4.0"]
+
+
 # --- drop_older_replies -------------------------------------------------------
 
 # How many of the older replies the dropping tries drop in all, as the spec
@@ -123,7 +137,7 @@ def _tries(replies: list[dict]) -> list[list[dict]]:
     """Every dropping try's result, until the tries say there is no more."""
     results = []
     for attempt in range(1, 50):
-        result = drop_older_replies(replies, attempt=attempt)
+        result = drop_older_replies(replies, bot_user_id=BOT, attempt=attempt)
         if result is None:
             return results
         results.append(result)
@@ -137,11 +151,11 @@ def _threads():
             yield [_reply(f"{i}.0", user) for i, user in enumerate(authors, 1)]
 
 
-def test_every_try_keeps_the_newest_replies_and_the_newest_one():
+def test_every_try_sends_the_newest_replies_from_a_persons_on():
     for replies in _threads():
         for result in _tries(replies):
             assert result == replies[len(replies) - len(result) :]
-            assert result[-1] is replies[-1]
+            assert result[0]["user"] == PERSON
 
 
 def test_every_try_sends_less_than_the_one_before():
@@ -150,45 +164,59 @@ def test_every_try_sends_less_than_the_one_before():
         assert lengths == sorted(set(lengths), reverse=True), replies
 
 
-def test_the_tries_drop_the_fibonacci_numbers_of_older_replies_in_all():
+def test_the_tries_go_on_until_the_newest_person_opens_the_conversation():
     for replies in _threads():
-        older = len(replies) - 1
-        dropped = [len(replies) - len(result) for result in _tries(replies)]
+        people = [i for i, r in enumerate(replies) if r["user"] == PERSON]
+        tries = _tries(replies)
+        if people and people[-1] > 0:
+            assert tries[-1] == replies[people[-1] :]
+        else:
+            assert tries == []
+
+
+def test_among_people_the_tries_drop_the_fibonacci_numbers_in_all():
+    for count in range(1, 30):
+        older = count - 1
+        dropped = [
+            count - len(result)
+            for result in _tries([_reply(f"{i}.0") for i in range(count)])
+        ]
         expected = [min(older, total) for total in SPEC_TOTALS]
         # The tries go on until every older reply is gone, and no further.
         assert dropped == (expected[: expected.index(older) + 1] if older else [])
 
 
-def test_who_wrote_the_replies_does_not_change_what_is_dropped():
-    for replies in _threads():
-        by_person = [_reply(r["ts"]) for r in replies]
-        assert [_ts(r) for r in _tries(replies)] == [_ts(r) for r in _tries(by_person)]
-
-
 @pytest.mark.parametrize(
     "authors, expected",
     [
-        # A thread the bot opened: what is kept may open on either side.
+        # Questions and answers: an answer goes with its question. Dropping 1
+        # and then 2 comes to the same, so the next try drops 3, and so 4.
         (
-            ["B1", "U1", "B2", "U2", "B3", "U3"],
-            [
-                ["U1", "B2", "U2", "B3", "U3"],
-                ["B2", "U2", "B3", "U3"],
-                ["U2", "B3", "U3"],
-                ["U3"],
-            ],
+            ["U1", "B1", "U2", "B2", "U3", "B3", "U4"],
+            [["U2", "B2", "U3", "B3", "U4"], ["U3", "B3", "U4"], ["U4"]],
         ),
         # People talking among themselves before calling the bot.
         (
             ["U1", "U2", "U3", "B1", "U4"],
-            [["U2", "U3", "B1", "U4"], ["U3", "B1", "U4"], ["B1", "U4"], ["U4"]],
+            [["U2", "U3", "B1", "U4"], ["U3", "B1", "U4"], ["U4"]],
         ),
+        # An answer that came in several posts.
+        (["U1", "B1", "B2", "B3", "U2"], [["U2"]]),
+        # A newest reply of the bot's: the person's before it still opens.
+        (["U1", "B1", "U2", "B2"], [["U2", "B2"]]),
     ],
 )
 def test_the_tries_on_threads_as_they_come(authors, expected):
     replies = [_reply(label, BOT if label[0] == "B" else PERSON) for label in authors]
 
     assert [_ts(r) for r in _tries(replies)] == expected
+
+
+def test_an_opening_post_can_open_what_is_kept():
+    opening = _reply("2.0", BOT, metadata=OPENING_METADATA)
+    replies = [_reply("1.0"), opening, _reply("3.0", BOT), _reply("4.0")]
+
+    assert [_ts(r) for r in _tries(replies)] == [["2.0", "3.0", "4.0"], ["4.0"]]
 
 
 def test_a_conversation_of_one_reply_has_nothing_to_drop():

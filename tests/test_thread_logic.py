@@ -2,14 +2,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from copy import deepcopy
+from itertools import product
 
 import pytest
 
 from cobito._thread_logic import (
+    OPENING_METADATA,
     build_reply_text,
     collect_user_ids,
     is_bot_reply,
+    is_opening_post,
     pick_display_name,
+    start_on_a_person,
 )
 
 BOT = "U0BOT0001"
@@ -35,6 +39,58 @@ def test_only_the_bots_user_id_makes_a_bot_reply():
     # A webhook's post carries no `user`, and an unknown bot ID claims nothing.
     assert not is_bot_reply({"username": "hook"}, BOT)
     assert not is_bot_reply({}, None)
+
+
+@pytest.mark.parametrize(
+    "extra, opening",
+    [
+        # Marked as one, wherever in a thread it is.
+        ({"metadata": OPENING_METADATA}, True),
+        ({"metadata": OPENING_METADATA, "thread_ts": "1.0", "ts": "2.0"}, True),
+        # A thread's parent, from before openings were marked.
+        ({"thread_ts": "1.0", "ts": "1.0"}, True),
+        # A reply in a thread, one that recorded a cut among them.
+        ({"thread_ts": "1.0", "ts": "2.0"}, False),
+        (
+            {
+                "thread_ts": "1.0",
+                "ts": "2.0",
+                "metadata": {"event_type": "app_history"},
+            },
+            False,
+        ),
+        ({"metadata": "not a dict"}, False),
+        ({}, False),
+    ],
+)
+def test_an_opening_post_is_not_the_bots_own_words(extra, opening):
+    posted = {"user": BOT, "text": "**Issues**", **extra}
+
+    assert is_opening_post(posted, BOT) is opening
+    assert is_bot_reply(posted, BOT) is not opening
+    # Nobody in particular asked, so it is its words alone either way.
+    assert _text(posted) == "**Issues**"
+    # The same post by someone else is theirs.
+    assert not is_opening_post({**posted, "user": "U0AAA"}, BOT)
+
+
+# --- start_on_a_person --------------------------------------------------------------
+
+
+def test_a_conversation_starts_on_the_first_that_is_not_the_bots():
+    opening = {"user": BOT, "metadata": OPENING_METADATA}
+    for count in range(1, 6):
+        for replies in product(
+            ({"user": BOT}, {"user": "U0AAA"}, opening), repeat=count
+        ):
+            kept = start_on_a_person(list(replies), bot_user_id=BOT)
+            dropped = list(replies[: count - len(kept)])
+
+            assert [*dropped, *kept] == list(replies)
+            assert all(reply == {"user": BOT} for reply in dropped)
+            assert kept[0] != {"user": BOT} or (
+                len(kept) == 1 and len(dropped) == count - 1
+            )
 
 
 # --- speakers ---------------------------------------------------------------------

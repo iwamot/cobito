@@ -159,7 +159,7 @@ files = await fetch_files(
 
 ### Keeping a thread within one request
 
-`compact_to_payload_budget` cuts a thread down to what one request holds before anything is downloaded, working from Slack's size metadata. It drops from the oldest end: an older message's attachments, last attached first, then the message itself, then on to the next. The newest reply is always kept. `file_overhead_bytes` is what the JSON around one file adds in your request shape, at most.
+`compact_to_payload_budget` cuts a thread down to what one request holds before anything is downloaded, working from Slack's size metadata. It drops from the oldest end: an older message's attachments, last attached first, then the message itself, then on to the next. The bot's replies that would then open the thread go too. The newest reply is always kept. `file_overhead_bytes` is what the JSON around one file adds in your request shape, at most.
 
 ```python
 from cobito import compact_to_payload_budget
@@ -177,7 +177,7 @@ The ceiling is `MAX_PAYLOAD_BYTES` (30,000,000), a little under what Amazon Bedr
 
 ### Resending a conversation that is too long
 
-When the agent fails before sending anything back, the conversation may have been more than its model takes. `send_with_resend` sends it once more as it was, then drops the oldest replies, as many in all as the Fibonacci numbers say: 1, then 2, 3, 5, 8, and so on. A conversation grows a reply or two at a time, so one that overflows has usually only just gone past what fitted before, and a reply or two puts it back, while a failure no shorter conversation avoids gives up after a few tries. The newest reply is always kept. Replies are dropped one by one, whoever wrote them, so what is sent may open on the bot's reply. A failure after anything arrived is not resent, since the reply has started.
+When the agent fails before sending anything back, the conversation may have been more than its model takes. `send_with_resend` sends it once more as it was, then drops the oldest replies, as many in all as the Fibonacci numbers say: 1, then 2, 3, 5, 8, and so on. A conversation grows a reply or two at a time, so one that overflows has usually only just gone past what fitted before, and a reply or two puts it back, while a failure no shorter conversation avoids gives up after a few tries. The newest reply is always kept. What is sent opens on a person's reply: the bot's replies that a try would open on go with it. A failure after anything arrived is not resent, since the reply has started.
 
 You hand over how to send the conversation once. It gets the replies to send, the message metadata for the reply (set when the conversation was cut), and an `Arrival` to pass the reply's events through:
 
@@ -200,6 +200,7 @@ try:
     await send_with_resend(
         replies,
         send,
+        bot_user_id=bot_user_id,
         event_type=EVENT_TYPE,
         resendable=lambda error: not isinstance(error, TimeoutError),
     )
@@ -214,16 +215,20 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 
 ### Answering a request from outside Slack
 
-A request can reach the bot without anyone mentioning it, as a message on a queue: a JSON object with `channel` and `text`, and optionally `title` and `thread_ts`. `parse_queued_request` reads it as a `QueuedRequest`, and raises `NotARequestError` (a `ValueError`) for a body that is not one, which no later try reads differently. `post_opening` posts the answer's opening — the title in bold, or the text as it came — at the top of the channel, or into the thread the request names, and returns the thread to stream the reply into. Stream it there as you would a reply to a mention, handing the agent the request's text as a message from nobody in particular: whoever sends it is no Slack user anything can verify, so a request names none.
+A request can reach the bot without anyone mentioning it, as a message on a queue: a JSON object with `channel` and `prompt`, and optionally `slack_message` and `thread_ts`. `parse_queued_request` reads it as a `QueuedRequest`, and raises `NotARequestError` (a `ValueError`) for a body that is not one, which no later try reads differently. `post_opening` posts the answer's opening — `slack_message` as Markdown, or the prompt when there is none — at the top of the channel, or into the thread the request names, and returns the thread to stream the reply into. Stream it there as you would a reply to a mention. `add_request` puts the prompt after the thread's replies, as a message from nobody in particular: whoever sends it is no Slack user anything can verify, so a request names none.
 
 ```python
-from cobito import parse_queued_request, post_opening
+from cobito import add_request, get_replies, parse_queued_request, post_opening
 
 request = parse_queued_request(body)
 thread_ts = await post_opening(client, request)
+replies = await get_replies(
+    client, {"thread_ts": thread_ts}, channel_id=request.channel, user_id=bot_user_id
+)
+replies = add_request(replies, request, bot_user_id=bot_user_id)
 ```
 
-The opening post stays in the thread, and since the bot made it, people carry the thread on without mentioning the bot. The text itself is not posted, so later turns read the opening post alone, which is just the title when there is one. Slack takes about 12,000 characters in one post, so a longer text needs a `title`.
+The opening post stays in the thread, and since the bot made it, people carry the thread on without mentioning the bot. Its words came from outside Slack, so `is_bot_reply` does not take it for the bot's own: give it to the model as a user message. `post_opening` marks it in its message metadata, which `get_replies` reads; a thread's parent that the bot posted counts as one without the mark. With a `slack_message`, the prompt is not posted, so later turns read the `slack_message` alone. Slack takes about 12,000 characters in one post, so a longer prompt needs one.
 
 `poll_queue` takes the requests off an Amazon SQS FIFO queue and answers each with `answer`, until cancelled. You make the SQS client, such as boto3's, so the AWS SDK, the credentials and the region are yours; cobito does not depend on them. `answer` gets the request and the thread, streams the reply there, and reports its own failures in the thread:
 
@@ -235,7 +240,7 @@ from cobito import poll_queue
 
 
 async def answer(request, thread_ts):
-    ...  # stream the reply into thread_ts, the request's text as a person's message
+    ...  # stream the reply into thread_ts, the request added with add_request
 
 
 sqs = boto3.client("sqs")
@@ -267,7 +272,7 @@ A receive waits up to 20 seconds, so a request is taken up as soon as it arrives
 | `collect_user_ids(replies, bot_user_id=, rewrite=)` | Find the people and apps a thread mentions |
 | `DisplayNames`, `DisplayNames.fetch(client, user_ids)` | Look up what they are called, remembering what was found |
 | `pick_display_name(user)` | Pick a name from a `users.info` user |
-| `is_bot_reply(reply, bot_user_id)` | Tell whether a reply is the bot's own |
+| `is_bot_reply(reply, bot_user_id)` | Tell whether a reply is what the bot itself said, which an opening post is not |
 | `select_files(replies, bot_user_id=, bot_scopes=, allowed_modalities=)` | Pick the files to download from a thread |
 | `fetch_files(selections, bot_token=, build=)` | Download the picked files and shape each one |
 | `parse_file_input_modalities(value)` | Read a comma-separated list of modalities |
@@ -275,14 +280,15 @@ A receive waits up to 20 seconds, so a request is taken up as soon as it arrives
 | `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=)` | Cut a thread down to one request |
 | `reply_payload_bytes(reply, bot_user_id=, display_names=, rewrite=)`, `file_payload_bytes(size, overhead_bytes=)`, `MAX_PAYLOAD_BYTES` | The estimates it adds up, and its default ceiling |
 | `REPLY_FAILURE_TEXT`, `TIMEOUT_TEXT`, `SHUTDOWN_TEXT` | The fixed notes for a reply that does not finish |
-| `send_with_resend(replies, send, event_type=, resendable=, counts=, log_suffix=)` | Send a conversation, and again smaller each time it fails before replying |
+| `send_with_resend(replies, send, bot_user_id=, event_type=, resendable=, counts=, log_suffix=)` | Send a conversation, and again smaller each time it fails before replying |
 | `Arrival` | Notes whether a reply's events have started arriving |
 | `report_reply_failure(client, channel_id=, thread_ts=, streamer=, text=REPLY_FAILURE_TEXT)` | Report a failed reply in its thread |
 | `history_cut_metadata(oldest_ts, event_type=)` | The message metadata recording where a conversation was cut |
 | `apply_history_cut(replies, bot_user_id=, event_type=)` | Keep the replies from the last recorded cut |
-| `drop_older_replies(replies, attempt=)` | Drop the oldest replies for one try |
+| `drop_older_replies(replies, bot_user_id=, attempt=)` | Drop the oldest replies for one try |
 | `parse_queued_request(body)`, `QueuedRequest`, `NotARequestError` | Read a queued message's body as a request |
 | `post_opening(client, request)`, `opening_text(request)` | Post the opening of the answer to a request, and say what it reads |
+| `add_request(replies, request, bot_user_id=)` | Put a request after the thread its opening was posted in |
 | `poll_queue(sqs, queue_url, client, answer, max_in_flight=)`, `QueueClient` | Answer the requests that arrive on an SQS queue, until cancelled |
 | `answer_queued_message(client, body, answer)` | Answer one queued message, and tell whether it is done with |
 

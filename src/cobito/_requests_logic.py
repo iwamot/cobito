@@ -1,17 +1,21 @@
 """Pure logic for requests that reach the bot from outside Slack.
 
 A request asks the bot to answer in a channel without anyone mentioning it,
-as a message on a queue. The answer opens with a post of the bot's own —
-the request's title in bold, or its text as it came — and the reply streams
-into that post's thread, as a reply to a mention does. The opening post
-stays in the thread, so later turns read what the bot was asked; and since
-the bot made it, people carry the thread on without mentioning the bot.
+as a message on a queue. The answer opens with a post made by the bot — the
+request's Slack message, or its prompt when it has none — and the reply
+streams into that post's thread, as a reply to a mention does. The opening
+post stays in the thread, so later turns read what the bot was asked; and
+since the bot made it, people carry the thread on without mentioning the bot.
+Its words are the request's and not the bot's, so it is read as a message
+from nobody in particular (`is_bot_reply`).
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+
+from cobito._thread_logic import is_opening_post
 
 
 class NotARequestError(ValueError):
@@ -25,16 +29,17 @@ class QueuedRequest:
 
     Attributes:
         channel (str): The ID of the channel to answer in.
-        text (str): What the bot is asked, handed to the agent as a message
+        prompt (str): What the bot is asked, handed to the agent as a message
             from nobody in particular.
-        title (str | None): A heading for the opening post.
+        slack_message (str | None): What the opening post reads, as Markdown.
+            The prompt is posted when there is none.
         thread_ts (str | None): The thread to answer in, when the request
             carries on an existing one.
     """
 
     channel: str
-    text: str
-    title: str | None = None
+    prompt: str
+    slack_message: str | None = None
     thread_ts: str | None = None
 
 
@@ -42,8 +47,8 @@ def parse_queued_request(body: str) -> QueuedRequest:
     """
     Read a queued message's body as a request.
 
-    The body is a JSON object with `channel` and `text`, and optionally
-    `title` and `thread_ts`, all strings. Other keys are left alone. A
+    The body is a JSON object with `channel` and `prompt`, and optionally
+    `slack_message` and `thread_ts`, all strings. Other keys are left alone. A
     request is nobody's in particular: whoever sends it is no Slack user
     anything can verify.
 
@@ -64,8 +69,8 @@ def parse_queued_request(body: str) -> QueuedRequest:
         raise NotARequestError("A queued request is a JSON object.")
     return QueuedRequest(
         channel=_string(data, "channel"),
-        text=_string(data, "text"),
-        title=_optional_string(data, "title"),
+        prompt=_string(data, "prompt"),
+        slack_message=_optional_string(data, "slack_message"),
         thread_ts=_optional_string(data, "thread_ts"),
     )
 
@@ -74,16 +79,38 @@ def opening_text(request: QueuedRequest) -> str:
     """
     Say what the post opening the answer reads.
 
-    The title in bold, when there is one; otherwise the text as it came,
-    unbolded, since bold markers around several lines do not hold.
-
     Args:
         request (QueuedRequest): The request being answered.
 
     Returns:
-        str: The opening post's Markdown.
+        str: The opening post's Markdown: the Slack message, or the prompt
+            when there is none.
     """
-    return f"**{request.title}**" if request.title else request.text
+    return request.slack_message or request.prompt
+
+
+def add_request(
+    replies: list[dict], request: QueuedRequest, *, bot_user_id: str | None
+) -> list[dict]:
+    """
+    Put a request after the thread its opening was posted in.
+
+    The request is nobody's, so it carries no user, and reaches the agent as
+    its words alone. An opening that posted the prompt gives way to it, so
+    that the agent is not told the same thing twice.
+
+    Args:
+        replies (list[dict]): The thread's replies, the opening among them.
+        request (QueuedRequest): The request being answered.
+        bot_user_id (str | None): The bot's own user ID.
+
+    Returns:
+        list[dict]: The replies, ending on the request.
+    """
+    newest = replies[-1]
+    repeated = not request.slack_message and is_opening_post(newest, bot_user_id)
+    kept = replies[:-1] if repeated else replies
+    return [*kept, {"text": request.prompt, "ts": newest["ts"]}]
 
 
 def _string(data: dict, key: str) -> str:

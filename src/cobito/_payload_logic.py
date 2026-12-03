@@ -12,7 +12,7 @@ import json
 from collections.abc import Callable, Mapping
 
 from cobito._files_logic import FileToFetch
-from cobito._thread_logic import build_reply_text
+from cobito._thread_logic import build_reply_text, start_on_a_person
 
 # How large one request payload may grow. Bedrock Converse refuses a request
 # whose whole body passes 32,000,000 bytes (measured 2026-08-26, the same
@@ -113,6 +113,8 @@ def compact_to_payload_budget(
     turns out not to follow attachment order, which of a message's
     attachments goes is arbitrary rather than wrong.
 
+    The bot's replies that then open the thread go too (`start_on_a_person`).
+
     The last remaining reply is never dropped — it carries the post being
     answered — though its own attachments still are. Its text alone always
     fits: Slack truncates a message at 40,000 characters, which is far short
@@ -155,7 +157,7 @@ def compact_to_payload_budget(
             continue
         if len(kept_replies) == 1:
             break
-        kept_replies.pop(0)
+        kept_replies = start_on_a_person(kept_replies[1:], bot_user_id=bot_user_id)
     return kept_replies, kept_files
 
 

@@ -14,6 +14,8 @@ from collections.abc import Callable, Mapping
 
 from slack_as_markdown import message_as_markdown
 
+from cobito._events_logic import is_own_post
+
 # What Slack calls a person or an app. Anything else standing where one
 # does is a name already — an incoming webhook posts under one.
 _SLACK_ID = re.compile(r"[UW][A-Z0-9]{2,}")
@@ -22,18 +24,72 @@ _SLACK_ID = re.compile(r"[UW][A-Z0-9]{2,}")
 _MENTION = re.compile(r"<@([UW][A-Z0-9]{2,})>")
 
 
+# What marks the opening of an answer to a request from outside Slack.
+OPENING_METADATA = {"event_type": "cobito_opening", "event_payload": {}}
+
+
+def is_opening_post(reply: dict, bot_user_id: str | None) -> bool:
+    """
+    Tell whether a reply is the opening of an answer the bot was asked for
+    from outside Slack.
+
+    Its metadata says so, or else its place does: the bot replies in threads
+    only, so a thread's parent that the bot posted is not a reply. The place
+    tells an opening from before they were marked.
+
+    Args:
+        reply (dict): A Slack reply, read with its metadata.
+        bot_user_id (str | None): The bot's own user ID.
+
+    Returns:
+        bool: True if it is one.
+    """
+    if not is_own_post(bot_user_id, reply):
+        return False
+    metadata = reply.get("metadata")
+    marked = (
+        isinstance(metadata, dict)
+        and metadata.get("event_type") == OPENING_METADATA["event_type"]
+    )
+    thread_ts = reply.get("thread_ts")
+    return marked or (thread_ts is not None and thread_ts == reply.get("ts"))
+
+
 def is_bot_reply(reply: dict, bot_user_id: str | None) -> bool:
     """
-    Tell whether a reply is one of the bot's own.
+    Tell whether a reply is what the bot itself said.
+
+    An opening post (`is_opening_post`) is not: the bot posted it, but its
+    words came from outside Slack, so it goes to the model as a user message.
 
     Args:
         reply (dict): A Slack reply.
         bot_user_id (str | None): The bot's own user ID.
 
     Returns:
-        bool: True if the bot posted it. Without a bot ID, nothing is.
+        bool: True if it is the bot's. Without a bot ID, nothing is.
     """
-    return bot_user_id is not None and reply.get("user") == bot_user_id
+    return is_own_post(bot_user_id, reply) and not is_opening_post(reply, bot_user_id)
+
+
+def start_on_a_person(replies: list[dict], *, bot_user_id: str | None) -> list[dict]:
+    """
+    Leave out the bot's replies a conversation would open on.
+
+    What they answer is gone, and some models refuse a conversation that
+    opens on an assistant message. The newest reply is always kept.
+
+    Args:
+        replies (list[dict]): Slack replies in chronological order.
+        bot_user_id (str | None): The bot's own user ID.
+
+    Returns:
+        list[dict]: The replies from the first that is not the bot's.
+    """
+    for index, reply in enumerate(replies):
+        if not is_bot_reply(reply, bot_user_id):
+            return replies[index:]
+    return replies[-1:]
 
 
 def build_reply_text(
@@ -57,9 +113,9 @@ def build_reply_text(
             not see.
 
     Returns:
-        str: The bot's own reply as its blocks read, everyone else's as they
+        str: What the bot posted as its blocks read, everyone else's as they
             typed it behind their name, or alone when it has no speaker.
-            Empty only for a reply of the bot's that says nothing, or for one
+            Empty only for a post of the bot's that says nothing, or for one
             with no speaker that says nothing.
     """
     return _named(_said(reply, bot_user_id, rewrite), display_names or {})
@@ -127,7 +183,7 @@ def _said(
     spoken = _with_file_names(reply, message_as_markdown(reply))
     if rewrite is not None:
         spoken = rewrite(spoken)
-    if is_bot_reply(reply, bot_user_id):
+    if is_own_post(bot_user_id, reply):
         # Whitespace alone says nothing, and Anthropic's models refuse a
         # text block that holds nothing else.
         return spoken if spoken.strip() else ""
