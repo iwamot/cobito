@@ -29,7 +29,15 @@ class ToolResult:
     error: bool
 
 
-ReplyEvent = TextDelta | ToolUse | ToolResult
+@dataclass(frozen=True)
+class FileOutput:
+    """A file the reply hands the person, uploaded into the thread."""
+
+    name: str
+    data: bytes
+
+
+ReplyEvent = TextDelta | ToolUse | ToolResult | FileOutput
 
 
 @dataclass(frozen=True)
@@ -67,6 +75,10 @@ def plan_event(
             return None, [
                 Append(chunks=tool_chunks(completed=active, error=event.error))
             ]
+        return active, []
+    if isinstance(event, FileOutput):
+        # Uploaded beside the stream rather than into it, so the task of the
+        # tool that made the file stays as it is.
         return active, []
     appends = [Append(chunks=tool_chunks(completed=active))] if active else []
     return None, [*appends, Append(markdown_text=event.text)]

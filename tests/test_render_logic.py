@@ -4,6 +4,7 @@ from itertools import product
 
 from cobito._render_logic import (
     Append,
+    FileOutput,
     TextDelta,
     ToolResult,
     plan_event,
@@ -21,6 +22,7 @@ EVENTS = [
     ToolResult(tool_use_id="t2", error=False),
     ToolResult(tool_use_id=None, error=False),
     TextDelta(text="x"),
+    FileOutput(name="chart.png", data=b"png"),
 ]
 
 
@@ -132,3 +134,12 @@ def test_a_failed_call_closes_as_an_error():
 
 def test_nothing_to_close_closes_with_no_chunks():
     assert plan_finish(None) is None
+
+
+def test_a_file_leaves_the_task_of_the_tool_that_made_it_showing():
+    active = ToolUse(name="chart", tool_use_id="t1")
+
+    assert plan_event(active, FileOutput(name="chart.png", data=b"png")) == (
+        active,
+        [],
+    )
