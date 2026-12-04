@@ -5,7 +5,7 @@
 
 Turn a Slack thread into a conversation for your AI agent, and stream the agent's reply back into the thread.
 
-cobito is the Slack side of an agent bot, kept apart from how the bot calls its model or agent. It streams a reply of any length with Slack's chat streaming, shows tool calls as tasks in the reply, marks the post being worked on, reads the thread with names in place of mentions and the files people attach, keeps it within one request, and makes a conversation smaller when the agent cannot take it.
+cobito is the Slack side of an agent bot, kept apart from how the bot calls its model or agent. It streams a reply of any length with Slack's chat streaming, shows tool calls as tasks in the reply, marks the post being worked on, reads the thread with names in place of mentions and the files people attach, keeps it within one request, makes a conversation smaller when the agent cannot take it, and asks people a form when the agent needs their answer to go on.
 
 ## Install
 
@@ -271,6 +271,56 @@ asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
 
 A receive waits up to 20 seconds, so a request is taken up as soon as it arrives. A message stays hidden while it is answered, renewed for as long as that takes, so the requests in one FIFO message group are answered in the order they were sent. It comes off the queue once the opening is posted and the answer has run, whether or not the answer succeeded, so nothing is answered twice; a message whose opening could not be posted is left for the queue to deliver again, and one that is not a request is dropped. Give the queue a dead-letter queue (`maxReceiveCount`) for messages that keep failing. Where the messages arrive some other way, such as an AWS Lambda SQS trigger, `answer_queued_message` does the same for one message and tells whether it is done with.
 
+### Asking a form
+
+An agent can stop to ask for an answer in a given shape: an MCP server's elicitation asks with a JSON Schema object (`requestedSchema`), and so can an AG-UI interrupt (`responseSchema`). `parse_form` reads such a schema as a `Form`, or returns why a message cannot ask it, such as a field with more than `MAX_FORM_CHOICES` (100) options or of a type with no input. A form that cannot be asked whole is not asked in part, so give the reason back to the agent instead.
+
+```python
+from cobito import FormButton, build_form_blocks, parse_form
+
+form = parse_form(schema)
+if isinstance(form, str):
+    ...  # tell the agent why it cannot be asked
+blocks = build_form_blocks(
+    form,
+    form_id="q1",
+    field_action_id="form_field",
+    buttons=[
+        FormButton(action_id="form_send", label="Send", value="accept", style="primary"),
+        FormButton(action_id="form_decline", label="Decline", value="decline", style="danger"),
+    ],
+)
+```
+
+Each field becomes one input block, and your buttons go under them. A boolean is a pair of radio buttons, a string with options a select, an array of options a multi-select, a date or date-time string a picker, and any other string or a number a text input. A required field's label says so, and the hint under a field says what it accepts. `form_id` starts every block_id of the form, so one message can hold several. Slack sends an action when some inputs change, so acknowledge `field_action_id` and do nothing else with it.
+
+A button press carries what every input in the message holds, so the person can change any field until they press. `read_form` reads the press's `state` as the answer, typed as the schema says, or as the problems to fix: a required field left empty, a number that is not one, or a count, length or value outside the schema's range. Slack's picker shows a date-time in the viewer's own time zone, so pass the presser's (`users.info`'s `tz`) as `time_zone`, and the answer is written in it with its offset, as the person picked it; without one, it is written in UTC. Show the problems with `show_form_problems` and wait for the next press. Once the answer is sent, `replace_form_blocks` puts a receipt in the form's place, which `describe_answer` can write.
+
+```python
+from cobito import describe_answer, read_form, replace_form_blocks, show_form_problems
+
+answer = read_form(form, form_id="q1", state=body["state"], time_zone=user["tz"])
+if isinstance(answer, list):
+    blocks = show_form_problems(message["blocks"], form_id="q1", problems=answer)
+else:
+    receipt = describe_answer(form, answer)
+    blocks = replace_form_blocks(message["blocks"], form_id="q1", receipt=receipt)
+```
+
+### Keeping a paused run
+
+An app that keeps no state of its own can keep what a paused run needs to go on in the metadata of the message that asks its question. Slack keeps at most `METADATA_MAX_BYTES` (4,000) there, and posts a message whose metadata is over it without any; `metadata_bytes` measures metadata the way Slack counts it. What does not fit can go to an Amazon S3 bucket with `S3PausedRuns`, through an S3 client you make, and the metadata names the key it gives. Nothing in cobito deletes a run: give the bucket a lifecycle rule on `PAUSED_RUN_KEY_PREFIX` (`paused-runs/`), which also clears the runs nobody answers.
+
+```python
+from cobito import METADATA_MAX_BYTES, S3PausedRuns, metadata_bytes
+
+paused_runs = S3PausedRuns(s3, bucket="my-bucket")
+metadata = {"event_type": "my_question", "event_payload": {"run": run}}
+if metadata_bytes(metadata) > METADATA_MAX_BYTES:
+    key = await paused_runs.store(run)
+    metadata = {"event_type": "my_question", "event_payload": {"run_key": key}}
+```
+
 ## API
 
 | Name | What it does |
@@ -315,6 +365,13 @@ A receive waits up to 20 seconds, so a request is taken up as soon as it arrives
 | `add_request(replies, request, bot_user_id=)` | Put a request after the thread its opening was posted in |
 | `poll_queue(sqs, queue_url, client, answer, max_in_flight=)`, `QueueClient` | Answer the requests that arrive on an SQS queue, until cancelled |
 | `answer_queued_message(client, body, answer)` | Answer one queued message, and tell whether it is done with |
+| `parse_form(schema)`, `Form`, `FormField`, `FormChoice`, `MAX_FORM_CHOICES` | Read a JSON Schema object as a form a message can ask |
+| `build_form_blocks(form, form_id=, field_action_id=, buttons=)`, `FormButton` | Build the blocks that ask a form |
+| `read_form(form, form_id=, state=, time_zone=)`, `FormValue` | Read a button press as the form's answer, or as the problems to fix |
+| `show_form_problems(blocks, form_id=, problems=)` | Show the problems under the form's buttons |
+| `describe_answer(form, answer)`, `replace_form_blocks(blocks, form_id=, receipt=)` | Put a receipt of the answer in the form's place |
+| `metadata_bytes(metadata)`, `METADATA_MAX_BYTES` | Measure message metadata against Slack's limit |
+| `S3PausedRuns(s3, bucket=)`, `S3PausedRuns.store(run)`, `S3PausedRuns.load(key)`, `PAUSED_RUN_KEY_PREFIX` | Keep paused runs that do not fit the metadata in an S3 bucket |
 
 ## License
 
