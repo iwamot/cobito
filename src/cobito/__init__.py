@@ -8,9 +8,11 @@ from cobito._events_logic import (
     is_post_from_bot,
     is_retried_request,
 )
-from cobito._files import fetch_files
+from cobito._file_cache import S3Client, S3FileCache
+from cobito._files import FileCache, fetch_files
 from cobito._files_logic import (
     CONVERSE_FORMATS,
+    FILE_KEY_PREFIX,
     MAX_BYTES_BY_MODALITY,
     MAX_SLOTS_BY_MODALITY,
     FileToFetch,
@@ -62,6 +64,7 @@ except ImportError:
 
 __all__ = [
     "CONVERSE_FORMATS",
+    "FILE_KEY_PREFIX",
     "MAX_BYTES_BY_MODALITY",
     "MAX_PAYLOAD_BYTES",
     "MAX_SLOTS_BY_MODALITY",
@@ -72,6 +75,7 @@ __all__ = [
     "WAITING_REACTION",
     "Arrival",
     "DisplayNames",
+    "FileCache",
     "FileToFetch",
     "Modality",
     "NotARequestError",
@@ -81,6 +85,8 @@ __all__ = [
     "ReplyEvent",
     "ReplyRenderer",
     "RotatingChatStream",
+    "S3Client",
+    "S3FileCache",
     "TextDelta",
     "ToolResult",
     "ToolUse",
