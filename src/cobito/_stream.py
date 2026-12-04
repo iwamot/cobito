@@ -23,7 +23,7 @@ from slack_sdk.models.messages.chunk import MarkdownTextChunk
 from slack_sdk.web.async_chat_stream import AsyncChatStream
 from slack_sdk.web.async_client import AsyncWebClient
 
-from cobito._render_logic import ReplyEvent, plan_event, plan_finish
+from cobito._render_logic import FileOutput, ReplyEvent, plan_event, plan_finish
 from cobito._stream_logic import (
     SOFT_MESSAGE_LENGTH,
     PendingAppends,
@@ -113,6 +113,35 @@ class RotatingChatStream:
                     await self.append(markdown_text=markdown_text[at:])
                 return
         await self._append_or_rotate(markdown_text=markdown_text, chunks=chunks)
+
+    async def upload_file(self, *, name: str, data: bytes) -> None:
+        """
+        Upload a file the reply hands the person into its thread.
+
+        The file goes beside the streamed message, not into it. An empty one
+        is left out with a warning: Slack refuses an empty upload (observed
+        by hand in the Slack UI; the API documentation says nothing about
+        it), and the failure would cost the whole reply. The warning is for
+        whoever made the file, the only one who can fix it.
+
+        Args:
+            name (str): The file's name, extension included.
+            data (bytes): The file's content.
+
+        Returns:
+            None
+        """
+        if self._abandoned:
+            return
+        if not data:
+            logger.warning(f"Skipped an empty file (name: {name})")
+            return
+        await self._client.files_upload_v2(
+            channel=self._channel,
+            thread_ts=self._thread_ts,
+            filename=name,
+            file=data,
+        )
 
     async def stop(
         self,
@@ -364,7 +393,8 @@ class ReplyRenderer:
     """Streams a reply's events into a `RotatingChatStream`.
 
     Text is appended as Markdown, and each tool call shows as a task, in
-    progress while it runs and complete (or failed) once it ends. An app
+    progress while it runs and complete (or failed) once it ends. A file is
+    uploaded into the thread as it arrives. An app
     whose events include kinds of its own handles those itself and hands
     the rest here.
     """
@@ -384,11 +414,15 @@ class ReplyRenderer:
         Append what one event shows.
 
         Args:
-            event (ReplyEvent): A `TextDelta`, `ToolUse`, or `ToolResult`.
+            event (ReplyEvent): A `TextDelta`, `ToolUse`, `ToolResult`, or
+                `FileOutput`.
 
         Returns:
             None
         """
+        if isinstance(event, FileOutput):
+            await self._streamer.upload_file(name=event.name, data=event.data)
+            return
         self._active, appends = plan_event(self._active, event)
         for append in appends:
             await self._streamer.append(

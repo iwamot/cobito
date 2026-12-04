@@ -29,7 +29,7 @@ from cobito._payload_logic import (
 )
 from cobito._queue import QueueClient, answer_queued_message, poll_queue
 from cobito._reaction import WAITING_REACTION, WaitingReaction
-from cobito._render_logic import ReplyEvent, TextDelta, ToolResult
+from cobito._render_logic import FileOutput, ReplyEvent, TextDelta, ToolResult
 from cobito._replying import Arrival, send_with_resend
 from cobito._requests import post_opening
 from cobito._requests_logic import (
@@ -76,6 +76,7 @@ __all__ = [
     "Arrival",
     "DisplayNames",
     "FileCache",
+    "FileOutput",
     "FileToFetch",
     "Modality",
     "NotARequestError",
