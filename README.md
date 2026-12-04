@@ -157,6 +157,28 @@ files = await fetch_files(
 
 `files` maps each Slack file ID to what `build` returned. A selection's `format` is a key of `CONVERSE_FORMATS`, and its `modality` is `image`, `document`, or `video`.
 
+To download a file once instead of on every reply, pass `cache=` an `S3FileCache`, which keeps a copy of each file in an Amazon S3 bucket. It reads and writes through an S3 client you make, such as boto3's. Make one for each reply, and call `settle()` when the reply is done: a copy is kept without holding up the reply, and a process that stops after the reply, as AWS Lambda freezes one, would cut it short.
+
+```python
+import boto3
+from cobito import S3FileCache
+
+s3 = boto3.client("s3")
+
+file_cache = S3FileCache(s3, bucket="my-bucket", team_id=team_id)
+try:
+    files = await fetch_files(selections, bot_token=bot_token, build=build, cache=file_cache)
+    ...  # send the conversation and stream the reply
+finally:
+    await file_cache.settle()
+```
+
+A copy is kept under `slack-files/<team ID>/<file ID>/<file name>` (`FILE_KEY_PREFIX`), with the file's media type as its Content-Type, and only after the file passed the checks a download goes through. Files whose content can change under the same ID, such as snippets, have `editable` set and always come from Slack. A copy that cannot be read or kept is logged and costs only a download; it never fails a reply.
+
+The client needs `s3:GetObject` and `s3:PutObject` on `slack-files/*`, and `s3:ListBucket` on the bucket for that prefix: without it, S3 answers a file not kept yet with AccessDenied rather than NoSuchKey, and each is logged as a failure. Nothing deletes the copies, so give the bucket a lifecycle rule that expires `slack-files/`.
+
+To keep copies somewhere else, pass any object with the two methods of `FileCache`.
+
 ### Keeping a thread within one request
 
 `compact_to_payload_budget` cuts a thread down to what one request holds before anything is downloaded, working from Slack's size metadata. It drops from the oldest end: an older message's attachments, last attached first, then the message itself, then on to the next. The bot's replies that would then open the thread go too. The newest reply is always kept. `file_overhead_bytes` is what the JSON around one file adds in your request shape, at most.
@@ -274,7 +296,9 @@ A receive waits up to 20 seconds, so a request is taken up as soon as it arrives
 | `pick_display_name(user)` | Pick a name from a `users.info` user |
 | `is_bot_reply(reply, bot_user_id)` | Tell whether a reply is what the bot itself said, which an opening post is not |
 | `select_files(replies, bot_user_id=, bot_scopes=, allowed_modalities=)` | Pick the files to download from a thread |
-| `fetch_files(selections, bot_token=, build=)` | Download the picked files and shape each one |
+| `fetch_files(selections, bot_token=, build=, cache=None)` | Download the picked files and shape each one |
+| `FileCache` | Copies of files that `fetch_files` looks in before downloading |
+| `S3FileCache(s3, bucket=, team_id=)`, `S3Client`, `FILE_KEY_PREFIX` | Copies kept in an S3 bucket |
 | `parse_file_input_modalities(value)` | Read a comma-separated list of modalities |
 | `FileToFetch`, `Modality`, `CONVERSE_FORMATS`, `MAX_SLOTS_BY_MODALITY`, `MAX_BYTES_BY_MODALITY` | The selection and its limits |
 | `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=)` | Cut a thread down to one request |

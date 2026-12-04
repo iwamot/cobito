@@ -2,7 +2,8 @@
 
 Selection and the retry policy are pure (`cobito._files_logic`); this module
 performs the authorized downloads with the bot token, base64-encodes the
-content, and has the caller shape each file into what its model is sent.
+content, and has the caller shape each file into what its model is sent. A
+caller that keeps copies of the files lends them through `FileCache`.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import asyncio
 import base64
 import logging
 from collections.abc import Callable
+from typing import Protocol
 
 import aiohttp
 from slack_sdk.errors import SlackApiError
@@ -52,11 +54,47 @@ class _TransientDownloadError(SlackApiError):
     """A download failure a further attempt could still get past."""
 
 
+class FileCache(Protocol):
+    """
+    Copies of Slack files kept by the caller, so a file is downloaded once.
+
+    `fetch_files` consults it only for files whose content cannot change
+    (`FileToFetch.editable` false), and hands it only content that passed
+    the checks a download goes through, so a copy can be used as is.
+    """
+
+    async def get(self, selection: FileToFetch) -> bytes | None:
+        """
+        Return the kept copy of a file.
+
+        Args:
+            selection (FileToFetch): The file.
+
+        Returns:
+            bytes | None: The copy, or None to have the file downloaded.
+        """
+        ...
+
+    def put(self, selection: FileToFetch, content: bytes) -> None:
+        """
+        Keep a copy of a file just downloaded.
+
+        Returns before the copy is kept, so keeping it does not hold up the
+        reply; the cache sees the copy through or drops it.
+
+        Args:
+            selection (FileToFetch): The file.
+            content (bytes): The file's content.
+        """
+        ...
+
+
 async def fetch_files[T](
     selections: list[FileToFetch],
     *,
     bot_token: str,
     build: Callable[[FileToFetch, str], T],
+    cache: FileCache | None = None,
 ) -> dict[str, T]:
     """
     Download the selected Slack files and shape each one for the model.
@@ -69,6 +107,8 @@ async def fetch_files[T](
         bot_token (str): The bot token authorizing the downloads.
         build (Callable[[FileToFetch, str], T]): Shapes a downloaded file,
             given as base64, into what the model is sent.
+        cache (FileCache | None): Where to look for a file before
+            downloading it, and to keep it after.
 
     Returns:
         dict[str, T]: What `build` made of each file, keyed by Slack file ID.
@@ -79,6 +119,9 @@ async def fetch_files[T](
     async with aiohttp.ClientSession() as session:
 
         async def fetch(selection: FileToFetch) -> T | None:
+            keeper = None if selection.editable else cache
+            if keeper is not None and (kept := await keeper.get(selection)) is not None:
+                return build(selection, base64.b64encode(kept).decode("utf-8"))
             async with slots:
                 content = await _download_slack_file(
                     session=session,
@@ -89,6 +132,8 @@ async def fetch_files[T](
             if selection.format == "pdf" and not content.startswith(PDF_MAGIC_PREFIX):
                 logger.warning(f"Skipped invalid PDF (url: {selection.url})")
                 return None
+            if keeper is not None:
+                keeper.put(selection, content)
             return build(selection, base64.b64encode(content).decode("utf-8"))
 
         try:

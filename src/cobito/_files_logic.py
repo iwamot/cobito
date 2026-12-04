@@ -184,6 +184,11 @@ class FileToFetch:
     modality: Modality
     format: str
     name: str | None
+    # Whether the file's content can change while its ID stays the same, as
+    # a snippet's does when someone edits it. Slack gives an edited file no
+    # new ID, timestamp, or validator header, so nothing tells a kept copy
+    # of it from a stale one.
+    editable: bool
 
 
 def select_files_to_fetch(
@@ -279,6 +284,8 @@ def _select_file(
         modality=modality,
         format=file_format,
         name=name if isinstance(name, str) else None,
+        # Only a file Slack marks as not editable is taken as fixed.
+        editable=file.get("editable") is not False,
     )
 
 
@@ -327,3 +334,64 @@ def select_files(
         max_slots_by_modality=MAX_SLOTS_BY_MODALITY,
         max_bytes_by_modality=MAX_BYTES_BY_MODALITY,
     )
+
+
+# The one prefix an `S3FileCache` keeps files under, for its permissions to
+# name. It says where the files come from, so it can sit beside an app's own
+# prefixes in a shared bucket.
+FILE_KEY_PREFIX = "slack-files/"
+
+
+def file_key(team_id: str, selection: FileToFetch) -> str:
+    """
+    Name the object a Slack file is kept as.
+
+    The key starts with the workspace, so permissions can be narrowed to
+    one, and ends with the file's name, so whoever is later handed the
+    object can tell its type from it; the file ID keeps two files of the
+    same name apart.
+
+    Args:
+        team_id (str): The workspace the file belongs to.
+        selection (FileToFetch): The file.
+
+    Returns:
+        str: The object's key.
+    """
+    name = selection.name or selection.file_id
+    return f"{FILE_KEY_PREFIX}{team_id}/{selection.file_id}/{name}"
+
+
+def file_content_type(selection: FileToFetch) -> str:
+    """
+    Name the media type a kept file is served as.
+
+    Args:
+        selection (FileToFetch): The file.
+
+    Returns:
+        str: The file's MIME type.
+    """
+    _, mime_types = CONVERSE_FORMATS[selection.format]
+    return mime_types[0]
+
+
+def s3_error_code(error: BaseException) -> object:
+    """
+    Read the AWS error code an S3 call failed with.
+
+    A boto3 client raises botocore's ClientError, which carries the code in
+    its `response`; this reads it there, so cobito needs no botocore.
+
+    Args:
+        error (BaseException): What the call raised.
+
+    Returns:
+        object: The code, such as "NoSuchKey", or None for an error that
+            carries none.
+    """
+    response = getattr(error, "response", None)
+    if not isinstance(response, dict):
+        return None
+    details = response.get("Error")
+    return details.get("Code") if isinstance(details, dict) else None

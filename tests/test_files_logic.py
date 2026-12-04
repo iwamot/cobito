@@ -8,9 +8,11 @@ from cobito._files_logic import (
     MAX_SLOTS_BY_MODALITY,
     FileToFetch,
     expected_content_types,
+    file_key,
     is_retryable_status,
     parse_file_input_modalities,
     retry_delay_seconds,
+    s3_error_code,
     select_files,
     select_files_to_fetch,
 )
@@ -38,6 +40,7 @@ def _file(
         "url_private": f"https://files.slack.com/{file_id}",
         "name": name if name is not None else f"{file_id}.bin",
         "size": size,
+        "editable": False,
     }
 
 
@@ -131,8 +134,34 @@ def test_image_is_selected_with_format_from_mimetype():
             modality="image",
             format="jpeg",
             name="F1.jpg",
+            editable=False,
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("editable", "expected"),
+    [
+        # An uploaded file, which Slack marks as not editable.
+        (False, False),
+        # A snippet, whose content changes under the same ID when edited.
+        (True, True),
+        # A file Slack says nothing about is not taken as fixed.
+        (None, True),
+        ("false", True),
+        (0, True),
+    ],
+)
+def test_only_a_file_marked_not_editable_is_taken_as_fixed(editable, expected):
+    file = _file("F1", "text/plain")
+    if editable is None:
+        del file["editable"]
+    else:
+        file["editable"] = editable
+
+    [result] = _select([{"user": "U1", "files": [file]}])
+
+    assert result.editable is expected
 
 
 def test_document_formats_are_selected():
@@ -398,3 +427,64 @@ def test_select_files_selects_within_the_limits():
     )
 
     assert [s.file_id for s in selected] == ["F1"]
+
+
+# --- file_key / s3_error_code ------------------------------------------------
+
+
+def _kept(name: str | None = "chart.png", file_id: str = "F1") -> FileToFetch:
+    return FileToFetch(
+        file_id=file_id,
+        url=f"https://files.slack.com/files-pri/T1-{file_id}/chart.png",
+        modality="image",
+        format="png",
+        name=name,
+        editable=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        # The name comes last, so whoever is handed the object can tell its
+        # type from it.
+        ("chart.png", "slack-files/T1/F1/chart.png"),
+        # A name with a space or a non-ASCII letter is kept as Slack gives it.
+        ("月次 レポート.png", "slack-files/T1/F1/月次 レポート.png"),
+        # A file without a name is named by its ID.
+        (None, "slack-files/T1/F1/F1"),
+        ("", "slack-files/T1/F1/F1"),
+    ],
+)
+def test_a_file_is_kept_under_its_workspace_and_id(name, expected):
+    assert file_key("T1", _kept(name)) == expected
+
+
+def test_files_of_the_same_name_are_kept_apart():
+    assert file_key("T1", _kept()) != file_key("T1", _kept(file_id="F2"))
+    assert file_key("T1", _kept()) != file_key("T2", _kept())
+
+
+class _AwsError(Exception):
+    def __init__(self, response: object) -> None:
+        super().__init__("failed")
+        self.response = response
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        # What botocore's ClientError carries for a key not kept yet.
+        (_AwsError({"Error": {"Code": "NoSuchKey"}}), "NoSuchKey"),
+        # And for one read without s3:ListBucket.
+        (_AwsError({"Error": {"Code": "AccessDenied"}}), "AccessDenied"),
+        # Errors that carry no code: a connection failure, and shapes
+        # botocore does not make.
+        (TimeoutError(), None),
+        (_AwsError(None), None),
+        (_AwsError({}), None),
+        (_AwsError({"Error": "NoSuchKey"}), None),
+    ],
+)
+def test_the_aws_error_code_is_read_from_the_error(error, expected):
+    assert s3_error_code(error) == expected
