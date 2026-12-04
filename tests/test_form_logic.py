@@ -752,3 +752,37 @@ def test_a_date_time_is_written_in_the_pressers_time_zone(moment, time_zone, ans
     assert read == {"f": answer}
     # Whatever the zone, it is the moment that was picked.
     assert datetime.fromisoformat(answer).timestamp() == moment
+
+
+def test_forms_can_share_the_callers_buttons():
+    form = _form(
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+        }
+    )
+    first = build_form_blocks(form, form_id="q1", field_action_id="value", buttons=())
+    second = build_form_blocks(form, form_id="q2", field_action_id="value", buttons=())
+    shared = {"type": "actions", "block_id": "shared", "elements": []}
+    blocks = [*first, *second, shared]
+    assert [b["block_id"] for b in blocks] == ["q1.0", "q1.1", "q2.0", "q2.1", "shared"]
+    # Each form's problems go under that form.
+    shown = show_form_problems(blocks, form_id="q1", problems=["a"])
+    shown = show_form_problems(shown, form_id="q2", problems=["b"])
+    assert [b["block_id"] for b in shown] == [
+        "q1.0",
+        "q1.1",
+        "q1.problems",
+        "q2.0",
+        "q2.1",
+        "q2.problems",
+        "shared",
+    ]
+    replaced = replace_form_blocks(shown, form_id="q1", receipt="done")
+    assert [b["block_id"] for b in replaced] == [
+        "q1.receipt",
+        "q2.0",
+        "q2.1",
+        "q2.problems",
+        "shared",
+    ]

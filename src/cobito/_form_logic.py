@@ -331,9 +331,11 @@ def build_form_blocks(
             sends an action when some inputs change, which the app has to
             acknowledge.
         buttons (Sequence[FormButton]): The buttons that answer the form.
+            None given leaves them out, for forms that share the caller's.
 
     Returns:
-        list[dict]: One input block per field, then one actions block.
+        list[dict]: One input block per field, then one actions block when
+            there are buttons.
     """
     blocks = [
         _field_block(
@@ -341,13 +343,14 @@ def build_form_blocks(
         )
         for index, form_field in enumerate(form.fields)
     ]
-    blocks.append(
-        {
-            "type": "actions",
-            "block_id": f"{form_id}.actions",
-            "elements": [_button(button) for button in buttons],
-        }
-    )
+    if buttons:
+        blocks.append(
+            {
+                "type": "actions",
+                "block_id": f"{form_id}.actions",
+                "elements": [_button(button) for button in buttons],
+            }
+        )
     return blocks
 
 
@@ -702,7 +705,7 @@ def show_form_problems(
     blocks: Sequence[dict], *, form_id: str, problems: Sequence[str]
 ) -> list[dict]:
     """
-    Show why a form's answer was not sent, under its buttons.
+    Show why a form's answer was not sent, under the form.
 
     Args:
         blocks (Sequence[dict]): The message's blocks.
@@ -710,17 +713,19 @@ def show_form_problems(
         problems (Sequence[str]): What `read_form` found.
 
     Returns:
-        list[dict]: The blocks, the earlier problems replaced by these.
+        list[dict]: The blocks, the earlier problems replaced by these after
+            the form's last block (its buttons, when it has its own).
     """
+    prefix = f"{form_id}."
     problems_id = f"{form_id}.problems"
     kept = [block for block in blocks if block.get("block_id") != problems_id]
+    last = max(
+        index
+        for index, block in enumerate(kept)
+        if str(block.get("block_id", "")).startswith(prefix)
+    )
     text = "\n".join(f":warning: {problem}" for problem in problems)
-    placed: list[dict] = []
-    for block in kept:
-        placed.append(block)
-        if block.get("block_id") == f"{form_id}.actions":
-            placed.append(_context(problems_id, text))
-    return placed
+    return [*kept[: last + 1], _context(problems_id, text), *kept[last + 1 :]]
 
 
 def _context(block_id: str, text: str) -> dict:
