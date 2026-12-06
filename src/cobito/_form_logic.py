@@ -166,7 +166,8 @@ def _parse_field(name: str, spec: object, *, required: bool) -> FormField | str:
             max_items=_count(spec.get("maxItems")),
             default=(
                 tuple(default)
-                if isinstance(default, list) and set(default) <= values
+                if isinstance(default, list)
+                and all(isinstance(value, str) and value in values for value in default)
                 else None
             ),
         )
@@ -185,7 +186,7 @@ def _parse_string_field(spec: Mapping, base: FormField) -> FormField | str:
             base,
             kind="choice",
             choices=choices,
-            default=default if default in values else None,
+            default=default if isinstance(default, str) and default in values else None,
         )
     string_format = spec.get("format")
     if string_format == "date":

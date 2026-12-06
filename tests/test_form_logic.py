@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime
+from itertools import permutations, product
 
 import pytest
 
@@ -298,98 +299,6 @@ def test_options_show_their_titles(field, labels):
 
 
 @pytest.mark.parametrize(
-    ("field", "initial"),
-    [
-        ({"type": "boolean"}, {}),
-        ({"type": "boolean", "default": "yes"}, {}),
-        (
-            {"type": "boolean", "default": True},
-            {
-                "initial_option": {
-                    "text": {"type": "plain_text", "text": "Yes"},
-                    "value": "true",
-                }
-            },
-        ),
-        (
-            {"type": "boolean", "default": False},
-            {
-                "initial_option": {
-                    "text": {"type": "plain_text", "text": "No"},
-                    "value": "false",
-                }
-            },
-        ),
-        ({"type": "string", "enum": ["a", "b"], "default": "c"}, {}),
-        (
-            {"type": "string", "enum": ["a", "b"], "default": "b"},
-            {
-                "initial_option": {
-                    "text": {"type": "plain_text", "text": "b"},
-                    "value": "1",
-                }
-            },
-        ),
-        ({"type": "array", "items": {"enum": ["a", "b"]}, "default": ["c"]}, {}),
-        ({"type": "array", "items": {"enum": ["a", "b"]}, "default": []}, {}),
-        ({"type": "array", "items": {"enum": ["a", "b"]}, "default": "a"}, {}),
-        (
-            {
-                "type": "array",
-                "items": {"enum": ["a", "b", "c"]},
-                "default": ["c", "a"],
-            },
-            {
-                "initial_options": [
-                    {"text": {"type": "plain_text", "text": "a"}, "value": "0"},
-                    {"text": {"type": "plain_text", "text": "c"}, "value": "2"},
-                ]
-            },
-        ),
-        ({"type": "string", "format": "date", "default": "2026-13-01"}, {}),
-        (
-            {"type": "string", "format": "date", "default": "2026-12-23"},
-            {"initial_date": "2026-12-23"},
-        ),
-        ({"type": "string", "format": "date-time", "default": "soon"}, {}),
-        ({"type": "string", "format": "date-time", "default": 5}, {}),
-        (
-            {
-                "type": "string",
-                "format": "date-time",
-                "default": "2026-12-13T21:00:00Z",
-            },
-            {"initial_date_time": 1797195600},
-        ),
-        # A date-time without an offset is read as UTC.
-        (
-            {"type": "string", "format": "date-time", "default": "2026-12-13T21:00:00"},
-            {"initial_date_time": 1797195600},
-        ),
-        (
-            {
-                "type": "string",
-                "format": "date-time",
-                "default": "2026-12-14T06:00:00+09:00",
-            },
-            {"initial_date_time": 1797195600},
-        ),
-        ({"type": "string", "default": 3}, {}),
-        ({"type": "string", "default": "hi"}, {"initial_value": "hi"}),
-        ({"type": "integer", "default": "3"}, {}),
-        ({"type": "integer", "default": True}, {}),
-        ({"type": "integer", "default": 3}, {"initial_value": "3"}),
-        ({"type": "number", "default": 2.0}, {"initial_value": "2"}),
-        ({"type": "number", "default": 2.5}, {"initial_value": "2.5"}),
-    ],
-)
-def test_a_valid_default_starts_the_field_and_others_are_dropped(field, initial):
-    element = _element(_form(_schema(field)))
-    shown = {k: v for k, v in element.items() if k.startswith("initial_")}
-    assert shown == initial
-
-
-@pytest.mark.parametrize(
     ("field", "limits"),
     [
         ({"type": "string"}, {}),
@@ -428,74 +337,260 @@ def _typed(text: str) -> dict:
     return {"type": "plain_text_input", "value": text}
 
 
-@pytest.mark.parametrize(
-    ("field", "press", "answer"),
-    [
-        ({"type": "boolean"}, lambda e: _pick(e, "Yes"), True),
-        ({"type": "boolean"}, lambda e: _pick(e, "No"), False),
-        (
-            {
-                "type": "string",
-                "oneOf": [
-                    {"const": "high", "title": "High"},
-                    {"const": "low", "title": "Low"},
-                ],
+# --- a form sent as it was shown reads back its defaults -------------------------
+
+ABSENT = object()
+
+# Fields of every kind, each with the values it offers (in its order) and
+# the rule a value out of its limits is reported with.
+FIELDS: list[tuple[dict, tuple[str, ...] | None, str | None]] = [
+    ({"type": "boolean"}, None, None),
+    ({"type": "string", "enum": ["a", "b", "c"]}, ("a", "b", "c"), None),
+    ({"type": "string", "enum": ["a", "a", "b"]}, ("a", "a", "b"), None),
+    ({"type": "string", "enum": ["", "<&>", "日本"]}, ("", "<&>", "日本"), None),
+    (
+        {"type": "string", "oneOf": [{"const": "a", "title": "A"}, {"const": "b"}]},
+        ("a", "b"),
+        None,
+    ),
+    ({"type": "array", "items": {"enum": ["a", "b", "c"]}}, ("a", "b", "c"), None),
+    (
+        {"type": "array", "items": {"enum": ["a", "b", "c"]}, "minItems": 2},
+        ("a", "b", "c"),
+        "Choose at least 2 options.",
+    ),
+    (
+        {"type": "array", "items": {"enum": ["a", "b", "c"]}, "maxItems": 1},
+        ("a", "b", "c"),
+        "Choose up to 1 option.",
+    ),
+    ({"type": "array", "items": {"enum": ["a", "a", "b"]}}, ("a", "a", "b"), None),
+    (
+        {
+            "type": "array",
+            "items": {
+                "anyOf": [{"const": "x" * 200, "title": "Long"}, {"const": "<&>"}]
             },
-            lambda e: _pick(e, "Low"),
-            "low",
-        ),
-        (
-            {
-                "type": "array",
-                "items": {
-                    "anyOf": [
-                        {"const": "x" * 200, "title": "Long"},
-                        {"const": "b", "title": "B"},
-                    ]
-                },
-            },
-            lambda e: _pick(e, "B", "Long"),
-            ["b", "x" * 200],
-        ),
-        (
-            {"type": "string", "format": "date"},
-            lambda e: {"type": "datepicker", "selected_date": "2026-12-23"},
-            "2026-12-23",
-        ),
-        (
-            {"type": "string", "format": "date-time"},
-            lambda e: {"type": "datetimepicker", "selected_date_time": 1797195600},
-            "2026-12-13T21:00:00Z",
-        ),
-        ({"type": "string"}, lambda e: _typed("aa"), "aa"),
-        (
-            {"type": "string", "minLength": 2, "maxLength": 2},
-            lambda e: _typed("aa"),
-            "aa",
-        ),
-        ({"type": "integer"}, lambda e: _typed("42"), 42),
-        ({"type": "integer"}, lambda e: _typed("-3"), -3),
-        ({"type": "number"}, lambda e: _typed("42"), 42),
-        ({"type": "number"}, lambda e: _typed("2.5"), 2.5),
-        ({"type": "number", "minimum": 1, "maximum": 10}, lambda e: _typed("10"), 10),
-        ({"type": "number", "minimum": 1, "maximum": 10}, lambda e: _typed("1"), 1),
-        (
-            {
-                "type": "array",
-                "items": {"enum": ["a", "b", "c"]},
-                "minItems": 2,
-                "maxItems": 2,
-            },
-            lambda e: _pick(e, "a", "c"),
-            ["a", "c"],
-        ),
-    ],
-)
-def test_a_press_reads_the_answer_in_the_schemas_types(field, press, answer):
-    form = _form(_schema(field))
-    assert read_form(form, form_id=FORM_ID, state=_state(press(_element(form)))) == {
-        "f": answer
+        },
+        ("x" * 200, "<&>"),
+        None,
+    ),
+    ({"type": "string", "format": "date"}, None, None),
+    ({"type": "string", "format": "date-time"}, None, None),
+    ({"type": "string"}, None, None),
+    ({"type": "string", "minLength": 2}, None, "Use at least 2 characters."),
+    ({"type": "string", "maxLength": 1}, None, "Use up to 1 character."),
+    ({"type": "integer"}, None, "A whole number."),
+    (
+        {"type": "integer", "minimum": 1, "maximum": 10},
+        None,
+        "A whole number from 1 to 10.",
+    ),
+    ({"type": "number"}, None, "A number."),
+    ({"type": "number", "minimum": 0}, None, "A number of at least 0."),
+]
+
+# A date-time default, as the presser in each zone reads it back.
+DATE_TIMES = {
+    "2026-12-13T21:00:00Z": {
+        None: "2026-12-13T21:00:00Z",
+        "Asia/Tokyo": "2026-12-14T06:00:00+09:00",
+    },
+    # Without an offset, it is read as UTC.
+    "2026-12-13T21:00:00": {
+        None: "2026-12-13T21:00:00Z",
+        "Asia/Tokyo": "2026-12-14T06:00:00+09:00",
+    },
+    "2026-12-13T21:00:00-03:30": {
+        None: "2026-12-14T00:30:00Z",
+        "Asia/Tokyo": "2026-12-14T09:30:00+09:00",
+    },
+    # A date alone is midnight.
+    "2026-12-23": {
+        None: "2026-12-23T00:00:00Z",
+        "Asia/Tokyo": "2026-12-23T09:00:00+09:00",
+    },
+    "2024-02-29": {
+        None: "2024-02-29T00:00:00Z",
+        "Asia/Tokyo": "2024-02-29T09:00:00+09:00",
+    },
+}
+DATES = ("2026-12-23", "2024-02-29")
+
+DEFAULTS: list[object] = [
+    ABSENT,
+    True,
+    False,
+    0,
+    1,
+    -1,
+    -3,
+    2,
+    3,
+    42,
+    2.0,
+    2.5,
+    -0.0,
+    10,
+    11,
+    1e20,
+    "",
+    " ",
+    "a",
+    "b",
+    "c",
+    "yes",
+    "ab",
+    "<&>",
+    "日本",
+    "x" * 200,
+    "2026-02-29",
+    "2026-13-01",
+    "soon",
+    *DATE_TIMES,
+    [],
+    ["a"],
+    ["c", "a"],
+    ["a", "a"],
+    ["b", "a", "c"],
+    ["<&>", "x" * 200],
+    ["d"],
+    [1],
+    [["a"]],
+    {"a": 1},
+]
+
+
+def _untouched(element: dict) -> dict:
+    """What an input holds when nobody changed it: its initial value."""
+    holds = {
+        "radio_buttons": ("initial_option", "selected_option"),
+        "static_select": ("initial_option", "selected_option"),
+        "multi_static_select": ("initial_options", "selected_options"),
+        "datepicker": ("initial_date", "selected_date"),
+        "datetimepicker": ("initial_date_time", "selected_date_time"),
+        "plain_text_input": ("initial_value", "value"),
     }
+    initial, current = holds[element["type"]]
+    return {"type": element["type"], current: element.get(initial)}
+
+
+def _starts_with(spec: dict, values: tuple[str, ...] | None, default: object):
+    """
+    The value a field starts with, read from the schema: a default of the
+    field's own type, and for a choice one of its values. ABSENT when the
+    field starts empty.
+    """
+    kind = spec["type"]
+    if kind == "boolean":
+        return default if isinstance(default, bool) else ABSENT
+    if values is not None and kind == "string":
+        return default if isinstance(default, str) and default in values else ABSENT
+    if values is not None:
+        if not (
+            isinstance(default, list)
+            and default
+            and all(isinstance(v, str) and v in values for v in default)
+        ):
+            return ABSENT
+        # A select shows its options in its own order.
+        return [v for v in values if v in default]
+    if spec.get("format") == "date":
+        return default if default in DATES else ABSENT
+    if spec.get("format") == "date-time":
+        return default if isinstance(default, str) and default in DATE_TIMES else ABSENT
+    if kind == "string":
+        return default if isinstance(default, str) and default else ABSENT
+    is_number = isinstance(default, int | float) and not isinstance(default, bool)
+    return default if is_number else ABSENT
+
+
+def _fits(spec: dict, value: object) -> bool:
+    if isinstance(value, list):
+        return spec.get("minItems", 0) <= len(value) <= spec.get("maxItems", len(value))
+    if isinstance(value, str):
+        return (
+            spec.get("minLength", 0) <= len(value) <= spec.get("maxLength", len(value))
+        )
+    assert isinstance(value, int | float)
+    if spec["type"] == "integer" and value != int(value):
+        return False
+    return spec.get("minimum", value) <= value <= spec.get("maximum", value)
+
+
+def test_a_form_sent_as_shown_reads_back_its_default():
+    count = 0
+    for (spec, values, rule), default, required, zone in product(
+        FIELDS, DEFAULTS, [False, True], [None, "Asia/Tokyo"]
+    ):
+        field = spec if default is ABSENT else {**spec, "default": default}
+        given = deepcopy(field)
+        form = _form(_schema(field, required=required))
+        assert field == given
+        element = _element(form)
+        # A started option is one of the select's own.
+        for picked in [element.get("initial_option")] + element.get(
+            "initial_options", []
+        ):
+            assert picked is None or picked in element["options"], field
+        read = read_form(
+            form, form_id=FORM_ID, state=_state(_untouched(element)), time_zone=zone
+        )
+        start = _starts_with(spec, values, default)
+        if start is ABSENT:
+            # Nothing is shown in it but, for a text input, empty text.
+            shown = [k for k, v in element.items() if k.startswith("initial_")]
+            assert shown in ([], ["initial_value"]), field
+            assert element.get("initial_value", "") == "", field
+            expected: object = ["f: required."] if required else {}
+        elif spec.get("format") == "date-time":
+            expected = {"f": DATE_TIMES[start][zone]}
+        elif (
+            spec["type"] == "boolean" or values is not None and spec["type"] == "string"
+        ):
+            expected = {"f": start}
+        else:
+            # Shown as given, even when it is out of the field's limits: that
+            # is the schema's to get right, and the send says what is wrong.
+            expected = {"f": start} if _fits(spec, start) else [f"f: {rule}"]
+        assert read == expected, (field, required, zone)
+        count += 1
+    assert count > 1000
+
+
+# --- a press reads what was picked ---------------------------------------------
+
+
+def test_a_press_reads_the_picked_options_in_the_order_they_were_picked():
+    for spec, values, rule in FIELDS:
+        if values is None:
+            continue
+        form = _form(_schema(spec))
+        element = _element(form)
+        options = element["options"]
+        if spec["type"] == "string":
+            for option, value in zip(options, values, strict=True):
+                state = _state({"type": "static_select", "selected_option": option})
+                assert read_form(form, form_id=FORM_ID, state=state) == {"f": value}
+            continue
+        for size in range(1, len(options) + 1):
+            for picked in permutations(range(len(options)), size):
+                state = _state(
+                    {
+                        "type": "multi_static_select",
+                        "selected_options": [options[i] for i in picked],
+                    }
+                )
+                chosen = [values[i] for i in picked]
+                expected = {"f": chosen} if _fits(spec, chosen) else [f"f: {rule}"]
+                assert read_form(form, form_id=FORM_ID, state=state) == expected
+
+
+def test_a_press_reads_yes_and_no_as_booleans():
+    form = _form(_schema({"type": "boolean"}))
+    for label, value in [("Yes", True), ("No", False)]:
+        state = _state(_pick(_element(form), label))
+        assert read_form(form, form_id=FORM_ID, state=state) == {"f": value}
 
 
 @pytest.mark.parametrize(
