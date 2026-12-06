@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from itertools import product
+from itertools import permutations, product
 
-from cobito._files_logic import FileToFetch
+from cobito._files_logic import FileToFetch, Modality
 from cobito._payload_logic import (
     MAX_PAYLOAD_BYTES,
     compact_to_payload_budget,
@@ -395,3 +395,88 @@ def test_a_file_several_replies_carry_is_counted_once_per_reply():
                 )
                 if len(kept_replies) > 1 or kept_files:
                     assert estimate <= budget, case
+
+
+def _blocks(shapes: tuple, files: list[FileToFetch], modality: str) -> int:
+    """Count the blocks of a modality, one per reply that lists the file."""
+    ids = {f.file_id for f in files if f.modality == modality}
+    return sum(file_id in ids for listed in shapes for file_id in listed)
+
+
+def test_files_go_until_each_modality_fits_its_slots_and_no_message_does():
+    # Two documents, an image and a video, each of which any reply may list;
+    # an ID two replies list is one file attached to both. The budget holds
+    # everything, so only the counts can make anything go.
+    modalities: dict[str, Modality] = {
+        "D1": "document",
+        "D2": "document",
+        "I1": "image",
+        "V1": "video",
+    }
+    listings = [
+        list(ids) for count in range(3) for ids in permutations(modalities, count)
+    ]
+    slot_sets: tuple[dict[Modality, int], ...] = (
+        {"document": 1, "image": 1, "video": 1},
+        {"document": 2, "image": 0},
+    )
+    for count in range(1, 4):
+        for shapes in product(listings, repeat=count):
+            replies = [
+                _reply("U0AAA", f"r{index}", [(file_id, 10) for file_id in ids])
+                for index, ids in enumerate(shapes)
+            ]
+            listed = list(
+                dict.fromkeys(file_id for ids in reversed(shapes) for file_id in ids)
+            )
+            selections = [
+                FileToFetch(
+                    file_id=file_id,
+                    url=f"https://files.slack.com/{file_id}",
+                    modality=modalities[file_id],
+                    format="pdf",
+                    name=file_id,
+                    editable=False,
+                )
+                for file_id in listed
+            ]
+            for slots in slot_sets:
+                before = deepcopy((replies, selections))
+
+                kept_replies, kept_files = compact_to_payload_budget(
+                    replies,
+                    selections,
+                    bot_user_id="UBOT",
+                    display_names={},
+                    file_overhead_bytes=OVERHEAD,
+                    max_slots_by_modality=slots,
+                )
+
+                assert (replies, selections) == before
+                case = (shapes, slots)
+                assert kept_replies == replies, case
+                remaining = iter(selections)
+                assert all(kept in remaining for kept in kept_files), case
+
+                # The order files go in: the oldest message first, and its
+                # last attachment first, a file belonging to the newest
+                # message that lists it.
+                home = {
+                    file_id: (index, -position)
+                    for index, ids in enumerate(shapes)
+                    for position, file_id in enumerate(ids)
+                }
+                for modality in ("document", "image", "video"):
+                    limit = slots.get(modality, 0)
+                    assert _blocks(shapes, kept_files, modality) <= limit, case
+                    of_modality = sorted(
+                        (s for s in selections if s.modality == modality),
+                        key=lambda s: home[s.file_id],
+                    )
+                    gone = [s for s in of_modality if s not in kept_files]
+                    # What went is where that order starts, and no more than
+                    # had to: putting back the last of it would not fit.
+                    assert gone == of_modality[: len(gone)], case
+                    if gone:
+                        restored = [*kept_files, gone[-1]]
+                        assert _blocks(shapes, restored, modality) > limit, case

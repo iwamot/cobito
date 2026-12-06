@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from copy import deepcopy
+from itertools import permutations, product
+
 import pytest
 
 from cobito._files_logic import (
+    CONVERSE_FORMATS,
     MAX_BYTES_BY_MODALITY,
     MAX_DOWNLOAD_ATTEMPTS,
     MAX_SLOTS_BY_MODALITY,
@@ -121,264 +125,175 @@ def test_every_retry_the_attempt_limit_allows_has_a_delay():
 
 # --- select_files_to_fetch ---------------------------------------------------
 
+# A file's fields as Slack may give them, and what the selection must read
+# from each. `_MISSING` leaves the key out.
+_MISSING = object()
 
-def test_image_is_selected_with_format_from_mimetype():
-    replies = [{"user": "U1", "files": [_file("F1", "image/jpeg", "F1.jpg")]}]
+_MIME_TYPES = [
+    *(mime for _, mimes in CONVERSE_FORMATS.values() for mime in mimes),
+    "image/bmp",
+    "binary/octet-stream",
+    _MISSING,
+    1,
+]
+_SIZES = [
+    _MISSING,
+    "1024",
+    0,
+    1,
+    *(n for limit in MAX_BYTES_BY_MODALITY.values() for n in (limit, limit + 1)),
+]
+_IDENTITIES = [("F1", "u"), (_MISSING, "u"), ("F1", _MISSING), (1, "u")]
+_NAMES = ["F1.jpg", "月次 レポート.pdf", _MISSING, 1]
+_EDITABLES = [False, True, _MISSING, "false", 0]
+_MODALITY_SETS = [
+    tuple(m for m, keep in zip(ALL_MODALITIES, mask, strict=True) if keep)
+    for mask in product((False, True), repeat=3)
+]
 
-    result = _select(replies)
 
-    assert result == [
-        FileToFetch(
-            file_id="F1",
-            url="https://files.slack.com/F1",
-            modality="image",
-            format="jpeg",
-            name="F1.jpg",
-            editable=False,
+def _entry(**fields: object) -> dict:
+    return {key: value for key, value in fields.items() if value is not _MISSING}
+
+
+def _expected(file: dict, allowed: tuple) -> FileToFetch | None:
+    """What the docstring says one file comes to, read field by field."""
+    file_id, url, mime = file.get("id"), file.get("url_private"), file.get("mimetype")
+    if not isinstance(file_id, str) or not isinstance(url, str):
+        return None
+    formats = [
+        (name, modality)
+        for name, (modality, mimes) in CONVERSE_FORMATS.items()
+        if modality in allowed and mime in mimes
+    ]
+    if not formats:
+        return None
+    # `mpeg` and `mpg` share a MIME type; the first listed wins.
+    file_format, modality = formats[0]
+    size = file.get("size")
+    if type(size) is not int or not 0 < size <= MAX_BYTES_BY_MODALITY[modality]:
+        return None
+    name = file.get("name")
+    return FileToFetch(
+        file_id=file_id,
+        url=url,
+        modality=modality,
+        format=file_format,
+        name=name if isinstance(name, str) else None,
+        editable=file.get("editable") is not False,
+    )
+
+
+def test_one_file_is_selected_exactly_when_it_can_be_sent():
+    for mime, size, (file_id, url), allowed in product(
+        _MIME_TYPES, _SIZES, _IDENTITIES, _MODALITY_SETS
+    ):
+        file = _entry(
+            id=file_id, url_private=url, mimetype=mime, size=size, name="F1.jpg"
         )
-    ]
+        replies = [{"user": "U1", "files": [file]}]
+        before = deepcopy(replies)
+        expected = _expected(file, allowed)
+
+        result = _select(replies, allowed_modalities=allowed)
+
+        assert result == ([] if expected is None else [expected]), (file, allowed)
+        assert replies == before
 
 
-@pytest.mark.parametrize(
-    ("editable", "expected"),
-    [
-        # An uploaded file, which Slack marks as not editable.
-        (False, False),
-        # A snippet, whose content changes under the same ID when edited.
-        (True, True),
-        # A file Slack says nothing about is not taken as fixed.
-        (None, True),
-        ("false", True),
-        (0, True),
-    ],
-)
-def test_only_a_file_marked_not_editable_is_taken_as_fixed(editable, expected):
-    file = _file("F1", "text/plain")
-    if editable is None:
-        del file["editable"]
-    else:
-        file["editable"] = editable
+def test_a_selected_file_carries_its_name_and_whether_it_can_change():
+    # Only a file Slack marks as not editable is taken as fixed: a snippet
+    # changes under the same ID when edited.
+    for name, editable, mime in product(
+        _NAMES, _EDITABLES, ["image/jpeg", "application/pdf", "video/mp4"]
+    ):
+        file = _entry(
+            id="F1",
+            url_private="u",
+            mimetype=mime,
+            size=1024,
+            name=name,
+            editable=editable,
+        )
 
-    [result] = _select([{"user": "U1", "files": [file]}])
-
-    assert result.editable is expected
+        assert _select([{"user": "U1", "files": [file]}]) == [
+            _expected(file, ALL_MODALITIES)
+        ]
 
 
-def test_document_formats_are_selected():
-    replies = [
-        {
-            "user": "U1",
-            "files": [
-                _file("F1", "application/pdf"),
-                _file(
-                    "F2",
-                    "application/vnd.openxmlformats-officedocument"
-                    ".wordprocessingml.document",
-                ),
-                _file("F3", "text/plain"),
-            ],
-        }
-    ]
-
-    result = _select(replies)
-
-    assert [(s.file_id, s.modality, s.format) for s in result] == [
-        ("F1", "document", "pdf"),
-        ("F2", "document", "docx"),
-        ("F3", "document", "txt"),
-    ]
-
-
-def test_video_is_selected():
-    replies = [{"user": "U1", "files": [_file("F1", "video/mp4")]}]
-
-    result = _select(replies)
-
-    assert [(s.modality, s.format) for s in result] == [("video", "mp4")]
+# Files a thread may carry: two documents, one too large to send, an image,
+# a video. The same ID in two replies is the same file shown twice.
+_POOL = {
+    "D1": _file("D1", "application/pdf"),
+    "D2": _file("D2", "text/plain"),
+    "DX": _file("DX", "application/pdf", size=MAX_BYTES_BY_MODALITY["document"] + 1),
+    "I1": _file("I1", "image/png"),
+    "V1": _file("V1", "video/mp4"),
+}
+# Replies by a person carrying up to two files, and replies that carry none
+# the selection may take: the bot's own, another app's, and malformed ones.
+_PERSON_FILES = [list(ids) for count in range(3) for ids in permutations(_POOL, count)]
+_OTHER_REPLIES = [
+    {"user": "U_BOT", "files": [_POOL["D1"]]},
+    {"user": "U1", "bot_id": "B1", "files": [_POOL["D1"]]},
+    {"user": "U1", "files": "x"},
+    {"user": "U1", "files": ["x"]},
+    {"user": "U1", "text": "hi"},
+]
+_REPLY_SHAPES = [
+    *({"user": "U1", "files": [_POOL[i] for i in ids]} for ids in _PERSON_FILES),
+    *_OTHER_REPLIES,
+]
+# The video has no slot; the key is left out, which means none.
+_SLOTS = {"image": 1, "document": 2}
 
 
-def test_shared_mpeg_mime_type_resolves_to_the_first_listed_format():
-    replies = [{"user": "U1", "files": [_file("F1", "video/mpeg")]}]
-
-    assert _select(replies)[0].format == "mpeg"
-
-
-def test_no_allowed_modalities_select_nothing():
-    replies = [
-        {
-            "user": "U1",
-            "files": [_file("F1", "image/png"), _file("F2", "application/pdf")],
-        }
-    ]
-
-    assert _select(replies, allowed_modalities=()) == []
-
-
-def test_file_with_disallowed_modality_is_skipped():
-    replies = [
-        {
-            "user": "U1",
-            "files": [_file("F1", "image/png"), _file("F2", "application/pdf")],
-        }
-    ]
-
-    result = _select(replies, allowed_modalities=("document",))
-
-    assert [s.file_id for s in result] == ["F2"]
-
-
-def test_unsupported_mimetype_is_skipped():
-    replies = [{"user": "U1", "files": [_file("F1", "image/bmp")]}]
-
-    assert _select(replies) == []
-
-
-def test_file_missing_id_or_url_is_skipped():
-    replies = [
-        {"user": "U1", "files": [{"mimetype": "image/png", "url_private": "u"}]},
-        {"user": "U1", "files": [{"id": "F1", "mimetype": "image/png"}]},
-    ]
-
-    assert _select(replies) == []
-
-
-def test_missing_name_becomes_none():
-    replies = [
-        {
-            "user": "U1",
-            "files": [
-                {
-                    "id": "F1",
-                    "mimetype": "image/png",
-                    "url_private": "u",
-                    "name": 1,
-                    "size": 1024,
-                }
-            ],
-        }
-    ]
-
-    assert _select(replies)[0].name is None
-
-
-def test_bot_posts_are_excluded():
-    replies = [
-        {"user": "U_BOT", "files": [_file("F1", "image/png")]},
-        {"user": "U1", "bot_id": "B1", "files": [_file("F2", "image/png")]},
-    ]
-
-    assert _select(replies) == []
-
-
-def test_slots_prefer_recent_replies():
-    replies = [
-        {"user": "U1", "files": [_file("F_old", "application/pdf")]},
-        {"user": "U1", "files": [_file("F_mid", "application/pdf")]},
-        {"user": "U1", "files": [_file("F_new", "application/pdf")]},
-    ]
-
-    result = _select(replies, max_slots_by_modality={"document": 2})
-
-    assert [selection.file_id for selection in result] == ["F_new", "F_mid"]
-
-
-def test_slots_are_tracked_per_modality():
-    replies = [
-        {
-            "user": "U1",
-            "files": [_file("F1", "application/pdf"), _file("F2", "image/png")],
-        },
-        {
-            "user": "U1",
-            "files": [_file("F3", "application/pdf"), _file("F4", "image/png")],
-        },
-    ]
-
-    result = _select(replies, max_slots_by_modality={"document": 1, "image": 20})
-
-    modalities = {selection.file_id: selection.modality for selection in result}
-    assert modalities == {"F3": "document", "F2": "image", "F4": "image"}
-
-
-def test_video_slot_limit_is_one():
-    replies = [
-        {"user": "U1", "files": [_file("F_old", "video/mp4")]},
-        {"user": "U1", "files": [_file("F_new", "video/webm")]},
-    ]
-
-    result = _select(replies)
-
-    assert [selection.file_id for selection in result] == ["F_new"]
-
-
-def test_file_at_the_size_limit_is_selected():
-    limit = MAX_BYTES_BY_MODALITY["image"]
-    replies = [{"user": "U1", "files": [_file("F1", "image/png", size=limit)]}]
-
-    assert [s.file_id for s in _select(replies)] == ["F1"]
-
-
-def test_empty_file_is_skipped():
-    replies = [{"user": "U1", "files": [_file("F1", "image/png", size=0)]}]
-
-    assert _select(replies) == []
-
-
-def test_oversized_file_is_skipped():
-    replies = [
-        {
-            "user": "U1",
-            "files": [
-                _file("F1", "image/png", size=MAX_BYTES_BY_MODALITY["image"] + 1),
-                _file(
-                    "F2",
-                    "application/pdf",
-                    size=MAX_BYTES_BY_MODALITY["document"] + 1,
-                ),
-                _file("F3", "video/mp4", size=MAX_BYTES_BY_MODALITY["video"] + 1),
-            ],
-        }
-    ]
-
-    assert _select(replies) == []
-
-
-def test_oversized_file_does_not_consume_a_slot():
-    replies = [
-        {"user": "U1", "files": [_file("F_old", "application/pdf")]},
-        {
-            "user": "U1",
-            "files": [
-                _file(
-                    "F_new",
-                    "application/pdf",
-                    size=MAX_BYTES_BY_MODALITY["document"] + 1,
+def test_each_modality_takes_the_newest_files_its_slots_hold():
+    # What each file that can be sent comes to alone, which the selection
+    # must agree with.
+    alone = {
+        id(f): selection
+        for f in _POOL.values()
+        if (selection := _expected(f, ALL_MODALITIES)) is not None
+    }
+    for count in range(1, 4):
+        for shapes in product(_REPLY_SHAPES, repeat=count):
+            replies = list(shapes)
+            before = deepcopy(replies)
+            for bot_user_id in ("U_BOT", None):
+                result = _select(
+                    replies, bot_user_id=bot_user_id, max_slots_by_modality=_SLOTS
                 )
-            ],
-        },
-    ]
 
-    result = _select(replies, max_slots_by_modality={"document": 1})
-
-    assert [s.file_id for s in result] == ["F_old"]
-
-
-def test_file_with_missing_or_invalid_size_is_skipped():
-    file_without_size = _file("F1", "image/png")
-    del file_without_size["size"]
-    file_with_str_size = _file("F2", "image/png")
-    file_with_str_size["size"] = "1024"
-    replies = [{"user": "U1", "files": [file_without_size, file_with_str_size]}]
-
-    assert _select(replies) == []
-
-
-def test_replies_without_files_are_skipped():
-    assert _select([{"user": "U1", "text": "hi"}, {"user": "U1", "files": "x"}]) == []
-
-
-def test_non_dict_file_entry_is_skipped():
-    assert _select([{"user": "U1", "files": ["x"]}]) == []
+                assert replies == before
+                # Every file a person shows that can be sent, newest reply
+                # first: one a bot posted is not a person's, whoever the bot
+                # is.
+                listed = [
+                    alone[id(file)]
+                    for reply in reversed(replies)
+                    if "bot_id" not in reply
+                    and (bot_user_id is None or reply["user"] != bot_user_id)
+                    and isinstance(reply.get("files"), list)
+                    for file in reply["files"]
+                    if id(file) in alone
+                ]
+                # Each file once, in the order first shown, as it is
+                # selected alone.
+                assert result == [s for s in dict.fromkeys(listed) if s in result], (
+                    replies
+                )
+                # A file is selected exactly when one of the times it is
+                # shown is among the newest its modality has slots for: a
+                # file shown twice takes a slot each time, being attached
+                # twice.
+                for modality in ALL_MODALITIES:
+                    shown = [s for s in listed if s.modality == modality]
+                    held = set(shown[: _SLOTS.get(modality, 0)])
+                    assert {s for s in result if s.modality == modality} == held, (
+                        replies,
+                        modality,
+                    )
 
 
 # --- select_files ---------------------------------------------------------------
