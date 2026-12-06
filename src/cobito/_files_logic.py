@@ -210,6 +210,9 @@ def select_files_to_fetch(
     slots and ceilings are `MAX_SLOTS_BY_MODALITY` and
     `MAX_BYTES_BY_MODALITY`, which say where each of them comes from.
 
+    A file that several replies carry takes a slot in each that has one
+    left, since it is attached to each, and is listed once.
+
     What the selection adds up to is not bounded here; the caller trims the
     thread to one request once the text is counted with it.
 
@@ -247,7 +250,8 @@ def select_files_to_fetch(
             if used >= max_slots_by_modality.get(selection.modality, 0):
                 continue
             used_slots[selection.modality] = used + 1
-            selected.append(selection)
+            if selection.file_id not in {s.file_id for s in selected}:
+                selected.append(selection)
     return selected
 
 

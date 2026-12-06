@@ -183,6 +183,8 @@ To keep copies somewhere else, pass any object with the two methods of `FileCach
 
 `compact_to_payload_budget` cuts a thread down to what one request holds before anything is downloaded, working from Slack's size metadata. It drops from the oldest end: an older message's attachments, last attached first, then the message itself, then on to the next. The bot's replies that would then open the thread go too. The newest reply is always kept. `file_overhead_bytes` is what the JSON around one file adds in your request shape, at most.
 
+A file several replies list is attached to each of them, so it counts once per reply against the per-request limits. Where that passes a limit, files go in the same order until it fits, and no message goes for it.
+
 ```python
 from cobito import compact_to_payload_budget
 
@@ -351,7 +353,7 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `S3FileCache(s3, bucket=, team_id=)`, `S3Client`, `FILE_KEY_PREFIX` | Copies kept in an S3 bucket |
 | `parse_file_input_modalities(value)` | Read a comma-separated list of modalities |
 | `FileToFetch`, `Modality`, `CONVERSE_FORMATS`, `MAX_SLOTS_BY_MODALITY`, `MAX_BYTES_BY_MODALITY` | The selection and its limits |
-| `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=)` | Cut a thread down to one request |
+| `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=, max_slots_by_modality=)` | Cut a thread down to one request |
 | `reply_payload_bytes(reply, bot_user_id=, display_names=, rewrite=)`, `file_payload_bytes(size, overhead_bytes=)`, `MAX_PAYLOAD_BYTES` | The estimates it adds up, and its default ceiling |
 | `REPLY_FAILURE_TEXT`, `TIMEOUT_TEXT`, `SHUTDOWN_TEXT` | The fixed notes for a reply that does not finish |
 | `send_with_resend(replies, send, bot_user_id=, event_type=, resendable=, counts=, log_suffix=)` | Send a conversation, and again smaller each time it fails before replying |

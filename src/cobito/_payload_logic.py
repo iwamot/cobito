@@ -2,16 +2,18 @@
 
 `select_files` decides which files are eligible at all; this module
 decides which of them, and which replies, survive once the whole payload has
-to fit. It works from Slack's size metadata rather than the files themselves,
+to fit, and once each modality's blocks are counted the way they will be
+attached. It works from Slack's metadata rather than the files themselves,
 so what it discards is never downloaded.
 """
 
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Callable, Mapping
 
-from cobito._files_logic import FileToFetch
+from cobito._files_logic import MAX_SLOTS_BY_MODALITY, FileToFetch, Modality
 from cobito._thread_logic import build_reply_text, start_on_a_person
 
 # How large one request payload may grow. Bedrock Converse refuses a request
@@ -92,9 +94,16 @@ def compact_to_payload_budget(
     file_overhead_bytes: int,
     rewrite: Callable[[str], str] | None = None,
     max_payload_bytes: int = MAX_PAYLOAD_BYTES,
+    max_slots_by_modality: Mapping[Modality, int] = MAX_SLOTS_BY_MODALITY,
 ) -> tuple[list[dict], list[FileToFetch]]:
     """
     Drop from the oldest end until the thread fits one payload.
+
+    Before the size is counted, files go until no modality carries more
+    blocks than its slots. A downloaded file goes into every message that
+    lists it, so a file two replies carry is two blocks, and a request
+    holding more than the model takes is refused whole. Only files go for
+    this, never a message, in the same order as below.
 
     An attachment goes before the message carrying it, and the oldest message
     is emptied before a newer one is touched: the oldest message's last
@@ -130,6 +139,8 @@ def compact_to_payload_budget(
         rewrite (Callable[[str], str] | None): The same as given to
             `build_reply_text`.
         max_payload_bytes (int): The ceiling for the whole payload.
+        max_slots_by_modality (Mapping[Modality, int]): Per-modality block
+            limits.
 
     Returns:
         tuple[list[dict], list[FileToFetch]]: The replies that survive, in
@@ -147,6 +158,10 @@ def compact_to_payload_budget(
         )
         for reply in replies
     ]
+    while over := _modalities_past_slots(
+        kept_replies, kept_files, max_slots_by_modality
+    ):
+        _drop_oldest_file_in(kept_replies, kept_files, over)
     while True:
         total = sum(text_bytes[len(replies) - len(kept_replies) :]) + _attached_bytes(
             kept_replies, kept_files, sizes, file_overhead_bytes
@@ -180,6 +195,47 @@ def _attached_bytes(
         for file_id in _file_ids_of(reply)
         if file_id in kept_ids
     )
+
+
+def _modalities_past_slots(
+    replies: list[dict],
+    kept_files: list[FileToFetch],
+    max_slots_by_modality: Mapping[Modality, int],
+) -> set[Modality]:
+    """Name the modalities whose blocks, one per listing, pass their slots."""
+    modality_of = {selection.file_id: selection.modality for selection in kept_files}
+    blocks = Counter(
+        modality_of[file_id]
+        for reply in replies
+        for file_id in _file_ids_of(reply)
+        if file_id in modality_of
+    )
+    return {
+        modality
+        for modality, count in blocks.items()
+        if count > max_slots_by_modality.get(modality, 0)
+    }
+
+
+def _drop_oldest_file_in(
+    replies: list[dict], kept_files: list[FileToFetch], modalities: set[Modality]
+) -> None:
+    """
+    Drop the oldest message's last kept file of these modalities.
+
+    A file that a newer message also carries is passed over, as in
+    `_drop_last_file_of`. The newest message listing such a file has no
+    newer one carrying it, so there is always one to drop.
+    """
+    modality_of = {selection.file_id: selection.modality for selection in kept_files}
+    dropped = next(
+        file_id
+        for index, reply in enumerate(replies)
+        for file_id in reversed(_file_ids_of(reply))
+        if modality_of.get(file_id) in modalities
+        and not any(file_id in _file_ids_of(newer) for newer in replies[index + 1 :])
+    )
+    kept_files[:] = [s for s in kept_files if s.file_id != dropped]
 
 
 def _drop_last_file_of(
