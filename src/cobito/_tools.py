@@ -1,7 +1,8 @@
-"""Pure helpers for showing tool calls in a streamed reply.
+"""Pure helpers for showing a reply's progress in its stream.
 
-Each tool call is a task in the reply's plan, updated in place as the tool
-starts and finishes, under a heading the app sets itself.
+Each tool call, and each stretch of the model thinking, is a task in the
+reply's plan, updated in place as it starts and finishes, under a heading
+the app sets itself.
 """
 
 from __future__ import annotations
@@ -11,10 +12,10 @@ from dataclasses import dataclass
 # Slack's task_update chunks cap title/details at 256 characters.
 TASK_CHUNK_TITLE_MAX_LENGTH = 256
 
-# The heading over the tool calls. Left unset, Slack writes its own, in a
+# The heading over the tasks. Left unset, Slack writes its own, in a
 # language that follows neither the asking user's locale nor the
 # workspace's.
-PLAN_TITLE = "Tool calls"
+PLAN_TITLE = "Steps"
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,18 @@ class ToolUse:
 
     name: str | None
     tool_use_id: str | None
+
+
+@dataclass(frozen=True)
+class Thinking:
+    """
+    The model thinking before it writes or calls a tool.
+
+    Only that it thinks shows, never what: the reasoning may repeat the
+    system prompt, and some models do not return it at all.
+    """
+
+    thinking_id: str | None
 
 
 def build_tool_use_task_chunk(
@@ -49,45 +62,49 @@ def build_tool_use_task_chunk(
     }
 
 
+def _task_chunk(task: ToolUse | Thinking, status: str) -> dict:
+    """Build the task_update chunk for a tool call or a stretch of thinking."""
+    if isinstance(task, Thinking):
+        return {
+            "type": "task_update",
+            "id": task.thinking_id or "thinking",
+            "title": "Thinking",
+            "status": status,
+        }
+    return build_tool_use_task_chunk(
+        tool_use_id=task.tool_use_id, tool_name=task.name, status=status
+    )
+
+
 def tool_chunks(
     *,
-    completed: ToolUse | None = None,
-    started: ToolUse | None = None,
+    completed: ToolUse | Thinking | None = None,
+    started: ToolUse | Thinking | None = None,
     error: bool = False,
 ) -> list[dict]:
     """
-    Build the chunks for a change in which tool is running.
+    Build the chunks for a change in which task is running.
 
     Any change carries the plan's title with it, so a message a rollover
     opens mid-reply gets the title on its first task too.
 
     Args:
-        completed (ToolUse | None): The tool that just finished, if one did.
-        started (ToolUse | None): The tool that just started, if one did.
-        error (bool): Whether the completed tool failed.
+        completed (ToolUse | Thinking | None): The task that just finished,
+            if one did.
+        started (ToolUse | Thinking | None): The task that just started, if
+            one did.
+        error (bool): Whether the completed task failed.
 
     Returns:
         list[dict]: The chunks, empty when nothing changed: the plan's
-            title, then at most one to close the completed tool's task and
-            one to open the next.
+            title, then at most one to close the completed task and one to
+            open the next.
     """
     chunks: list[dict] = []
     if completed is not None:
-        chunks.append(
-            build_tool_use_task_chunk(
-                tool_use_id=completed.tool_use_id,
-                tool_name=completed.name,
-                status="error" if error else "complete",
-            )
-        )
+        chunks.append(_task_chunk(completed, "error" if error else "complete"))
     if started is not None:
-        chunks.append(
-            build_tool_use_task_chunk(
-                tool_use_id=started.tool_use_id,
-                tool_name=started.name,
-                status="in_progress",
-            )
-        )
+        chunks.append(_task_chunk(started, "in_progress"))
     if not chunks:
         return []
     return [{"type": "plan_update", "title": PLAN_TITLE}, *chunks]
