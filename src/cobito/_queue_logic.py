@@ -9,6 +9,7 @@ while the answer runs, however long that is.
 
 from __future__ import annotations
 
+import re
 from typing import NotRequired, TypedDict
 
 # How long a received message stays hidden from other receives, and how often
@@ -42,6 +43,49 @@ def receive_backoff_seconds(failures: int) -> int:
         int: The seconds to wait before the next receive.
     """
     return min(MAX_RECEIVE_BACKOFF_SECONDS, 2 ** min(failures - 1, 16))
+
+
+# A queue URL names its region in the host:
+# https://sqs.<region>.amazonaws.com/<account>/<queue>.
+_QUEUE_URL = re.compile(r"https://sqs\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?/")
+
+
+def queue_region(queue_url: str) -> str:
+    """
+    Read the region an SQS queue URL is in, for the client that reads it.
+
+    Args:
+        queue_url (str): The queue's URL, as SQS gives it.
+
+    Returns:
+        str: The region, such as `ap-northeast-1`.
+
+    Raises:
+        ValueError: If the URL is not an SQS queue URL.
+    """
+    match = _QUEUE_URL.match(queue_url)
+    if match is None:
+        raise ValueError(
+            f"not an SQS queue URL (https://sqs.<region>.amazonaws.com/...): "
+            f"{queue_url!r}"
+        )
+    return match[1]
+
+
+def scopes_from_header(header: str) -> list[str]:
+    """
+    Read the scopes Slack lists in a response's `x-oauth-scopes` header.
+
+    A queued request comes with none of the context a Slack event carries,
+    so the bot's scopes are read from a call it makes, such as `auth.test`.
+
+    Args:
+        header (str): The header's value, comma-separated.
+
+    Returns:
+        list[str]: The scopes.
+    """
+    return [scope.strip() for scope in header.split(",") if scope.strip()]
 
 
 class ReceivedMessage(TypedDict):
