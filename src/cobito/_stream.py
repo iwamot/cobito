@@ -23,7 +23,13 @@ from slack_sdk.models.messages.chunk import MarkdownTextChunk
 from slack_sdk.web.async_chat_stream import AsyncChatStream
 from slack_sdk.web.async_client import AsyncWebClient
 
-from cobito._render_logic import FileOutput, ReplyEvent, plan_event, plan_finish
+from cobito._render_logic import (
+    FileOutput,
+    ReplyEvent,
+    Task,
+    plan_event,
+    plan_finish,
+)
 from cobito._stream_logic import (
     SOFT_MESSAGE_LENGTH,
     PendingAppends,
@@ -33,7 +39,6 @@ from cobito._stream_logic import (
     split_point,
 )
 from cobito._texts import REPLY_FAILURE_TEXT, SHUTDOWN_TEXT
-from cobito._tools import ToolUse
 
 logger = logging.getLogger(__name__)
 
@@ -393,7 +398,8 @@ class ReplyRenderer:
     """Streams a reply's events into a `RotatingChatStream`.
 
     Text is appended as Markdown, and each tool call shows as a task, in
-    progress while it runs and complete (or failed) once it ends. A file is
+    progress while it runs and complete (or failed) once it ends. Thinking
+    shows as a task until the model writes or calls a tool. A file is
     uploaded into the thread as it arrives. An app
     whose events include kinds of its own handles those itself and hands
     the rest here.
@@ -407,15 +413,15 @@ class ReplyRenderer:
             streamer (RotatingChatStream): The stream for this reply.
         """
         self._streamer = streamer
-        self._active: ToolUse | None = None
+        self._active: Task | None = None
 
     async def handle(self, event: ReplyEvent) -> None:
         """
         Append what one event shows.
 
         Args:
-            event (ReplyEvent): A `TextDelta`, `ToolUse`, `ToolResult`, or
-                `FileOutput`.
+            event (ReplyEvent): A `TextDelta`, `ToolUse`, `Thinking`,
+                `ToolResult`, or `FileOutput`.
 
         Returns:
             None

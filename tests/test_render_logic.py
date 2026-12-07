@@ -10,9 +10,12 @@ from cobito._render_logic import (
     plan_event,
     plan_finish,
 )
-from cobito._tools import ToolUse
+from cobito._tools import Thinking, ToolUse
 
 EVENTS = [
+    Thinking(thinking_id="r1"),
+    Thinking(thinking_id="r2"),
+    Thinking(thinking_id=None),
     ToolUse(name="search", tool_use_id="t1"),
     ToolUse(name=None, tool_use_id="t1"),
     ToolUse(name="fetch", tool_use_id="t2"),
@@ -74,8 +77,37 @@ def test_task_chunks_always_carry_the_plan_heading():
                 if append.chunks is not None:
                     assert append.chunks[0] == {
                         "type": "plan_update",
-                        "title": "Tool calls",
+                        "title": "Steps",
                     }
+
+
+def test_thinking_shows_only_as_a_task_that_completes_when_the_model_moves_on():
+    for count in range(5):
+        for events in product(EVENTS, repeat=count):
+            thinking = {
+                "thinking" if e.thinking_id is None else e.thinking_id
+                for e in events
+                if isinstance(e, Thinking)
+            }
+            for append in _render(events):
+                for chunk in append.chunks or []:
+                    if chunk.get("id") in thinking:
+                        assert chunk["title"] == "Thinking", events
+                        assert chunk["status"] != "error", events
+
+
+def test_thinking_stays_open_through_a_repeat_and_closes_on_what_follows():
+    thinking = Thinking(thinking_id="r1")
+
+    assert plan_event(thinking, Thinking(thinking_id="r1")) == (thinking, [])
+    # A result for some call says nothing about the thinking.
+    assert plan_event(thinking, ToolResult(tool_use_id="r1", error=True)) == (
+        thinking,
+        [],
+    )
+    for after in [TextDelta("x"), ToolUse(name="search", tool_use_id="t1")]:
+        _, appends = plan_event(thinking, after)
+        assert ("r1", "complete") in _task_updates(appends[0]), after
 
 
 def test_text_is_appended_as_it_came():

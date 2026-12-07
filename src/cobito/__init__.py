@@ -71,7 +71,7 @@ from cobito._thread_logic import (
     pick_display_name,
 )
 from cobito._threads import ParentMentions, get_replies, is_addressed_to_bot
-from cobito._tools import PLAN_TITLE, ToolUse, tool_chunks
+from cobito._tools import PLAN_TITLE, Thinking, ToolUse, tool_chunks
 
 try:
     from cobito._version import __version__
@@ -114,6 +114,7 @@ __all__ = [
     "S3FileCache",
     "S3PausedRuns",
     "TextDelta",
+    "Thinking",
     "ToolResult",
     "ToolUse",
     "WaitingReaction",
