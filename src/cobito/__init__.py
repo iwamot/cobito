@@ -44,6 +44,7 @@ from cobito._payload_logic import (
     reply_payload_bytes,
 )
 from cobito._queue import QueueClient, answer_queued_message, poll_queue
+from cobito._queue_logic import queue_region, scopes_from_header
 from cobito._reaction import WAITING_REACTION, WaitingReaction
 from cobito._render_logic import FileOutput, ReplyEvent, TextDelta, ToolResult
 from cobito._replying import Arrival, send_with_resend
@@ -148,10 +149,12 @@ __all__ = [
     "pick_display_name",
     "poll_queue",
     "post_opening",
+    "queue_region",
     "read_form",
     "replace_form_blocks",
     "reply_payload_bytes",
     "report_reply_failure",
+    "scopes_from_header",
     "select_files",
     "send_with_resend",
     "show_form_problems",

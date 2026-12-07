@@ -260,16 +260,18 @@ The opening post stays in the thread, and since the bot made it, people carry th
 import asyncio
 
 import boto3
-from cobito import poll_queue
+from cobito import poll_queue, queue_region
 
 
 async def answer(request, thread_ts):
     ...  # stream the reply into thread_ts, the request added with add_request
 
 
-sqs = boto3.client("sqs")
+sqs = boto3.client("sqs", region_name=queue_region(queue_url))
 asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
 ```
+
+`queue_region` reads the region from the queue URL, so the client reaches the queue wherever it is, and refuses a URL that is not an SQS queue's. A queued request comes with none of the context a Slack event carries, so read what the answer needs once, before polling: `scopes_from_header` reads the bot's scopes from the `x-oauth-scopes` header of a call such as `auth.test`.
 
 A receive waits up to 20 seconds, so a request is taken up as soon as it arrives. A message stays hidden while it is answered, renewed for as long as that takes, so the requests in one FIFO message group are answered in the order they were sent. It comes off the queue once the opening is posted and the answer has run, whether or not the answer succeeded, so nothing is answered twice; a message whose opening could not be posted is left for the queue to deliver again, and one that is not a request is dropped. Give the queue a dead-letter queue (`maxReceiveCount`) for messages that keep failing. Where the messages arrive some other way, such as an AWS Lambda SQS trigger, `answer_queued_message` does the same for one message and tells whether it is done with.
 
@@ -367,6 +369,7 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `add_request(replies, request, bot_user_id=)` | Put a request after the thread its opening was posted in |
 | `poll_queue(sqs, queue_url, client, answer, max_in_flight=)`, `QueueClient` | Answer the requests that arrive on an SQS queue, until cancelled |
 | `answer_queued_message(client, body, answer)` | Answer one queued message, and tell whether it is done with |
+| `queue_region(queue_url)`, `scopes_from_header(header)` | Read the region a queue URL is in, and the bot's scopes from a response header |
 | `parse_form(schema)`, `Form`, `FormField`, `FormChoice`, `MAX_FORM_CHOICES` | Read a JSON Schema object as a form a message can ask |
 | `build_form_blocks(form, form_id=, field_action_id=, buttons=)`, `FormButton` | Build the blocks that ask a form |
 | `read_form(form, form_id=, state=, time_zone=)`, `FormValue` | Read a button press as the form's answer, or as the problems to fix |
