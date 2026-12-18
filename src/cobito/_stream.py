@@ -328,7 +328,7 @@ class RotatingChatStream:
 # here: a reply cut off mid-flight would otherwise leave a message streaming
 # with nothing to say why. A stream joins on the append that opens it — one
 # that never opened has no message to close — and leaves when a caller
-# stops it.
+# stops it or reports its failure (`report_reply_failure`).
 _open_streams: set[RotatingChatStream] = set()
 
 
@@ -385,6 +385,10 @@ async def report_reply_failure(
     Returns:
         None
     """
+    # The reply ends here, so a shutdown has nothing of it left to close,
+    # even when its message never opened because opening it failed.
+    if streamer is not None:
+        _open_streams.discard(streamer)
     if streamer is not None and streamer.ts is not None:
         try:
             await streamer.stop(markdown_text=note_after_reply(text))
