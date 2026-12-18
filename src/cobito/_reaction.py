@@ -3,13 +3,16 @@
 The marker sits on the post being worked on for as long as the app is on
 it; it comes off when the run ends, whether that is a finished reply or a
 reported failure. Both sides are best-effort — an install that predates
-the reactions:write scope simply goes without the marker.
+the reactions:write scope simply goes without the marker, and a call that
+Slack refuses, that loses its connection, or that times out leaves the
+reply to go on as it would have.
 """
 
 from __future__ import annotations
 
 import logging
 
+import aiohttp
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -18,6 +21,11 @@ logger = logging.getLogger(__name__)
 # The waiting marker — deliberately not configurable, so the frame around
 # the conversation reads the same on every deployment.
 WAITING_REACTION = "eyes"
+
+# How a reactions call fails: Slack answers with an error, or the request
+# does not get an answer. The SDK raises aiohttp's own errors for the second,
+# after retrying a dropped connection once.
+_CALL_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
 
 
 class WaitingReaction:
@@ -56,7 +64,7 @@ class WaitingReaction:
                 timestamp=self._message_ts,
                 name=WAITING_REACTION,
             )
-        except SlackApiError:
+        except _CALL_FAILURES:
             logger.debug("Could not add the waiting reaction", exc_info=True)
             return
         self._active = True
@@ -77,5 +85,5 @@ class WaitingReaction:
                 timestamp=self._message_ts,
                 name=WAITING_REACTION,
             )
-        except SlackApiError:
+        except _CALL_FAILURES:
             logger.debug("Could not remove the waiting reaction", exc_info=True)

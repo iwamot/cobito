@@ -1,0 +1,271 @@
+"""What a reply leaves in its thread when one Slack call fails.
+
+A reply here is run the way an app runs one: the waiting reaction goes on,
+the agent's events are rendered by `ReplyRenderer` into a
+`RotatingChatStream`, and a failure is reported with `report_reply_failure`
+before the reaction comes off. Slack is a fake that keeps the thread's
+state, and each run fails exactly one of its calls, at every position and
+in every way that call can fail.
+
+Whatever fails, the reply must not raise, no streamed message may be left
+open, the reaction that went on must come off unless taking it off is what
+failed, no file may arrive twice, and the thread must end with either the
+whole reply or the part that arrived followed by one failure note. The
+reaction is only a marker, so a failure to put it on or take it off leaves
+the reply whole, and so does a `msg_too_long`: the reply rolls over to a
+new message.
+"""
+
+import logging
+
+import aiohttp
+import pytest
+from footfault import Boundary, Failure, cases, raises
+from slack_sdk.errors import SlackApiError
+from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
+
+from cobito import (
+    FileOutput,
+    ReplyEvent,
+    ReplyRenderer,
+    RotatingChatStream,
+    TextDelta,
+    ToolResult,
+    ToolUse,
+    WaitingReaction,
+    report_reply_failure,
+)
+from cobito._stream import _open_streams
+from cobito._stream_logic import note_after_reply
+from cobito._texts import REPLY_FAILURE_TEXT
+
+logger = logging.getLogger(__name__)
+
+CHANNEL = "C0AAA0001"
+THREAD = "1700000000.000100"
+
+
+def response(data: dict[str, object]) -> AsyncSlackResponse:
+    return AsyncSlackResponse(
+        client=None,
+        http_verb="POST",
+        api_url="https://slack.com/api/",
+        req_args={},
+        data=data,
+        headers={},
+        status_code=200,
+    )
+
+
+def slack_error(reason: str) -> SlackApiError:
+    return SlackApiError(reason, response({"ok": False, "error": reason}))
+
+
+class FakeSlack(AsyncWebClient):
+    """The thread as Slack keeps it, changed only by calls that succeed.
+
+    The SDK's own `chat_stream` helper runs on it unchanged.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.streams: dict[str, str] = {}
+        self.open: set[str] = set()
+        self.posts: list[str] = []
+        self.files: list[str] = []
+        self.reacted = False
+
+    def reset(self) -> None:
+        self.streams.clear()
+        self.open.clear()
+        self.posts.clear()
+        self.files.clear()
+        self.reacted = False
+
+    def text(self) -> str:
+        return "".join(self.streams.values()) + "".join(self.posts)
+
+    async def chat_startStream(self, **kwargs: object) -> AsyncSlackResponse:
+        ts = f"1700000001.{len(self.streams):06d}"
+        self.streams[ts] = markdown(kwargs.get("chunks"))
+        self.open.add(ts)
+        return response({"ok": True, "ts": ts})
+
+    async def chat_appendStream(self, **kwargs: object) -> AsyncSlackResponse:
+        ts = self._open(kwargs.get("ts"))
+        self.streams[ts] += markdown(kwargs.get("chunks"))
+        return response({"ok": True, "ts": ts})
+
+    async def chat_stopStream(self, **kwargs: object) -> AsyncSlackResponse:
+        ts = self._open(kwargs.get("ts"))
+        self.streams[ts] += markdown(kwargs.get("chunks"))
+        self.open.discard(ts)
+        return response({"ok": True, "ts": ts})
+
+    async def chat_postMessage(self, **kwargs: object) -> AsyncSlackResponse:
+        self.posts.append(str(kwargs.get("text")))
+        return response({"ok": True, "ts": "1700000002.000000"})
+
+    async def files_upload_v2(self, **kwargs: object) -> AsyncSlackResponse:
+        self.files.append(str(kwargs.get("filename")))
+        return response({"ok": True})
+
+    async def reactions_add(self, **_: object) -> AsyncSlackResponse:
+        self.reacted = True
+        return response({"ok": True})
+
+    async def reactions_remove(self, **_: object) -> AsyncSlackResponse:
+        self.reacted = False
+        return response({"ok": True})
+
+    def _open(self, ts: object) -> str:
+        if not isinstance(ts, str) or ts not in self.open:
+            raise slack_error("message_not_in_streaming_state")
+        return ts
+
+
+def markdown(chunks: object) -> str:
+    """The Markdown text the chunks of a stream call carry."""
+    if not isinstance(chunks, list):
+        return ""
+    return "".join(
+        str(getattr(chunk, "text", ""))
+        for chunk in chunks
+        if getattr(chunk, "type", None) == "markdown_text"
+    )
+
+
+# How any Slack call fails: Slack answers with an error, the connection
+# drops again after the SDK's one retry, or the call times out.
+ANY_CALL = [
+    raises(lambda: slack_error("internal_error")),
+    raises(lambda: aiohttp.ServerDisconnectedError()),
+    raises(lambda: TimeoutError()),
+]
+# A message that is full refuses what would make it longer.
+FULL = raises(lambda: slack_error("msg_too_long"))
+MARKERS = ("reactions_add", "reactions_remove")
+
+
+def boundaries(slack: FakeSlack) -> list[Boundary]:
+    def boundary(name: str, failures: list[Failure]) -> Boundary:
+        return Boundary(slack, name, answer=getattr(slack, name), failures=failures)
+
+    return [
+        boundary("chat_startStream", ANY_CALL),
+        boundary("chat_appendStream", [*ANY_CALL, FULL]),
+        boundary("chat_stopStream", [*ANY_CALL, FULL]),
+        boundary("chat_postMessage", ANY_CALL),
+        boundary("files_upload_v2", ANY_CALL),
+        *(boundary(name, ANY_CALL) for name in MARKERS),
+    ]
+
+
+async def reply(slack: FakeSlack, events: list[ReplyEvent], buffer_size: int) -> None:
+    """Render a reply into the thread as an app does, reporting a failure."""
+    waiting = WaitingReaction(slack, channel_id=CHANNEL, message_ts=THREAD)
+    streamer = RotatingChatStream(
+        slack,
+        channel=CHANNEL,
+        thread_ts=THREAD,
+        recipient_team_id="T0AAA0001",
+        recipient_user_id="U0AAA0001",
+        buffer_size=buffer_size,
+    )
+    renderer = ReplyRenderer(streamer)
+    try:
+        await waiting.add()
+        for event in events:
+            await renderer.handle(event)
+        await renderer.finish()
+    except Exception:
+        logger.exception("Failed to reply")
+        await report_reply_failure(
+            slack, channel_id=CHANNEL, thread_ts=THREAD, streamer=streamer
+        )
+    finally:
+        await waiting.clear()
+
+
+PARAGRAPH = "word " * 1200 + "\n\n"
+
+SCENARIOS: dict[str, tuple[list[ReplyEvent], int, int]] = {
+    # Every append reaches Slack on its own.
+    "unbuffered": ([TextDelta("Hello"), TextDelta(", "), TextDelta("world.")], 1, 1),
+    # The SDK holds appends until enough text has gathered.
+    "buffered": ([TextDelta(t) for t in ("Hello", ", ", "world", ".")], 8, 1),
+    # Past SOFT_MESSAGE_LENGTH the reply moves on to a second message.
+    "two messages": (
+        [TextDelta(PARAGRAPH), TextDelta(PARAGRAPH), TextDelta("tail.")],
+        1,
+        2,
+    ),
+    # A tool shows as a task, and a file goes into the thread beside the reply.
+    "tool and file": (
+        [
+            TextDelta("Let me look."),
+            ToolUse(name="search", tool_use_id="t1"),
+            ToolResult(tool_use_id="t1", error=False),
+            FileOutput(name="report.txt", data=b"data"),
+            TextDelta("Done."),
+        ],
+        1,
+        1,
+    ),
+}
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
+    scenario: str,
+):
+    events, buffer_size, messages = SCENARIOS[scenario]
+    note = note_after_reply(REPLY_FAILURE_TEXT)
+    slack = FakeSlack()
+
+    def before() -> None:
+        slack.reset()
+        _open_streams.clear()
+
+    runs = cases(
+        lambda: reply(slack, events, buffer_size),
+        boundaries(slack),
+        before=before,
+    )
+    # Each case is checked as it is yielded, while the thread is as its run
+    # left it. The first is the run with no call failing.
+    happy = next(runs)
+    whole, files = slack.text(), list(slack.files)
+    assert {call.boundary.name for call in happy.calls} >= {
+        "chat_startStream",
+        "chat_stopStream",
+        *MARKERS,
+    }
+    assert len(slack.streams) == messages
+    texts = [event.text for event in events if isinstance(event, TextDelta)]
+    assert whole.startswith(texts[0])
+    assert whole.endswith(texts[-1])
+    assert REPLY_FAILURE_TEXT not in whole
+    assert files == [e.name for e in events if isinstance(e, FileOutput)]
+
+    checked = 0
+    for case in runs:
+        checked += 1
+        text = slack.text()
+        assert case.failed_call is not None
+        failed = case.failed_call.boundary.name
+        assert not slack.open, str(case)
+        assert not _open_streams, str(case)
+        if failed != "reactions_remove":
+            assert not slack.reacted, str(case)
+        assert len(slack.files) == len(set(slack.files)), str(case)
+        if case.failure is FULL or failed in MARKERS:
+            assert (text, slack.files) == (whole, files), str(case)
+        elif REPLY_FAILURE_TEXT in text:
+            assert text.count(REPLY_FAILURE_TEXT) == 1, (str(case), text)
+            arrived = text.replace(note, "").replace(REPLY_FAILURE_TEXT, "")
+            assert whole.startswith(arrived), (str(case), text)
+        else:
+            assert (text, slack.files) == (whole, files), str(case)
+    assert checked >= len(happy.calls)
