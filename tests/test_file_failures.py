@@ -2,8 +2,10 @@
 
 `fetch_files` runs here as it runs for a reply, with an `S3FileCache` in
 front of Slack's file host. The host is a fake answering each file's URL,
-and the bucket is a fake that keeps what it is given. Each run fails exactly
-one of the calls, at every position and in every way that call can fail.
+and the bucket is a fake that keeps what it is given. Each run fails one of
+the calls, at every position and in every way that call can fail, and then
+each run fails, once more, each call that failure brought about, such as
+the retry of a download.
 
 S3 holds only copies, so no S3 failure may change what the reply is given.
 A download that fails in a way a retry could clear is tried again, so it
@@ -206,7 +208,7 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
             file_key(TEAM, selection): CONTENT[selection.url][1] for selection in kept
         }
 
-    runs = cases(fetch, boundaries(s3), before=before)
+    runs = cases(fetch, boundaries(s3), before=before, second_failures=True)
     happy = next(runs)
     given = happy.result
     copies = dict(s3.objects)
@@ -230,15 +232,23 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
     checked = 0
     for case in runs:
         checked += 1
-        assert case.failed_call is not None
-        failed = case.failed_call.boundary.name
-        if failed == "get" and case.failure in LASTING:
+        failed = [
+            (call.boundary.name, failure)
+            for call, failure in (
+                (case.failed_call, case.failure),
+                (case.then_call, case.then_failure),
+            )
+            if call is not None
+        ]
+        assert failed, str(case)
+        if any(name == "get" and failure in LASTING for name, failure in failed):
             assert isinstance(case.result, SlackApiError), str(case)
         else:
             assert case.result == given, str(case)
         for key, content in s3.objects.items():
             assert copies.get(key) == content, (str(case), key)
-        if failed != "put_object" and not isinstance(case.result, SlackApiError):
+        put_failed = any(name == "put_object" for name, _ in failed)
+        if not put_failed and not isinstance(case.result, SlackApiError):
             assert s3.objects == copies, str(case)
         snippet = file_key(TEAM, SNIPPET)
         for call in case.calls:
