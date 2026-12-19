@@ -6,6 +6,9 @@ requires-python = ">=3.12"
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P1D"
 
+[options.exclude-newer-package]
+footfault = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+
 [[package]]
 name = "aiohappyeyeballs"
 version = "2.7.1"
@@ -190,6 +193,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "footfault" },
     { name = "pip-licenses" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -204,6 +208,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "footfault", specifier = "==0.1.0" },
     { name = "pip-licenses", specifier = "==6.0.2" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-cov", specifier = "==7.1.0" },
@@ -327,6 +332,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/6d/ec/231a0dd5b3b2325fc18cf738c4d7e9cb2f52fef0d9c50b60d468bf47d9d4/coverage-7.17.5-cp315-cp315t-win_amd64.whl", hash = "sha256:74b0023f43bb9e5e567d74d1e5214e7f1bc5bfaa3f82401ccbb0e61df3248a1e", size = 233238, upload-time = "2026-11-23T13:54:54.538Z" },
     { url = "https://files.pythonhosted.org/packages/09/87/557da42d3a924aed77d8578274938e3f4174504fa433c16fbe3ea73b0715/coverage-7.17.5-cp315-cp315t-win_arm64.whl", hash = "sha256:f6a8e268767e8bd3fbe5cc91f727fd347ca96b5e4b46016f112786b9048aa91d", size = 232919, upload-time = "2026-11-23T13:54:55.674Z" },
     { url = "https://files.pythonhosted.org/packages/6e/df/233499b340a1ddbd177ef662e3f98d20989b4ebe76e0ab676afc4541a400/coverage-7.17.5-py3-none-any.whl", hash = "sha256:6365cc9f34508faeaaf59ff82b45f6bbda0c823c731039edabc2bd8e774879a7", size = 221196, upload-time = "2026-11-23T13:54:56.763Z" },
+]
+
+[[package]]
+name = "footfault"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/55/60/8576e3f39a50b76641d12737e9980fed7017186f2d522925a8750168fb51/footfault-0.1.0.tar.gz", hash = "sha256:ea0aa03bccb484e971ad82fbfa28fe2a1b3abbbfceddc9eddb0463a765449a8a", size = 9790, upload-time = "2026-12-19T06:07:46.895Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fa/9d/1d763a82aa513d9b06f386b9bf24750ae886077ef3a1674f931eadf2c33c/footfault-0.1.0-py3-none-any.whl", hash = "sha256:d999cd185ca0c79b23514d47bc1fab62d65d2fdb7331c13599422c06f2affc09", size = 7743, upload-time = "2026-12-19T06:07:45.706Z" },
 ]
 
 [[package]]
