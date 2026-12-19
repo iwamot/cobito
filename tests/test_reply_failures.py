@@ -1,19 +1,21 @@
-"""What a reply leaves in its thread when one Slack call fails.
+"""What a reply leaves in its thread when a Slack call fails.
 
 A reply here is run the way an app runs one: the waiting reaction goes on,
 the agent's events are rendered by `ReplyRenderer` into a
 `RotatingChatStream`, and a failure is reported with `report_reply_failure`
 before the reaction comes off. Slack is a fake that keeps the thread's
-state, and each run fails exactly one of its calls, at every position and
-in every way that call can fail.
+state, and each run fails one of its calls, at every position and in every
+way that call can fail, and, once more, each call that failure brought
+about, such as the post of the failure note.
 
-Whatever fails, the reply must not raise, no streamed message may be left
-open, the reaction that went on must come off unless taking it off is what
-failed, no file may arrive twice, and the thread must end with either the
-whole reply or the part that arrived followed by one failure note. The
-reaction is only a marker, so a failure to put it on or take it off leaves
-the reply whole, and so does a `msg_too_long`: the reply rolls over to a
-new message.
+Whatever fails, no streamed message may be left open unless Slack refused
+to close it twice, the reaction that went on must come off unless taking it
+off is what failed, no file may arrive twice, and the thread must end with
+either the whole reply or the part that arrived followed by one failure
+note. The reply raises only when the note itself could not be posted, and
+then the thread holds the part that arrived. The reaction is only a marker,
+so a failure to put it on or take it off leaves the reply whole, and so
+does one `msg_too_long`: the reply rolls over to a new message.
 """
 
 import logging
@@ -228,11 +230,14 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
         slack.reset()
         _open_streams.clear()
 
-    runs = cases(
-        lambda: reply(slack, events, buffer_size),
-        boundaries(slack),
-        before=before,
-    )
+    async def run() -> Exception | None:
+        try:
+            await reply(slack, events, buffer_size)
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+            return error
+        return None
+
+    runs = cases(run, boundaries(slack), before=before, second_failures=True)
     # Each case is checked as it is yielded, while the thread is as its run
     # left it. The first is the run with no call failing.
     happy = next(runs)
@@ -253,14 +258,33 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
     for case in runs:
         checked += 1
         text = slack.text()
-        assert case.failed_call is not None
-        failed = case.failed_call.boundary.name
-        assert not slack.open, str(case)
+        failed = [
+            (call.boundary.name, failure)
+            for call, failure in (
+                (case.failed_call, case.failure),
+                (case.then_call, case.then_failure),
+            )
+            if call is not None
+        ]
+        assert failed, str(case)
+        names = [name for name, _ in failed]
+        # A message whose closing Slack refused twice has nothing left to
+        # close it.
+        if names.count("chat_stopStream") < 2:
+            assert not slack.open, str(case)
         assert not _open_streams, str(case)
-        if failed != "reactions_remove":
+        if "reactions_remove" not in names:
             assert not slack.reacted, str(case)
         assert len(slack.files) == len(set(slack.files)), str(case)
-        if case.failure is FULL or failed in MARKERS:
+        if case.result is not None:
+            # Only a note that could not be posted fails the reply itself.
+            assert case.then_call is not None, str(case)
+            assert case.then_call.boundary.name == "chat_postMessage", str(case)
+            assert REPLY_FAILURE_TEXT not in text, (str(case), text)
+            assert whole.startswith(text), (str(case), text)
+        elif all(name in MARKERS for name in names) or (
+            len(failed) == 1 and failed[0][1] is FULL
+        ):
             assert (text, slack.files) == (whole, files), str(case)
         elif REPLY_FAILURE_TEXT in text:
             assert text.count(REPLY_FAILURE_TEXT) == 1, (str(case), text)

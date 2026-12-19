@@ -3,9 +3,10 @@
 `poll_queue` runs here as it runs for an app, against a fake queue that
 hides what it hands out and remembers what is deleted, and a fake Slack
 that remembers the openings posted. The queue holds two requests and a
-body that is not one. Each run fails exactly one of the calls, at every
-position and in every way that call can fail, and ends by cancelling the
-polling once every message was taken up and its answer is done with.
+body that is not one. Each run fails one of the calls, at every position
+and in every way that call can fail, and, once more, each call that failure
+brought about. It ends by cancelling the polling once every message was
+taken up and its answer is done with.
 
 Whatever fails, no request is answered twice. A request whose opening was
 posted is answered and comes off the queue, even when the answer fails; one
@@ -209,7 +210,9 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         ),
         Boundary(answers, "answer", answer=answers.answer, failures=[ANSWER_FAILURE]),
     ]
-    runs = cases(lambda: asyncio.run(poll()), boundaries, before=before)
+    runs = cases(
+        lambda: asyncio.run(poll()), boundaries, before=before, second_failures=True
+    )
     happy = next(runs)
     outcome = happy.result
     assert isinstance(outcome, Outcome)
@@ -226,8 +229,14 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         checked += 1
         outcome = case.result
         assert isinstance(outcome, Outcome), str(case)
-        assert case.failed_call is not None
-        failed = case.failed_call.boundary.name
+        failed_calls = [c for c in (case.failed_call, case.then_call) if c]
+        assert failed_calls, str(case)
+        failed = {call.boundary.name for call in failed_calls}
+        delete_failed = {
+            str(call.kwargs["ReceiptHandle"])
+            for call in failed_calls
+            if call.boundary.name == "delete_message"
+        }
         assert outcome.tasks_left == 0, str(case)
         # Nothing is answered twice, and nothing without its opening: each
         # request opened is handed to the answer once, failing or not.
@@ -242,20 +251,12 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         for receipt in REQUESTS:
             opened = prompt(receipt) in outcome.openings
             deleted = receipt in outcome.deleted
-            delete_failed = (
-                failed == "delete_message"
-                and case.failed_call.kwargs["ReceiptHandle"] == receipt
-            )
             if opened:
-                assert deleted or delete_failed, (str(case), receipt)
+                assert deleted or receipt in delete_failed, (str(case), receipt)
             else:
                 # Only an opening that could not be posted leaves a request
                 # to be delivered again.
-                assert failed == "chat_postMessage", (str(case), receipt)
+                assert "chat_postMessage" in failed, (str(case), receipt)
                 assert not deleted, (str(case), receipt)
-        junk_delete_failed = (
-            failed == "delete_message"
-            and case.failed_call.kwargs["ReceiptHandle"] == "r-3"
-        )
-        assert ("r-3" in outcome.deleted) != junk_delete_failed, str(case)
+        assert ("r-3" in outcome.deleted) != ("r-3" in delete_failed), str(case)
     assert checked >= len(happy.calls)
