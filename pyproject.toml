@@ -34,6 +34,7 @@ Issues = "https://github.com/iwamot/cobito/issues"
 # unlike a dev extra — is not published in the wheel metadata.
 [dependency-groups]
 dev = [
+    "footfault==0.1.0",
     "pip-licenses==6.0.2",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
@@ -65,6 +66,8 @@ exclude = [
 
 [tool.uv]
 exclude-newer = "1 day"
+# footfault comes from the same author, so its releases need not wait a day.
+exclude-newer-package = { footfault = "0 days" }
 
 [tool.uv.audit]
 # Check the locked packages against OSV malware advisories before any sync
