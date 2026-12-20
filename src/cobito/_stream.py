@@ -17,7 +17,9 @@ one, and a code block the cut fell inside is opened again there.
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 
+import aiohttp
 from slack_sdk.errors import SlackApiError
 from slack_sdk.models.messages.chunk import MarkdownTextChunk
 from slack_sdk.web.async_chat_stream import AsyncChatStream
@@ -238,7 +240,12 @@ class RotatingChatStream:
         """
         current = self._require_streamer()
         if current.ts is not None:
-            await self._client.chat_stopStream(channel=self._channel, ts=current.ts)
+            ts = current.ts
+
+            async def close() -> None:
+                await self._client.chat_stopStream(channel=self._channel, ts=ts)
+
+            await _close_making_sure(close, close)
         logger.debug(
             "Streamed message hit the length limit; continuing in a new message "
             "(channel: %s, thread: %s)",
@@ -373,6 +380,10 @@ async def report_reply_failure(
     opened a message, the note finishes that message, so no half-open reply
     is left behind; otherwise it is posted as a new reply.
 
+    A close that gets no answer may have gone through all the same, so it
+    is tried once more: Slack saying the message is no longer streaming
+    means the note is already there, and is not posted a second time.
+
     Args:
         client (AsyncWebClient): The Slack Web API client.
         channel_id (str): The ID of the channel the reply belongs in.
@@ -390,12 +401,50 @@ async def report_reply_failure(
     if streamer is not None:
         _open_streams.discard(streamer)
     if streamer is not None and streamer.ts is not None:
-        try:
+
+        async def close_with_note() -> None:
             await streamer.stop(markdown_text=note_after_reply(text))
+
+        try:
+            # The stream still holds the note a close that failed was
+            # given, so closing again does not give it again.
+            await _close_making_sure(close_with_note, streamer.stop)
             return
         except Exception:
             logger.debug("Failed to stop the stream", exc_info=True)
     await client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=text)
+
+
+async def _close_making_sure(
+    close: Callable[[], Awaitable[object]], again: Callable[[], Awaitable[object]]
+) -> None:
+    """
+    Close a streamed message, closing it again when the close gets no answer.
+
+    A close that loses its connection or times out may have gone through
+    all the same. Closing again tells: Slack saying the message is no
+    longer streaming means the first close did.
+
+    Args:
+        close (Callable[[], Awaitable[object]]): Closes the message.
+        again (Callable[[], Awaitable[object]]): Closes it again.
+
+    Returns:
+        None
+
+    Raises:
+        Exception: What the close raises, or, after one with no answer,
+            what closing again raises.
+    """
+    try:
+        await close()
+    except (aiohttp.ClientError, TimeoutError):
+        logger.debug("No answer to closing a message", exc_info=True)
+        try:
+            await again()
+        except SlackApiError as error:
+            if error.response.get("error") != "message_not_in_streaming_state":
+                raise
 
 
 class ReplyRenderer:
