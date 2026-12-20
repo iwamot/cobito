@@ -256,37 +256,34 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
         checked += 1
         text = slack.text()
         failed = [
-            (call.boundary.name, failure)
-            for call, failure in (
-                (case.failed_call, case.failure),
-                (case.then_call, case.then_failure),
-            )
-            if call is not None
+            (call.boundary.name, call.failure)
+            for call in case.calls
+            if call.failure is not None
         ]
-        assert failed, str(case)
+        assert failed, case
         names = [name for name, _ in failed]
         # A message whose closing Slack refused twice has nothing left to
         # close it.
         if names.count("chat_stopStream") < 2:
-            assert not slack.open, str(case)
-        assert not _open_streams, str(case)
+            assert not slack.open, case
+        assert not _open_streams, case
         if "reactions_remove" not in names:
-            assert not slack.reacted, str(case)
-        assert len(slack.files) == len(set(slack.files)), str(case)
+            assert not slack.reacted, case
+        assert len(slack.files) == len(set(slack.files)), case
         if case.result is not None:
             # Only a note that could not be posted fails the reply itself.
-            assert case.then_call is not None, str(case)
-            assert case.then_call.boundary.name == "chat_postMessage", str(case)
-            assert REPLY_FAILURE_TEXT not in text, (str(case), text)
-            assert whole.startswith(text), (str(case), text)
+            assert case.then_call is not None, case
+            assert case.then_call.boundary.name == "chat_postMessage", case
+            assert REPLY_FAILURE_TEXT not in text, (case, text)
+            assert whole.startswith(text), (case, text)
         elif all(name in MARKERS for name in names) or (
             len(failed) == 1 and failed[0][1] is FULL
         ):
-            assert (text, slack.files) == (whole, files), str(case)
+            assert (text, slack.files) == (whole, files), case
         elif REPLY_FAILURE_TEXT in text:
-            assert text.count(REPLY_FAILURE_TEXT) == 1, (str(case), text)
+            assert text.count(REPLY_FAILURE_TEXT) == 1, (case, text)
             arrived = text.replace(note, "").replace(REPLY_FAILURE_TEXT, "")
-            assert whole.startswith(arrived), (str(case), text)
+            assert whole.startswith(arrived), (case, text)
         else:
-            assert (text, slack.files) == (whole, files), str(case)
+            assert (text, slack.files) == (whole, files), case
     assert checked >= len(happy.calls)

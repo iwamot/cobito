@@ -240,26 +240,23 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
     for case in runs:
         checked += 1
         failed = [
-            (call.boundary.name, failure)
-            for call, failure in (
-                (case.failed_call, case.failure),
-                (case.then_call, case.then_failure),
-            )
-            if call is not None
+            (call.boundary.name, call.failure)
+            for call in case.calls
+            if call.failure is not None
         ]
-        assert failed, str(case)
+        assert failed, case
         if any(name == "get" and failure not in PASSING for name, failure in failed):
-            assert isinstance(case.result, SlackApiError), str(case)
+            assert isinstance(case.result, SlackApiError), case
         else:
-            assert case.result == given, str(case)
+            assert case.result == given, case
         for key, content in s3.objects.items():
-            assert copies.get(key) == content, (str(case), key)
+            assert copies.get(key) == content, (case, key)
         put_failed = any(name == "put_object" for name, _ in failed)
         if not put_failed and not isinstance(case.result, SlackApiError):
-            assert s3.objects == copies, str(case)
+            assert s3.objects == copies, case
         snippet = file_key(TEAM, SNIPPET)
         for call in case.calls:
-            assert call.kwargs.get("Key") != snippet, str(case)
+            assert call.kwargs.get("Key") != snippet, case
     assert checked >= len(happy.calls)
 
 
