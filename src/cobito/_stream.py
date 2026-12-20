@@ -80,6 +80,8 @@ class RotatingChatStream:
         # The markdown handed to the current message, delivered or not.
         self._text = ""
         self._abandoned = False
+        # A close of the reply got no answer, so it may have gone through.
+        self._close_unanswered = False
 
     @property
     def ts(self) -> str | None:
@@ -184,16 +186,20 @@ class RotatingChatStream:
         if self._streamer is None:
             self._streamer = await self._new_streamer()
         try:
-            await self._streamer.stop(
-                markdown_text=markdown_text, chunks=chunks, metadata=metadata
-            )
-        except SlackApiError as error:
-            if not is_message_too_long(error):
-                raise
-            await self._rotate()
-            await self._require_streamer().stop(metadata=metadata)
-        else:
-            self._pending.clear()
+            try:
+                await self._streamer.stop(
+                    markdown_text=markdown_text, chunks=chunks, metadata=metadata
+                )
+            except SlackApiError as error:
+                if not is_message_too_long(error):
+                    raise
+                await self._rotate()
+                await self._require_streamer().stop(metadata=metadata)
+            else:
+                self._pending.clear()
+        except (aiohttp.ClientError, TimeoutError):
+            self._close_unanswered = True
+            raise
 
     async def close_unfinished(self, *, markdown_text: str) -> None:
         """
@@ -382,7 +388,9 @@ async def report_reply_failure(
 
     A close that gets no answer may have gone through all the same, so it
     is tried once more: Slack saying the message is no longer streaming
-    means the note is already there, and is not posted a second time.
+    means the note is already there, and is not posted a second time,
+    unless an earlier close of the reply got no answer either, which may
+    have closed it without the note.
 
     Args:
         client (AsyncWebClient): The Slack Web API client.
@@ -405,11 +413,15 @@ async def report_reply_failure(
         async def close_with_note() -> None:
             await streamer.stop(markdown_text=note_after_reply(text))
 
+        # Read before the close below, which can set it as well.
+        closed_before = streamer._close_unanswered
         try:
             # The stream still holds the note a close that failed was
             # given, so closing again does not give it again.
-            await _close_making_sure(close_with_note, streamer.stop)
-            return
+            if await _close_making_sure(close_with_note, streamer.stop):
+                return
+            if not closed_before:
+                return
         except Exception:
             logger.debug("Failed to stop the stream", exc_info=True)
     await client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=text)
@@ -417,20 +429,22 @@ async def report_reply_failure(
 
 async def _close_making_sure(
     close: Callable[[], Awaitable[object]], again: Callable[[], Awaitable[object]]
-) -> None:
+) -> bool:
     """
     Close a streamed message, closing it again when the close gets no answer.
 
     A close that loses its connection or times out may have gone through
     all the same. Closing again tells: Slack saying the message is no
-    longer streaming means the first close did.
+    longer streaming means it was closed already, by the first close or
+    by an earlier one.
 
     Args:
         close (Callable[[], Awaitable[object]]): Closes the message.
         again (Callable[[], Awaitable[object]]): Closes it again.
 
     Returns:
-        None
+        bool: True when these closes closed the message, False when Slack
+            said on closing again that it was closed already.
 
     Raises:
         Exception: What the close raises, or, after one with no answer,
@@ -445,6 +459,8 @@ async def _close_making_sure(
         except SlackApiError as error:
             if error.response.get("error") != "message_not_in_streaming_state":
                 raise
+            return False
+    return True
 
 
 class ReplyRenderer:
