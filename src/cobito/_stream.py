@@ -397,13 +397,14 @@ async def report_reply_failure(
     opened a message, the note finishes that message, so no half-open reply
     is left behind; otherwise it is posted as a new reply.
 
-    A close that gets no answer may have gone through all the same, so it
-    is tried once more: Slack saying the message is no longer streaming
-    means the note is already there, and is not posted a second time,
-    unless an earlier close of the reply got no answer either, which may
-    have closed it without the note. Opening the message can get no answer
-    too, leaving it open with no timestamp to close it by: the thread is
-    read for it, and it is closed with the note.
+    A close that Slack refuses may go through next time, so it is tried
+    once more. A close that gets no answer may have gone through all the
+    same, so it is tried once more too: Slack saying the message is no
+    longer streaming means the note is already there, and is not posted a
+    second time, unless an earlier close of the reply got no answer either,
+    which may have closed it without the note. Opening the message can get
+    no answer too, leaving it open with no timestamp to close it by: the
+    thread is read for it, and it is closed with the note.
 
     Args:
         client (AsyncWebClient): The Slack Web API client.
@@ -439,9 +440,16 @@ async def report_reply_failure(
         try:
             # The stream still holds the note a close that failed was
             # given, so closing again does not give it again.
-            if await _close_making_sure(close_with_note, streamer.stop):
-                return
-            if not closed_before:
+            try:
+                closed = await _close_making_sure(close_with_note, streamer.stop)
+            except SlackApiError as error:
+                if error.response.get("error") == "message_not_in_streaming_state":
+                    raise
+                logger.debug("Slack refused to stop the stream", exc_info=True)
+                # Tried once more, as a reply whose own close Slack refuses
+                # is closed again by its note.
+                closed = await _close_making_sure(streamer.stop, streamer.stop)
+            if closed or not closed_before:
                 return
         except Exception:
             logger.debug("Failed to stop the stream", exc_info=True)
