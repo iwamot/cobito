@@ -55,6 +55,11 @@ class WaitingReaction:
         """
         Put the marker on the post; a failure just leaves it off.
 
+        A call that loses its connection or times out may have put the
+        marker on all the same, so `clear` still tries to take it off. Only
+        an answer from Slack saying it failed, such as a missing scope, is
+        taken to mean the marker is not there.
+
         Returns:
             None
         """
@@ -64,9 +69,13 @@ class WaitingReaction:
                 timestamp=self._message_ts,
                 name=WAITING_REACTION,
             )
-        except _CALL_FAILURES:
+        except SlackApiError:
             logger.debug("Could not add the waiting reaction", exc_info=True)
             return
+        except _CALL_FAILURES:
+            logger.debug(
+                "Could not tell whether the waiting reaction was added", exc_info=True
+            )
         self._active = True
 
     async def clear(self) -> None:
