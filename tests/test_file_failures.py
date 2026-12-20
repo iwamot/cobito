@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from collections.abc import Callable
 from typing import Self
 
 import aiohttp
@@ -169,8 +168,8 @@ def boundaries(s3: FakeS3) -> list[Boundary]:
         Boundary(
             aiohttp.ClientSession, "get", answer=download, failures=[*PASSING, *LASTING]
         ),
-        Boundary(s3, "get_object", answer=s3.get_object, failures=S3_FAILURES),
-        Boundary(s3, "put_object", answer=s3.put_object, failures=S3_FAILURES),
+        Boundary(s3, "get_object", failures=S3_FAILURES),
+        Boundary(s3, "put_object", failures=S3_FAILURES),
     ]
 
 
@@ -178,17 +177,10 @@ def build(selection: FileToFetch, data: str) -> tuple[str, bytes]:
     return selection.format, base64.b64decode(data)
 
 
-async def inline[T](call: Callable[..., T], /, *args: object, **kwargs: object) -> T:
-    return call(*args, **kwargs)
-
-
 @pytest.mark.parametrize("kept", [[], [IMAGE]], ids=["nothing kept", "image kept"])
 def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
     kept: list[FileToFetch], monkeypatch: pytest.MonkeyPatch
 ):
-    # The calls are made in one order every run, so each run fails the call
-    # the run with no failure made at the same position.
-    monkeypatch.setattr(asyncio, "to_thread", inline)
     monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
     s3 = FakeS3()
 

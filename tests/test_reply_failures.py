@@ -22,7 +22,7 @@ import logging
 
 import aiohttp
 import pytest
-from footfault import Boundary, Failure, cases, raises
+from footfault import Boundary, cases, raises
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -151,16 +151,13 @@ MARKERS = ("reactions_add", "reactions_remove")
 
 
 def boundaries(slack: FakeSlack) -> list[Boundary]:
-    def boundary(name: str, failures: list[Failure]) -> Boundary:
-        return Boundary(slack, name, answer=getattr(slack, name), failures=failures)
-
     return [
-        boundary("chat_startStream", ANY_CALL),
-        boundary("chat_appendStream", [*ANY_CALL, FULL]),
-        boundary("chat_stopStream", [*ANY_CALL, FULL]),
-        boundary("chat_postMessage", ANY_CALL),
-        boundary("files_upload_v2", ANY_CALL),
-        *(boundary(name, ANY_CALL) for name in MARKERS),
+        Boundary(slack, "chat_startStream", failures=ANY_CALL),
+        Boundary(slack, "chat_appendStream", failures=[*ANY_CALL, FULL]),
+        Boundary(slack, "chat_stopStream", failures=[*ANY_CALL, FULL]),
+        Boundary(slack, "chat_postMessage", failures=ANY_CALL),
+        Boundary(slack, "files_upload_v2", failures=ANY_CALL),
+        *(Boundary(slack, name, failures=ANY_CALL) for name in MARKERS),
     ]
 
 

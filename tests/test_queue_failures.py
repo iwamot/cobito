@@ -187,28 +187,11 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         answers.prompts.clear()
 
     boundaries = [
-        Boundary(
-            queue,
-            "receive_message",
-            answer=queue.receive_message,
-            failures=ANY_SQS_CALL,
-        ),
-        Boundary(
-            queue,
-            "change_message_visibility",
-            answer=queue.change_message_visibility,
-            failures=ANY_SQS_CALL,
-        ),
-        Boundary(
-            queue, "delete_message", answer=queue.delete_message, failures=ANY_SQS_CALL
-        ),
-        Boundary(
-            slack,
-            "chat_postMessage",
-            answer=slack.chat_postMessage,
-            failures=ANY_SLACK_CALL,
-        ),
-        Boundary(answers, "answer", answer=answers.answer, failures=[ANSWER_FAILURE]),
+        Boundary(queue, "receive_message", failures=ANY_SQS_CALL),
+        Boundary(queue, "change_message_visibility", failures=ANY_SQS_CALL),
+        Boundary(queue, "delete_message", failures=ANY_SQS_CALL),
+        Boundary(slack, "chat_postMessage", failures=ANY_SLACK_CALL),
+        Boundary(answers, "answer", failures=[ANSWER_FAILURE]),
     ]
     runs = cases(
         lambda: asyncio.run(poll()), boundaries, before=before, second_failures=True
