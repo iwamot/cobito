@@ -24,7 +24,7 @@ import logging
 
 import aiohttp
 import pytest
-from footfault import Boundary, cases, raises
+from footfault import Boundary, Case, cases, raises
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -156,6 +156,19 @@ LOST = raises(TimeoutError, answered=True)
 
 
 MARKERS = ("reactions_add", "reactions_remove")
+
+
+def notes_left(case: Case) -> tuple[int, ...]:
+    """How many notes a failed reply may leave: one, or two once two of its
+    closes got no answer, since either may be the one that went through,
+    and the note is posted rather than left out."""
+    unanswered = [
+        call
+        for call in case.calls
+        if call.boundary.name == "chat_stopStream"
+        and call.failure not in (None, SLACK_ERROR, FULL)
+    ]
+    return (1, 2) if len(unanswered) >= 2 else (1,)
 
 
 def boundaries(slack: FakeSlack) -> list[Boundary]:
@@ -298,7 +311,7 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
         ):
             assert (text, slack.files) == (whole, files), case
         elif REPLY_FAILURE_TEXT in text:
-            assert text.count(REPLY_FAILURE_TEXT) == 1, (case, text)
+            assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), (case, text)
             arrived = text.replace(note, "").replace(REPLY_FAILURE_TEXT, "")
             assert whole.startswith(arrived), (case, text)
         else:
@@ -373,3 +386,58 @@ def test_a_reply_that_fails_midway_ends_with_one_note():
         )
         if not refused and names.count("chat_stopStream") < 2:
             assert not slack.open, case
+
+
+def test_a_reply_that_fails_ends_with_a_note():
+    """A reply that fails, opening, streaming or closing its message, is
+    left with the note: it closes the message, or, when Slack will not
+    close it, is posted on its own. A close that gets no answer may have
+    gone through, so it is tried once more."""
+    slack = FakeSlack()
+
+    async def reply() -> tuple[bool, Exception | None]:
+        streamer = RotatingChatStream(
+            slack,
+            channel=CHANNEL,
+            thread_ts=THREAD,
+            recipient_team_id="T0AAA0001",
+            recipient_user_id=None,
+            buffer_size=1,
+        )
+        try:
+            await streamer.append(markdown_text="Hello")
+            await streamer.stop()
+        except (SlackApiError, aiohttp.ClientError, TimeoutError):
+            try:
+                await report_reply_failure(
+                    slack, channel_id=CHANNEL, thread_ts=THREAD, streamer=streamer
+                )
+            except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+                return True, error
+            return True, None
+        return False, None
+
+    def before() -> None:
+        slack.reset()
+        _open_streams.clear()
+
+    runs = cases(reply, boundaries(slack)[:4], before=before, second_failures=True)
+    happy = next(runs)
+    assert happy.result == (False, None)
+    assert slack.text() == "Hello"
+
+    for case in runs:
+        text = slack.text()
+        assert isinstance(case.result, tuple), case
+        reported, raised = case.result
+        if not reported:
+            assert text == "Hello", case
+            continue
+        names = [call.boundary.name for call in case.calls if call.failure]
+        if raised is not None:
+            # Only a note that could not be posted fails the report.
+            assert names[-1] == "chat_postMessage", case
+            continue
+        assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), (case, text)
+        arrived = text.split(REPLY_FAILURE_TEXT)[0].rstrip("\n")
+        assert "Hello".startswith(arrived), (case, text)
