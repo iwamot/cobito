@@ -6,8 +6,9 @@ the agent's events are rendered by `ReplyRenderer` into a
 before the reaction comes off. Slack is a fake that keeps the thread's
 state, and each run fails one of its calls, at every position and in every
 way that call can fail, and, once more, each call that failure brought
-about, such as the post of the failure note. Putting the reaction on can
-also fail after Slack has done it, with only its answer lost.
+about, such as the post of the failure note. Putting the reaction on and
+closing a message can also fail after Slack has done them, with only the
+answer lost.
 
 Whatever fails, no streamed message may be left open unless Slack refused
 to close it twice, the reaction that went on must come off unless taking it
@@ -141,8 +142,9 @@ def markdown(chunks: object) -> str:
 
 # How any Slack call fails: Slack answers with an error, the connection
 # drops again after the SDK's one retry, or the call times out.
+SLACK_ERROR = raises(lambda: slack_error("internal_error"))
 ANY_CALL = [
-    raises(lambda: slack_error("internal_error")),
+    SLACK_ERROR,
     raises(lambda: aiohttp.ServerDisconnectedError()),
     raises(lambda: TimeoutError()),
 ]
@@ -168,7 +170,11 @@ def boundaries(slack: FakeSlack) -> list[Boundary]:
     return [
         Boundary(slack, "chat_startStream", failures=ANY_CALL),
         Boundary(slack, "chat_appendStream", failures=[*ANY_CALL, FULL]),
-        Boundary(slack, "chat_stopStream", failures=[*ANY_CALL, FULL]),
+        Boundary(
+            slack,
+            "chat_stopStream",
+            failures=[*ANY_CALL, FULL, done_then_lost(slack, "chat_stopStream")],
+        ),
         Boundary(slack, "chat_postMessage", failures=ANY_CALL),
         Boundary(slack, "files_upload_v2", failures=ANY_CALL),
         Boundary(
@@ -306,3 +312,72 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
         else:
             assert (text, slack.files) == (whole, files), case
     assert checked >= len(happy.calls)
+
+
+def test_a_reply_that_fails_midway_ends_with_one_note():
+    """The reply has streamed its first part when it fails, and the note is
+    left: it closes the message, or, when Slack will not close it, is posted
+    on its own. A close that gets no answer may have gone through, so it is
+    tried once more, and the note is there once either way, unless closing
+    again failed too. The message is left open only when Slack answered
+    that it would not close it, or both closes failed."""
+    slack = FakeSlack()
+    note = note_after_reply(REPLY_FAILURE_TEXT)
+
+    async def fail_midway() -> Exception | None:
+        streamer = RotatingChatStream(
+            slack,
+            channel=CHANNEL,
+            thread_ts=THREAD,
+            recipient_team_id="T0AAA0001",
+            recipient_user_id=None,
+            buffer_size=1,
+        )
+        await streamer.append(markdown_text="Hello")
+        try:
+            await report_reply_failure(
+                slack, channel_id=CHANNEL, thread_ts=THREAD, streamer=streamer
+            )
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+            return error
+        return None
+
+    def before() -> None:
+        slack.reset()
+        _open_streams.clear()
+
+    stop, post = boundaries(slack)[2:4]
+    runs = cases(fail_midway, [stop, post], before=before, second_failures=True)
+    happy = next(runs)
+    assert happy.result is None
+    assert slack.text() == f"Hello{note}"
+
+    for case in runs:
+        text = slack.text()
+        names = [call.boundary.name for call in case.calls if call.failure]
+        if case.result is not None:
+            # Only a note that could not be posted fails the report.
+            assert names[-1] == "chat_postMessage", case
+            continue
+        closes = [
+            call.failure
+            for call in case.calls
+            if call.boundary.name == "chat_stopStream" and call.failure
+        ]
+        # When a close got no answer and closing again failed too, whether
+        # the message closed cannot be told, and the note is posted rather
+        # than left out.
+        unknown = len(closes) == 2 and closes[0] is not SLACK_ERROR
+        # A note that rolled over to a new message, which Slack then would
+        # not close, is posted on its own as well.
+        rolled_over = closes[:1] == [FULL] and closes[1:] == [SLACK_ERROR]
+        notes = (1, 2) if unknown or rolled_over else (1,)
+        assert text.count(REPLY_FAILURE_TEXT) in notes, (case, text)
+        assert text.startswith("Hello"), (case, text)
+        refused = any(
+            call.failure is SLACK_ERROR
+            for call in case.calls
+            if call.boundary.name == "chat_stopStream"
+        )
+        if not refused and names.count("chat_stopStream") < 2:
+            assert not slack.open, case
