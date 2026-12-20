@@ -24,7 +24,7 @@ import logging
 
 import aiohttp
 import pytest
-from footfault import Boundary, Failure, cases, raises
+from footfault import Boundary, cases, raises
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -151,16 +151,8 @@ ANY_CALL = [
 # A message that is full refuses what would make it longer.
 FULL = raises(lambda: slack_error("msg_too_long"))
 
-
-def done_then_lost(slack: FakeSlack, name: str) -> Failure:
-    """Slack does the call, and its answer is lost on the way back."""
-    method = getattr(FakeSlack, name)
-
-    async def act(**kwargs: object) -> object:
-        await method(slack, **kwargs)
-        raise TimeoutError
-
-    return Failure("done, then its answer lost", act)
+# Slack does the call, and its answer is lost on the way back.
+LOST = raises(TimeoutError, answered=True)
 
 
 MARKERS = ("reactions_add", "reactions_remove")
@@ -173,14 +165,14 @@ def boundaries(slack: FakeSlack) -> list[Boundary]:
         Boundary(
             slack,
             "chat_stopStream",
-            failures=[*ANY_CALL, FULL, done_then_lost(slack, "chat_stopStream")],
+            failures=[*ANY_CALL, FULL, LOST],
         ),
         Boundary(slack, "chat_postMessage", failures=ANY_CALL),
         Boundary(slack, "files_upload_v2", failures=ANY_CALL),
         Boundary(
             slack,
             "reactions_add",
-            failures=[*ANY_CALL, done_then_lost(slack, "reactions_add")],
+            failures=[*ANY_CALL, LOST],
         ),
         Boundary(slack, "reactions_remove", failures=ANY_CALL),
     ]
