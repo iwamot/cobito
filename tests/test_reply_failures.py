@@ -169,6 +169,18 @@ LOST = raises(TimeoutError, answered=True)
 MARKERS = ("reactions_add", "reactions_remove")
 
 
+def without_repeat(arrived: str, whole: str) -> str:
+    """What arrived, less the part it ends on twice when that part was sent
+    again: an append whose answer was lost is sent again with the note,
+    and when it had gone through, it is in the message twice."""
+    for size in range(1, len(arrived) // 2 + 1):
+        part = arrived[-size:]
+        once = arrived[:-size]
+        if once.endswith(part) and whole.startswith(once):
+            return once
+    return arrived
+
+
 def notes_left(case: Case) -> tuple[int, ...]:
     """How many notes a failed reply may leave: one, or two once two of its
     closes got no answer, since either may be the one that went through,
@@ -185,7 +197,7 @@ def notes_left(case: Case) -> tuple[int, ...]:
 def boundaries(slack: FakeSlack) -> list[Boundary]:
     return [
         Boundary(slack, "chat_startStream", failures=[*ANY_CALL, LOST]),
-        Boundary(slack, "chat_appendStream", failures=[*ANY_CALL, FULL]),
+        Boundary(slack, "chat_appendStream", failures=[*ANY_CALL, FULL, LOST]),
         Boundary(
             slack,
             "chat_stopStream",
@@ -328,6 +340,11 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
         elif REPLY_FAILURE_TEXT in text:
             assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), (case, text)
             arrived = text.replace(note, "").replace(REPLY_FAILURE_TEXT, "")
+            if any(
+                call.boundary.name == "chat_appendStream" and call.failure is LOST
+                for call in case.calls
+            ):
+                arrived = without_repeat(arrived, whole)
             assert whole.startswith(arrived), (case, text)
         else:
             assert (text, slack.files) == (whole, files), case
