@@ -9,6 +9,7 @@ from cobito._stream_logic import (
     PendingAppends,
     is_message_too_long,
     note_after_reply,
+    unheld_streaming_message,
 )
 
 # --- note_after_reply -------------------------------------------------------
@@ -132,3 +133,28 @@ def test_another_api_error_is_not_a_full_message():
 
 def test_an_error_without_a_response_is_not_a_full_message():
     assert not is_message_too_long(SlackApiError("connection dropped", None))
+
+
+def _message(ts: str, state: str | None) -> dict:
+    message: dict = {"ts": ts, "text": "..."}
+    if state is not None:
+        message["streaming_state"] = state
+    return message
+
+
+def test_the_newest_message_streaming_that_no_stream_holds_is_found():
+    parent = _message("1.0", None)
+    done = _message("2.0", "completed")
+    older = _message("3.0", "in_progress")
+    newer = _message("4.0", "in_progress")
+    post = _message("5.0", None)
+    cases = [
+        ([], set(), None),
+        ([parent, done, post], set(), None),
+        ([parent, older], {"3.0"}, None),
+        ([parent, older, newer, post], set(), "4.0"),
+        ([parent, older, newer], {"4.0"}, "3.0"),
+        ([parent, older, newer], {"3.0", "4.0", None}, None),
+    ]
+    for messages, held, found in cases:
+        assert unheld_streaming_message(messages, held) == found, (messages, held)

@@ -107,6 +107,17 @@ class FakeSlack(AsyncWebClient):
         self.open.discard(ts)
         return response({"ok": True, "ts": ts})
 
+    async def conversations_replies(self, **_: object) -> AsyncSlackResponse:
+        streamed = [
+            {
+                "ts": ts,
+                "text": text,
+                "streaming_state": "in_progress" if ts in self.open else "completed",
+            }
+            for ts, text in self.streams.items()
+        ]
+        return response({"ok": True, "messages": [{"ts": THREAD}, *streamed]})
+
     async def chat_postMessage(self, **kwargs: object) -> AsyncSlackResponse:
         self.posts.append(str(kwargs.get("text")))
         return response({"ok": True, "ts": "1700000002.000000"})
@@ -173,7 +184,7 @@ def notes_left(case: Case) -> tuple[int, ...]:
 
 def boundaries(slack: FakeSlack) -> list[Boundary]:
     return [
-        Boundary(slack, "chat_startStream", failures=ANY_CALL),
+        Boundary(slack, "chat_startStream", failures=[*ANY_CALL, LOST]),
         Boundary(slack, "chat_appendStream", failures=[*ANY_CALL, FULL]),
         Boundary(
             slack,
@@ -188,6 +199,7 @@ def boundaries(slack: FakeSlack) -> list[Boundary]:
             failures=[*ANY_CALL, LOST],
         ),
         Boundary(slack, "reactions_remove", failures=ANY_CALL),
+        Boundary(slack, "conversations_replies", failures=ANY_CALL),
     ]
 
 
@@ -293,8 +305,11 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
         assert failed, case
         names = [name for name, _ in failed]
         # A message whose closing Slack refused twice has nothing left to
-        # close it.
-        if names.count("chat_stopStream") < 2:
+        # close it, and neither does one opened with no answer when reading
+        # the thread for it or closing it fails too; Slack closes such a
+        # message itself some minutes later.
+        lost_start = (names[0], failed[0][1]) == ("chat_startStream", LOST)
+        if names.count("chat_stopStream") < 2 and not (lost_start and len(failed) > 1):
             assert not slack.open, case
         assert not _open_streams, case
         if "reactions_remove" not in names:

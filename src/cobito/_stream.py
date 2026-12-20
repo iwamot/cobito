@@ -25,6 +25,7 @@ from slack_sdk.models.messages.chunk import MarkdownTextChunk
 from slack_sdk.web.async_chat_stream import AsyncChatStream
 from slack_sdk.web.async_client import AsyncWebClient
 
+from cobito._events_logic import MAX_THREAD_REPLIES
 from cobito._render_logic import (
     FileOutput,
     ReplyEvent,
@@ -39,6 +40,7 @@ from cobito._stream_logic import (
     note_after_reply,
     open_fence,
     split_point,
+    unheld_streaming_message,
 )
 from cobito._texts import REPLY_FAILURE_TEXT, SHUTDOWN_TEXT
 
@@ -82,6 +84,10 @@ class RotatingChatStream:
         self._abandoned = False
         # A close of the reply got no answer, so it may have gone through.
         self._close_unanswered = False
+        # Opening a message got no answer, so one may be open that this
+        # stream has no timestamp for. A call that gets no answer while
+        # there is no timestamp yet is one that opened the message.
+        self._start_unanswered = False
 
     @property
     def ts(self) -> str | None:
@@ -199,6 +205,7 @@ class RotatingChatStream:
                 self._pending.clear()
         except (aiohttp.ClientError, TimeoutError):
             self._close_unanswered = True
+            self._start_unanswered |= self.ts is None
             raise
 
     async def close_unfinished(self, *, markdown_text: str) -> None:
@@ -315,9 +322,13 @@ class RotatingChatStream:
         """
         self._pending.record(markdown_text=markdown_text, chunks=chunks)
         self._text += markdown_text or ""
-        response = await self._require_streamer().append(
-            markdown_text=markdown_text, chunks=chunks
-        )
+        try:
+            response = await self._require_streamer().append(
+                markdown_text=markdown_text, chunks=chunks
+            )
+        except (aiohttp.ClientError, TimeoutError):
+            self._start_unanswered |= self.ts is None
+            raise
         if response is not None:
             self._pending.clear()
 
@@ -390,7 +401,9 @@ async def report_reply_failure(
     is tried once more: Slack saying the message is no longer streaming
     means the note is already there, and is not posted a second time,
     unless an earlier close of the reply got no answer either, which may
-    have closed it without the note.
+    have closed it without the note. Opening the message can get no answer
+    too, leaving it open with no timestamp to close it by: the thread is
+    read for it, and it is closed with the note.
 
     Args:
         client (AsyncWebClient): The Slack Web API client.
@@ -408,6 +421,14 @@ async def report_reply_failure(
     # even when its message never opened because opening it failed.
     if streamer is not None:
         _open_streams.discard(streamer)
+    if streamer is not None and streamer.ts is None and streamer._start_unanswered:
+        try:
+            if await _close_unanswered_start(client, channel_id, thread_ts, text):
+                return
+        except Exception:
+            logger.debug(
+                "Failed to close a message opened with no answer", exc_info=True
+            )
     if streamer is not None and streamer.ts is not None:
 
         async def close_with_note() -> None:
@@ -425,6 +446,39 @@ async def report_reply_failure(
         except Exception:
             logger.debug("Failed to stop the stream", exc_info=True)
     await client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=text)
+
+
+async def _close_unanswered_start(
+    client: AsyncWebClient, channel_id: str, thread_ts: str, text: str
+) -> bool:
+    """
+    Find a message opened with no answer, and close it with the note.
+
+    It is the newest message of the thread still streaming that no open
+    reply holds.
+
+    Args:
+        client (AsyncWebClient): The Slack Web API client.
+        channel_id (str): The ID of the channel the reply belongs in.
+        thread_ts (str): The timestamp of the thread the reply belongs in.
+        text (str): The note.
+
+    Returns:
+        bool: True when such a message was found and closed.
+    """
+    response = await client.conversations_replies(
+        channel=channel_id, ts=thread_ts, limit=MAX_THREAD_REPLIES
+    )
+    held = {stream.ts for stream in _open_streams}
+    ts = unheld_streaming_message(response.get("messages", []), held)
+    if ts is None:
+        return False
+    await client.chat_stopStream(
+        channel=channel_id,
+        ts=ts,
+        chunks=[MarkdownTextChunk(text=note_after_reply(text))],
+    )
+    return True
 
 
 async def _close_making_sure(

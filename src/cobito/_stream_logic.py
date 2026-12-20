@@ -10,6 +10,7 @@ lives in `cobito._stream`.
 
 from __future__ import annotations
 
+from collections.abc import Container
 from dataclasses import dataclass
 
 from slack_sdk.errors import SlackApiError
@@ -179,4 +180,29 @@ def split_point(
         fence = open_fence(text[:end])
         if fence is not None or text[end - 2 : end] == "\n\n":
             return end - start, fence
+    return None
+
+
+def unheld_streaming_message(
+    messages: list[dict], held: Container[str | None]
+) -> str | None:
+    """
+    Find the newest message of a thread still streaming that no stream holds.
+
+    Args:
+        messages (list[dict]): The thread's messages, oldest first.
+        held (Container[str | None]): The timestamps of the messages open streams
+            are writing.
+
+    Returns:
+        str | None: The message's timestamp, or None when there is none.
+    """
+    for message in reversed(messages):
+        ts = message.get("ts")
+        if (
+            message.get("streaming_state") == "in_progress"
+            and isinstance(ts, str)
+            and ts not in held
+        ):
+            return ts
     return None
