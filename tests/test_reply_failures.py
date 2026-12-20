@@ -6,7 +6,8 @@ the agent's events are rendered by `ReplyRenderer` into a
 before the reaction comes off. Slack is a fake that keeps the thread's
 state, and each run fails one of its calls, at every position and in every
 way that call can fail, and, once more, each call that failure brought
-about, such as the post of the failure note.
+about, such as the post of the failure note. Putting the reaction on can
+also fail after Slack has done it, with only its answer lost.
 
 Whatever fails, no streamed message may be left open unless Slack refused
 to close it twice, the reaction that went on must come off unless taking it
@@ -22,7 +23,7 @@ import logging
 
 import aiohttp
 import pytest
-from footfault import Boundary, cases, raises
+from footfault import Boundary, Failure, cases, raises
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -147,6 +148,19 @@ ANY_CALL = [
 ]
 # A message that is full refuses what would make it longer.
 FULL = raises(lambda: slack_error("msg_too_long"))
+
+
+def done_then_lost(slack: FakeSlack, name: str) -> Failure:
+    """Slack does the call, and its answer is lost on the way back."""
+    method = getattr(FakeSlack, name)
+
+    async def act(**kwargs: object) -> object:
+        await method(slack, **kwargs)
+        raise TimeoutError
+
+    return Failure("done, then its answer lost", act)
+
+
 MARKERS = ("reactions_add", "reactions_remove")
 
 
@@ -157,7 +171,12 @@ def boundaries(slack: FakeSlack) -> list[Boundary]:
         Boundary(slack, "chat_stopStream", failures=[*ANY_CALL, FULL]),
         Boundary(slack, "chat_postMessage", failures=ANY_CALL),
         Boundary(slack, "files_upload_v2", failures=ANY_CALL),
-        *(Boundary(slack, name, failures=ANY_CALL) for name in MARKERS),
+        Boundary(
+            slack,
+            "reactions_add",
+            failures=[*ANY_CALL, done_then_lost(slack, "reactions_add")],
+        ),
+        Boundary(slack, "reactions_remove", failures=ANY_CALL),
     ]
 
 
