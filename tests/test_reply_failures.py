@@ -354,10 +354,10 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
 def test_a_reply_that_fails_midway_ends_with_one_note():
     """The reply has streamed its first part when it fails, and the note is
     left: it closes the message, or, when Slack will not close it, is posted
-    on its own. A close that gets no answer may have gone through, so it is
-    tried once more, and the note is there once either way, unless closing
-    again failed too. The message is left open only when Slack answered
-    that it would not close it, or both closes failed."""
+    on its own. A close that gets no answer may have gone through, and one
+    that Slack refuses may go through next time, so either is tried once
+    more, and the note is there once either way, unless closing again failed
+    too. The message is left open only when both closes failed."""
     slack = FakeSlack()
     note = note_after_reply(REPLY_FAILURE_TEXT)
 
@@ -411,12 +411,7 @@ def test_a_reply_that_fails_midway_ends_with_one_note():
         notes = (1, 2) if unknown or rolled_over else (1,)
         assert text.count(REPLY_FAILURE_TEXT) in notes, (case, text)
         assert text.startswith("Hello"), (case, text)
-        refused = any(
-            call.failure is SLACK_ERROR
-            for call in case.calls
-            if call.boundary.name == "chat_stopStream"
-        )
-        if not refused and names.count("chat_stopStream") < 2:
+        if names.count("chat_stopStream") < 2:
             assert not slack.open, case
 
 
