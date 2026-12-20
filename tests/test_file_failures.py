@@ -7,10 +7,11 @@ the calls, at every position and in every way that call can fail, and then
 each run fails, once more, each call that failure brought about, such as
 the retry of a download.
 
-S3 holds only copies, so no S3 failure may change what the reply is given.
-A download that fails in a way a retry could clear is tried again, so it
-too must give what the reply would have had. A download that fails for good
-fails the whole call. Whatever happens, the bucket may hold only copies of
+S3 holds only copies, so no S3 failure may change what the reply is given,
+even one that goes on for every later call. A download that fails in a way a
+retry could clear is tried again, so it too must give what the reply would
+have had. A download that fails for good, or keeps failing past every
+attempt, fails the whole call. Whatever happens, the bucket may hold only copies of
 files whose content passed the download's checks, and a file whose content
 can change is never read from it or kept in it.
 """
@@ -153,20 +154,34 @@ PASSING = [
     answer_with(429),
     answer_with(503),
 ]
+# The same failures going on for every later download: the file host has
+# gone away, or keeps refusing to be hurried.
+PASSING_FOR_GOOD = [
+    raises(lambda: aiohttp.ClientConnectionError("connection reset"), lasting=True),
+    raises(lambda: TimeoutError(), lasting=True),
+    returns("429 text/plain", lambda: Response(429, "text/plain", b""), lasting=True),
+    returns("503 text/plain", lambda: Response(503, "text/plain", b""), lasting=True),
+]
 # How a download fails for good: the bot may not read the file, or Slack
 # answers with its sign-in page.
-LASTING = [answer_with(403), answer_with(200, "text/html")]
-# How an S3 call fails: the bucket refuses it, or it cannot be reached.
+REFUSED = [answer_with(403), answer_with(200, "text/html")]
+# How an S3 call fails: the bucket refuses it, or it cannot be reached, once
+# or from then on.
 S3_FAILURES = [
     raises(lambda: S3Error("AccessDenied")),
     raises(lambda: ConnectionError("endpoint unreachable")),
+    raises(lambda: S3Error("AccessDenied"), lasting=True),
+    raises(lambda: ConnectionError("endpoint unreachable"), lasting=True),
 ]
 
 
 def boundaries(s3: FakeS3) -> list[Boundary]:
     return [
         Boundary(
-            aiohttp.ClientSession, "get", answer=download, failures=[*PASSING, *LASTING]
+            aiohttp.ClientSession,
+            "get",
+            answer=download,
+            failures=[*PASSING, *PASSING_FOR_GOOD, *REFUSED],
         ),
         Boundary(s3, "get_object", failures=S3_FAILURES),
         Boundary(s3, "put_object", failures=S3_FAILURES),
@@ -233,7 +248,7 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
             if call is not None
         ]
         assert failed, str(case)
-        if any(name == "get" and failure in LASTING for name, failure in failed):
+        if any(name == "get" and failure not in PASSING for name, failure in failed):
             assert isinstance(case.result, SlackApiError), str(case)
         else:
             assert case.result == given, str(case)
