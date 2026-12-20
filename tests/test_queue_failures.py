@@ -211,35 +211,35 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
     for case in runs:
         checked += 1
         outcome = case.result
-        assert isinstance(outcome, Outcome), str(case)
-        failed_calls = [c for c in (case.failed_call, case.then_call) if c]
-        assert failed_calls, str(case)
+        assert isinstance(outcome, Outcome), case
+        failed_calls = [call for call in case.calls if call.failure]
+        assert failed_calls, case
         failed = {call.boundary.name for call in failed_calls}
         delete_failed = {
             str(call.kwargs["ReceiptHandle"])
             for call in failed_calls
             if call.boundary.name == "delete_message"
         }
-        assert outcome.tasks_left == 0, str(case)
+        assert outcome.tasks_left == 0, case
         # Nothing is answered twice, and nothing without its opening: each
         # request opened is handed to the answer once, failing or not.
         requests = [
             call.args[0] for call in case.calls if call.boundary.name == "answer"
         ]
         handed = [r.prompt for r in requests if isinstance(r, QueuedRequest)]
-        assert len(handed) == len(requests), str(case)
-        assert len(handed) == len(set(handed)), str(case)
-        assert sorted(handed) == sorted(outcome.openings), str(case)
-        assert "not a request" not in outcome.openings, str(case)
+        assert len(handed) == len(requests), case
+        assert len(handed) == len(set(handed)), case
+        assert sorted(handed) == sorted(outcome.openings), case
+        assert "not a request" not in outcome.openings, case
         for receipt in REQUESTS:
             opened = prompt(receipt) in outcome.openings
             deleted = receipt in outcome.deleted
             if opened:
-                assert deleted or receipt in delete_failed, (str(case), receipt)
+                assert deleted or receipt in delete_failed, (case, receipt)
             else:
                 # Only an opening that could not be posted leaves a request
                 # to be delivered again.
-                assert "chat_postMessage" in failed, (str(case), receipt)
-                assert not deleted, (str(case), receipt)
-        assert ("r-3" in outcome.deleted) != ("r-3" in delete_failed), str(case)
+                assert "chat_postMessage" in failed, (case, receipt)
+                assert not deleted, (case, receipt)
+        assert ("r-3" in outcome.deleted) != ("r-3" in delete_failed), case
     assert checked >= len(happy.calls)
