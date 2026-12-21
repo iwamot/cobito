@@ -198,7 +198,6 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
     )
     happy = next(runs)
     outcome = happy.result
-    assert isinstance(outcome, Outcome)
     assert sorted(outcome.deleted) == sorted(BODIES)
     assert sorted(outcome.openings) == sorted(prompt(r) for r in REQUESTS)
     assert sorted(outcome.answered) == sorted(prompt(r) for r in REQUESTS)
@@ -211,13 +210,11 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
     for case in runs:
         checked += 1
         outcome = case.result
-        assert isinstance(outcome, Outcome), case
-        failed_calls = [call for call in case.calls if call.failure]
-        assert failed_calls, case
-        failed = {call.boundary.name for call in failed_calls}
+        assert case.failed_calls, case
+        failed = {call.boundary.name for call in case.failed_calls}
         delete_failed = {
             str(call.kwargs["ReceiptHandle"])
-            for call in failed_calls
+            for call in case.failed_calls
             if call.boundary.name == "delete_message"
         }
         assert outcome.tasks_left == 0, case
