@@ -239,11 +239,7 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
     checked = 0
     for case in runs:
         checked += 1
-        failed = [
-            (call.boundary.name, call.failure)
-            for call in case.calls
-            if call.failure is not None
-        ]
+        failed = [(call.boundary.name, call.failure) for call in case.failed_calls]
         assert failed, case
         if any(name == "get" and failure not in PASSING for name, failure in failed):
             assert isinstance(case.result, SlackApiError), case

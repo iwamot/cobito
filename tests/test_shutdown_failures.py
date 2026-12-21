@@ -70,7 +70,7 @@ def test_one_close_that_fails_leaves_the_other_replies_closed_with_the_note():
         checked += 1
         assert case.result is None, case
         assert not _open_streams, case
-        [refused] = [str(call.kwargs["ts"]) for call in case.calls if call.failure]
+        [refused] = [str(call.kwargs["ts"]) for call in case.failed_calls]
         # The one refused is left as it was, open; the others are closed
         # with the note, as when nothing fails.
         assert slack.open == {refused}, case

@@ -309,11 +309,7 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
     for case in runs:
         checked += 1
         text = slack.text()
-        failed = [
-            (call.boundary.name, call.failure)
-            for call in case.calls
-            if call.failure is not None
-        ]
+        failed = [(call.boundary.name, call.failure) for call in case.failed_calls]
         assert failed, case
         names = [name for name, _ in failed]
         # A message whose closing Slack refused twice has nothing left to
@@ -391,15 +387,15 @@ def test_a_reply_that_fails_midway_ends_with_one_note():
 
     for case in runs:
         text = slack.text()
-        names = [call.boundary.name for call in case.calls if call.failure]
+        names = [call.boundary.name for call in case.failed_calls]
         if case.result is not None:
             # Only a note that could not be posted fails the report.
             assert names[-1] == "chat_postMessage", case
             continue
         closes = [
             call.failure
-            for call in case.calls
-            if call.boundary.name == "chat_stopStream" and call.failure
+            for call in case.failed_calls
+            if call.boundary.name == "chat_stopStream"
         ]
         # When a close got no answer and closing again failed too, whether
         # the message closed cannot be told, and the note is posted rather
@@ -455,12 +451,11 @@ def test_a_reply_that_fails_ends_with_a_note():
 
     for case in runs:
         text = slack.text()
-        assert isinstance(case.result, tuple), case
         reported, raised = case.result
         if not reported:
             assert text == "Hello", case
             continue
-        names = [call.boundary.name for call in case.calls if call.failure]
+        names = [call.boundary.name for call in case.failed_calls]
         if raised is not None:
             # Only a note that could not be posted fails the report.
             assert names[-1] == "chat_postMessage", case
