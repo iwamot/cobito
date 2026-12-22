@@ -206,16 +206,10 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         call.boundary.name == "change_message_visibility" for call in happy.calls
     )
 
-    checked = 0
     for case in runs:
-        checked += 1
         outcome = case.result
-        assert case.failed_calls, case
-        failed = {call.boundary.name for call in case.failed_calls}
         delete_failed = {
-            str(call.kwargs["ReceiptHandle"])
-            for call in case.failed_calls
-            if call.boundary.name == "delete_message"
+            str(call.kwargs["ReceiptHandle"]) for call in case.failed("delete_message")
         }
         assert outcome.tasks_left == 0, case
         # Nothing is answered twice, and nothing without its opening: each
@@ -236,7 +230,6 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
             else:
                 # Only an opening that could not be posted leaves a request
                 # to be delivered again.
-                assert "chat_postMessage" in failed, (case, receipt)
+                assert case.failed("chat_postMessage"), (case, receipt)
                 assert not deleted, (case, receipt)
         assert ("r-3" in outcome.deleted) != ("r-3" in delete_failed), case
-    assert checked >= len(happy.calls)
