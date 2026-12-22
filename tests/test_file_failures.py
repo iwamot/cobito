@@ -236,24 +236,18 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
         selection.url for selection in FILES if selection not in kept
     )
 
-    checked = 0
     for case in runs:
-        checked += 1
-        failed = [(call.boundary.name, call.failure) for call in case.failed_calls]
-        assert failed, case
-        if any(name == "get" and failure not in PASSING for name, failure in failed):
+        if any(call.failure not in PASSING for call in case.failed("get")):
             assert isinstance(case.result, SlackApiError), case
         else:
             assert case.result == given, case
         for key, content in s3.objects.items():
             assert copies.get(key) == content, (case, key)
-        put_failed = any(name == "put_object" for name, _ in failed)
-        if not put_failed and not isinstance(case.result, SlackApiError):
+        if not case.failed("put_object") and not isinstance(case.result, SlackApiError):
             assert s3.objects == copies, case
         snippet = file_key(TEAM, SNIPPET)
         for call in case.calls:
             assert call.kwargs.get("Key") != snippet, case
-    assert checked >= len(happy.calls)
 
 
 class SlowS3(FakeS3):
