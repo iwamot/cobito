@@ -444,15 +444,7 @@ async def report_reply_failure(
         try:
             # The stream still holds the note a close that failed was
             # given, so closing again does not give it again.
-            try:
-                closed = await _close_making_sure(close_with_note, streamer.stop)
-            except SlackApiError as error:
-                if error.response.get("error") == "message_not_in_streaming_state":
-                    raise
-                logger.debug("Slack refused to stop the stream", exc_info=True)
-                # Tried once more, as a reply whose own close Slack refuses
-                # is closed again by its note.
-                closed = await _close_making_sure(streamer.stop, streamer.stop)
+            closed = await _close_even_if_refused(close_with_note, streamer.stop)
             if closed or not closed_before:
                 return
         except Exception:
@@ -494,8 +486,36 @@ async def _close_unanswered_start(
         )
 
     # Closed already or not, the note is there: only these closes carry it.
-    await _close_making_sure(close_with_note, close_with_note)
+    await _close_even_if_refused(close_with_note, close_with_note)
     return True
+
+
+async def _close_even_if_refused(
+    close: Callable[[], Awaitable[object]], again: Callable[[], Awaitable[object]]
+) -> bool:
+    """
+    Close a streamed message, closing it again when Slack refuses, too.
+
+    A close that Slack refuses may go through next time, unless what it
+    says is that the message is no longer streaming.
+
+    Args:
+        close (Callable[[], Awaitable[object]]): Closes the message.
+        again (Callable[[], Awaitable[object]]): Closes it again.
+
+    Returns:
+        bool: What `_close_making_sure` returns.
+
+    Raises:
+        Exception: What the last close raises.
+    """
+    try:
+        return await _close_making_sure(close, again)
+    except SlackApiError as error:
+        if error.response.get("error") == "message_not_in_streaming_state":
+            raise
+        logger.debug("Slack refused to stop the stream", exc_info=True)
+        return await _close_making_sure(again, again)
 
 
 async def _close_making_sure(
