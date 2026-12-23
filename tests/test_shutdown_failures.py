@@ -15,7 +15,7 @@ afterwards reaches no message.
 from __future__ import annotations
 
 from footfault import Boundary, cases
-from test_reply_failures import ANY_CALL, CHANNEL, FULL, THREAD, FakeSlack
+from test_reply_failures import ANY_CALL, CHANNEL, FULL, THREAD, FakeSlack, starts_over
 
 from cobito import SHUTDOWN_TEXT, RotatingChatStream, close_open_streams
 from cobito._stream import _open_streams
@@ -46,14 +46,10 @@ def test_one_close_that_fails_leaves_the_other_replies_closed_with_the_note():
             await stream.append(markdown_text=" More.")
             await stream.stop(markdown_text=" Done.")
 
-    def before() -> None:
-        slack.reset()
-        _open_streams.clear()
-
     runs = cases(
         shut_down,
         [Boundary(slack, "chat_stopStream", failures=[*ANY_CALL, FULL])],
-        before=before,
+        before=starts_over(slack),
     )
     happy = next(runs)
     assert happy.result is None

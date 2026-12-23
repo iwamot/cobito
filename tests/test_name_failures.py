@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 
 import aiohttp
-from footfault import Boundary, cases, raises
+from footfault import Boundary, cases, raises, restores
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from test_reply_failures import response, slack_error
@@ -43,15 +43,11 @@ def test_a_failed_lookup_gives_the_names_found_and_remembers_only_what_lasts():
     slack = People()
     names = DisplayNames()
 
-    def before() -> None:
-        nonlocal names
-        names = DisplayNames()
-
     def look_up() -> dict[str, str]:
         return asyncio.run(names.fetch(slack, list(PEOPLE)))
 
     boundary = Boundary(People, "users_info", failures=[NO_SCOPE, NOBODY, *PASSING])
-    runs = cases(look_up, [boundary], before=before)
+    runs = cases(look_up, [boundary], before=restores(names))
     happy = next(runs)
     assert happy.result == PEOPLE
     checked = 0

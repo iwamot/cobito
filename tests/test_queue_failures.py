@@ -25,7 +25,7 @@ from typing import NamedTuple
 
 import aiohttp
 import pytest
-from footfault import Boundary, cases, raises
+from footfault import Boundary, cases, raises, restores
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -181,11 +181,6 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         left = len(asyncio.all_tasks() - {here})
         return Outcome(queue.deleted, slack.openings, answers.prompts, left)
 
-    def before() -> None:
-        queue.__init__()
-        slack.openings.clear()
-        answers.prompts.clear()
-
     boundaries = [
         Boundary(queue, "receive_message", failures=ANY_SQS_CALL),
         Boundary(queue, "change_message_visibility", failures=ANY_SQS_CALL),
@@ -194,7 +189,10 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         Boundary(answers, "answer", failures=[ANSWER_FAILURE]),
     ]
     runs = cases(
-        lambda: asyncio.run(poll()), boundaries, before=before, second_failures=True
+        lambda: asyncio.run(poll()),
+        boundaries,
+        before=restores(queue, slack, answers),
+        second_failures=True,
     )
     happy = next(runs)
     outcome = happy.result
