@@ -310,10 +310,9 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
         stops_failed = len(case.failed("chat_stopStream"))
         # A message whose closing Slack refused twice has nothing left to
         # close it, and neither does one opened with no answer when reading
-        # the thread for it or closing it fails too; Slack closes such a
-        # message itself some minutes later.
-        lost_start = first.boundary.name == "chat_startStream" and first.failure is LOST
-        if stops_failed < 2 and not (lost_start and later):
+        # the thread for it fails too; Slack closes such a message itself
+        # some minutes later.
+        if stops_failed < 2 and not case.failed("conversations_replies"):
             assert not slack.open, case
         assert not _open_streams, case
         if not case.failed("reactions_remove"):
@@ -402,7 +401,9 @@ def test_a_reply_that_fails_ends_with_a_note():
     """A reply that fails, opening, streaming or closing its message, is
     left with the note: it closes the message, or, when Slack will not
     close it, is posted on its own. A close that gets no answer may have
-    gone through, so it is tried once more."""
+    gone through, and one that Slack refuses may go through next time, so
+    either is tried once more, and the message is left open only when two
+    closes failed."""
     slack = FakeSlack()
 
     async def reply() -> tuple[bool, Exception | None]:
@@ -449,3 +450,5 @@ def test_a_reply_that_fails_ends_with_a_note():
         assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), (case, text)
         arrived = text.split(REPLY_FAILURE_TEXT)[0].rstrip("\n")
         assert "Hello".startswith(arrived), (case, text)
+        if len(case.failed("chat_stopStream")) < 2:
+            assert not slack.open, case
