@@ -305,6 +305,10 @@ class RotatingChatStream:
                 raise
             await self._rotate()
             return
+        except (aiohttp.ClientError, TimeoutError):
+            # It may have closed the message, and without a note.
+            self._close_unanswered = True
+            raise
         self._pending.clear()
         self._text = ""
         self._streamer = await self._new_streamer()
@@ -481,11 +485,16 @@ async def _close_unanswered_start(
     ts = unheld_streaming_message(response.get("messages", []), held)
     if ts is None:
         return False
-    await client.chat_stopStream(
-        channel=channel_id,
-        ts=ts,
-        chunks=[MarkdownTextChunk(text=note_after_reply(text))],
-    )
+
+    async def close_with_note() -> None:
+        await client.chat_stopStream(
+            channel=channel_id,
+            ts=ts,
+            chunks=[MarkdownTextChunk(text=note_after_reply(text))],
+        )
+
+    # Closed already or not, the note is there: only these closes carry it.
+    await _close_making_sure(close_with_note, close_with_note)
     return True
 
 

@@ -5,10 +5,10 @@ the agent's events are rendered by `ReplyRenderer` into a
 `RotatingChatStream`, and a failure is reported with `report_reply_failure`
 before the reaction comes off. Slack is a fake that keeps the thread's
 state, and each run fails one of its calls, at every position and in every
-way that call can fail, and, once more, each call that failure brought
-about, such as the post of the failure note. Putting the reaction on and
-closing a message can also fail after Slack has done them, with only the
-answer lost.
+way that call can fail, and, once more, each call made after that failure,
+such as the post of the failure note. Putting the reaction on and opening,
+appending to or closing a message can also fail after Slack has done them,
+with only the answer lost.
 
 Whatever fails, no streamed message may be left open unless Slack refused
 to close it twice, the reaction that went on must come off unless taking it
@@ -287,7 +287,7 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
             return error
         return None
 
-    runs = cases(run, boundaries(slack), before=before, second_failures=True)
+    runs = cases(run, boundaries(slack), before=before, second_failures="all")
     # Each case is checked as it is yielded, while the thread is as its run
     # left it. The first is the run with no call failing.
     happy = next(runs)
@@ -431,7 +431,7 @@ def test_a_reply_that_fails_ends_with_a_note():
         slack.reset()
         _open_streams.clear()
 
-    runs = cases(reply, boundaries(slack)[:4], before=before, second_failures=True)
+    runs = cases(reply, boundaries(slack)[:4], before=before, second_failures="all")
     happy = next(runs)
     assert happy.result == (False, None)
     assert slack.text() == "Hello"
