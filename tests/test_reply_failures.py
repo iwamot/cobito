@@ -23,6 +23,7 @@ does one `msg_too_long`: the reply rolls over to a new message.
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 
 import aiohttp
 import pytest
@@ -467,4 +468,90 @@ def test_a_reply_that_fails_ends_with_a_note():
         arrived = text.split(REPLY_FAILURE_TEXT)[0].rstrip("\n")
         assert "Hello".startswith(arrived), (case, text)
         if len(case.failed("chat_stopStream")) < 2:
+            assert not slack.open, case
+
+
+# Moving on from inside a code block opens the block again in the new message.
+@pytest.mark.parametrize("opening", ["Hello", "```\n" + "code\n" * 40])
+@pytest.mark.parametrize(
+    "refused",
+    [
+        {"markdown_text": " world."},
+        {"chunks": [{"type": "task_update", "id": "t1", "title": "Search"}]},
+    ],
+)
+def test_a_reply_with_a_part_still_to_send_ends_with_a_note(
+    opening: str, refused: dict
+):
+    """Slack has refused a part of the reply when the note is left. Where
+    the message is full too, both move on to a new message, and the note is
+    left even when that message cannot be opened, or refuses the part."""
+
+    class RefusingSlack(FakeSlack):
+        refused = False
+
+        async def chat_appendStream(self, **kwargs: object) -> AsyncSlackResponse:
+            if not self.refused:
+                self.refused = True
+                raise slack_error("internal_error")
+            return await super().chat_appendStream(**kwargs)
+
+    slack = RefusingSlack()
+
+    async def fail_midway() -> Exception | None:
+        streamer = RotatingChatStream(
+            slack,
+            channel=CHANNEL,
+            thread_ts=THREAD,
+            recipient_team_id="T0AAA0001",
+            recipient_user_id=None,
+            buffer_size=1,
+        )
+        await streamer.append(markdown_text=opening)
+        try:
+            await streamer.append(**refused)
+        except SlackApiError:
+            pass
+        try:
+            await report_reply_failure(
+                slack, channel_id=CHANNEL, thread_ts=THREAD, streamer=streamer
+            )
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+            return error
+        return None
+
+    start, append, stop, post = [
+        replace(
+            boundary,
+            # Only the calls made once the part has been refused.
+            failures=[
+                replace(failure, when=lambda **_: slack.refused)
+                for failure in boundary.failures
+            ],
+        )
+        for boundary in boundaries(slack)[:4]
+    ]
+    unanswered, closed = stop.failures[1:3], stop.failures[-1]
+    runs = cases(
+        fail_midway,
+        [start, append, stop, post],
+        before=starts_over(slack),
+        second_failures=True,
+    )
+    happy = next(runs)
+    assert happy.result is None
+    assert slack.text().count(REPLY_FAILURE_TEXT) == 1
+
+    for case in runs:
+        if case.result is not None:
+            # Only a note that could not be posted fails the report.
+            assert case.failed_calls[-1].boundary.name == "chat_postMessage", case
+            continue
+        closes = [call.failure for call in case.failed("chat_stopStream")]
+        # Slack closing the message itself right after a close got no answer
+        # looks the same as that close having gone through with the note.
+        if len(closes) == 2 and closes[1] is closed and closes[0] in unanswered:
+            continue
+        assert REPLY_FAILURE_TEXT in slack.text(), case
+        if len(closes) < 2:
             assert not slack.open, case
