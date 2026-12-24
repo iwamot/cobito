@@ -21,11 +21,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
+from dataclasses import replace
 from typing import Self
 
 import aiohttp
 import pytest
-from footfault import Boundary, Failure, cases, raises, returns
+from footfault import Boundary, Failure, cases, raises, restores, returns
 from slack_sdk.errors import SlackApiError
 
 from cobito import _files
@@ -156,23 +157,17 @@ PASSING = [
 ]
 # The same failures going on for every later download: the file host has
 # gone away, or keeps refusing to be hurried.
-PASSING_FOR_GOOD = [
-    raises(lambda: aiohttp.ClientConnectionError("connection reset"), lasting=True),
-    raises(lambda: TimeoutError(), lasting=True),
-    returns("429 text/plain", lambda: Response(429, "text/plain", b""), lasting=True),
-    returns("503 text/plain", lambda: Response(503, "text/plain", b""), lasting=True),
-]
+PASSING_FOR_GOOD = [replace(failure, lasting=True) for failure in PASSING]
 # How a download fails for good: the bot may not read the file, or Slack
 # answers with its sign-in page.
 REFUSED = [answer_with(403), answer_with(200, "text/html")]
-# How an S3 call fails: the bucket refuses it, or it cannot be reached, once
-# or from then on.
-S3_FAILURES = [
+# How an S3 call fails: the bucket refuses it, or it cannot be reached.
+S3_ONCE = [
     raises(lambda: S3Error("AccessDenied")),
     raises(lambda: ConnectionError("endpoint unreachable")),
-    raises(lambda: S3Error("AccessDenied"), lasting=True),
-    raises(lambda: ConnectionError("endpoint unreachable"), lasting=True),
 ]
+# The same, once or from then on.
+S3_FAILURES = [*S3_ONCE, *(replace(failure, lasting=True) for failure in S3_ONCE)]
 
 
 def boundaries(s3: FakeS3) -> list[Boundary]:
@@ -198,6 +193,9 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
 ):
     monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
     s3 = FakeS3()
+    s3.objects = {
+        file_key(TEAM, selection): CONTENT[selection.url][1] for selection in kept
+    }
 
     async def fetch() -> dict[str, tuple[str, bytes]] | SlackApiError:
         cache = S3FileCache(s3, bucket=BUCKET, team_id=TEAM)
@@ -210,12 +208,7 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
         finally:
             await cache.settle()
 
-    def before() -> None:
-        s3.objects = {
-            file_key(TEAM, selection): CONTENT[selection.url][1] for selection in kept
-        }
-
-    runs = cases(fetch, boundaries(s3), before=before, second_failures=True)
+    runs = cases(fetch, boundaries(s3), before=restores(s3), second_failures=True)
     happy = next(runs)
     given = happy.result
     copies = dict(s3.objects)

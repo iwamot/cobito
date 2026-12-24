@@ -21,10 +21,11 @@ does one `msg_too_long`: the reply rolls over to a new message.
 """
 
 import logging
+from collections.abc import Callable
 
 import aiohttp
 import pytest
-from footfault import Boundary, Case, cases, raises
+from footfault import Boundary, Case, cases, raises, restores
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -80,13 +81,6 @@ class FakeSlack(AsyncWebClient):
         self.files: list[str] = []
         self.reacted = False
 
-    def reset(self) -> None:
-        self.streams.clear()
-        self.open.clear()
-        self.posts.clear()
-        self.files.clear()
-        self.reacted = False
-
     def text(self) -> str:
         return "".join(self.streams.values()) + "".join(self.posts)
 
@@ -138,6 +132,17 @@ class FakeSlack(AsyncWebClient):
         if not isinstance(ts, str) or ts not in self.open:
             raise slack_error("message_not_in_streaming_state")
         return ts
+
+
+def starts_over(slack: FakeSlack) -> Callable[[], None]:
+    """Make a `before` that leaves the thread as it is now, and no reply open."""
+    put_back = restores(slack)
+
+    def before() -> None:
+        put_back()
+        _open_streams.clear()
+
+    return before
 
 
 def markdown(chunks: object) -> str:
@@ -276,10 +281,6 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
     note = note_after_reply(REPLY_FAILURE_TEXT)
     slack = FakeSlack()
 
-    def before() -> None:
-        slack.reset()
-        _open_streams.clear()
-
     async def run() -> Exception | None:
         try:
             await reply(slack, events, buffer_size)
@@ -287,7 +288,9 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
             return error
         return None
 
-    runs = cases(run, boundaries(slack), before=before, second_failures="all")
+    runs = cases(
+        run, boundaries(slack), before=starts_over(slack), second_failures="all"
+    )
     # Each case is checked as it is yielded, while the thread is as its run
     # left it. The first is the run with no call failing.
     happy = next(runs)
@@ -366,12 +369,10 @@ def test_a_reply_that_fails_midway_ends_with_one_note():
             return error
         return None
 
-    def before() -> None:
-        slack.reset()
-        _open_streams.clear()
-
     stop, post = boundaries(slack)[2:4]
-    runs = cases(fail_midway, [stop, post], before=before, second_failures=True)
+    runs = cases(
+        fail_midway, [stop, post], before=starts_over(slack), second_failures=True
+    )
     happy = next(runs)
     assert happy.result is None
     assert slack.text() == f"Hello{note}"
@@ -428,11 +429,9 @@ def test_a_reply_that_fails_ends_with_a_note():
             return True, None
         return False, None
 
-    def before() -> None:
-        slack.reset()
-        _open_streams.clear()
-
-    runs = cases(reply, boundaries(slack)[:4], before=before, second_failures="all")
+    runs = cases(
+        reply, boundaries(slack)[:4], before=starts_over(slack), second_failures="all"
+    )
     happy = next(runs)
     assert happy.result == (False, None)
     assert slack.text() == "Hello"
