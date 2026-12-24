@@ -14,8 +14,19 @@ afterwards reaches no message.
 
 from __future__ import annotations
 
+import asyncio
+
 from footfault import Boundary, cases
-from test_reply_failures import ANY_CALL, CHANNEL, FULL, THREAD, FakeSlack, starts_over
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
+from test_reply_failures import (
+    ANY_CALL,
+    CHANNEL,
+    FULL,
+    PARAGRAPH,
+    THREAD,
+    FakeSlack,
+    starts_over,
+)
 
 from cobito import SHUTDOWN_TEXT, RotatingChatStream, close_open_streams
 from cobito._stream import _open_streams
@@ -74,3 +85,32 @@ def test_one_close_that_fails_leaves_the_other_replies_closed_with_the_note():
         assert slack.streams == {**closed, refused: slack.streams[refused]}, case
         assert not slack.posts, case
     assert checked == REPLIES * (len(ANY_CALL) + 1)
+
+
+def test_a_shutdown_while_a_long_reply_moves_on_opens_no_second_message():
+    class Stopping(FakeSlack):
+        """The app shuts down as the reply finishes its first message."""
+
+        async def chat_stopStream(self, **kwargs: object) -> AsyncSlackResponse:
+            answer = await super().chat_stopStream(**kwargs)
+            await close_open_streams()
+            return answer
+
+    slack = Stopping()
+
+    async def reply() -> None:
+        streamer = RotatingChatStream(
+            slack,
+            channel=CHANNEL,
+            thread_ts=THREAD,
+            recipient_team_id="T0AAA0001",
+            recipient_user_id=None,
+            buffer_size=1,
+        )
+        await streamer.append(markdown_text=PARAGRAPH * 2 + "tail.")
+        await streamer.stop()
+
+    asyncio.run(reply())
+    assert len(slack.streams) == 1
+    assert not slack.open
+    assert not _open_streams

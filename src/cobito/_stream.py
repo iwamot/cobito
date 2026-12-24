@@ -17,7 +17,8 @@ one, and a code block the cut fell inside is opened again there.
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
 
 import aiohttp
 from slack_sdk.errors import SlackApiError
@@ -37,6 +38,7 @@ from cobito._stream_logic import (
     SOFT_MESSAGE_LENGTH,
     PendingAppends,
     is_message_too_long,
+    is_no_longer_streaming,
     note_after_reply,
     open_fence,
     split_point,
@@ -82,8 +84,10 @@ class RotatingChatStream:
         # The markdown handed to the current message, delivered or not.
         self._text = ""
         self._abandoned = False
-        # A close of the reply got no answer, so it may have gone through.
-        self._close_unanswered = False
+        # The message may be closed without a note: a close of the reply got
+        # no answer, so it may have gone through, or Slack said the message
+        # was no longer streaming, having closed it itself.
+        self._maybe_closed = False
         # Opening a message got no answer, so one may be open that this
         # stream has no timestamp for. A call that gets no answer while
         # there is no timestamp yet is one that opened the message.
@@ -115,6 +119,13 @@ class RotatingChatStream:
         if self._streamer is None:
             self._streamer = await self._new_streamer()
             _open_streams.add(self)
+        with self._noticing_closed():
+            await self._append(markdown_text=markdown_text, chunks=chunks)
+
+    async def _append(
+        self, *, markdown_text: str | None, chunks: list[dict] | None
+    ) -> None:
+        """Append to the open reply, moving on at a break where it is long."""
         if markdown_text and not chunks:
             split = split_point(self._text, markdown_text, SOFT_MESSAGE_LENGTH)
             if split is not None:
@@ -192,19 +203,20 @@ class RotatingChatStream:
         if self._streamer is None:
             self._streamer = await self._new_streamer()
         try:
-            try:
-                await self._streamer.stop(
-                    markdown_text=markdown_text, chunks=chunks, metadata=metadata
-                )
-            except SlackApiError as error:
-                if not is_message_too_long(error):
-                    raise
-                await self._rotate()
-                await self._require_streamer().stop(metadata=metadata)
-            else:
-                self._pending.clear()
+            with self._noticing_closed():
+                try:
+                    await self._streamer.stop(
+                        markdown_text=markdown_text, chunks=chunks, metadata=metadata
+                    )
+                except SlackApiError as error:
+                    if not is_message_too_long(error):
+                        raise
+                    await self._rotate()
+                    await self._require_streamer().stop(metadata=metadata)
+                else:
+                    self._pending.clear()
         except (aiohttp.ClientError, TimeoutError):
-            self._close_unanswered = True
+            self._maybe_closed = True
             self._start_unanswered |= self.ts is None
             raise
 
@@ -242,6 +254,16 @@ class RotatingChatStream:
             ts=ts,
             chunks=[MarkdownTextChunk(text=markdown_text)],
         )
+
+    @contextmanager
+    def _noticing_closed(self) -> Generator[None]:
+        """Remember it when Slack says the message was closed already."""
+        try:
+            yield
+        except SlackApiError as error:
+            if is_no_longer_streaming(error):
+                self._maybe_closed = True
+            raise
 
     async def _rotate(self) -> None:
         """Finalize the full message and continue in a fresh one.
@@ -307,7 +329,7 @@ class RotatingChatStream:
             return
         except (aiohttp.ClientError, TimeoutError):
             # It may have closed the message, and without a note.
-            self._close_unanswered = True
+            self._maybe_closed = True
             raise
         self._pending.clear()
         self._text = ""
@@ -405,10 +427,11 @@ async def report_reply_failure(
     once more. A close that gets no answer may have gone through all the
     same, so it is tried once more too: Slack saying the message is no
     longer streaming means the note is already there, and is not posted a
-    second time, unless an earlier close of the reply got no answer either,
-    which may have closed it without the note. Opening the message can get
-    no answer too, leaving it open with no timestamp to close it by: the
-    thread is read for it, and it is closed with the note.
+    second time, unless the message may have been closed without it: an
+    earlier close of the reply got no answer either, or Slack had said
+    before that the message was no longer streaming. Opening the message
+    can get no answer too, leaving it open with no timestamp to close it
+    by: the thread is read for it, and it is closed with the note.
 
     Args:
         client (AsyncWebClient): The Slack Web API client.
@@ -440,7 +463,7 @@ async def report_reply_failure(
             await streamer.stop(markdown_text=note_after_reply(text))
 
         # Read before the close below, which can set it as well.
-        closed_before = streamer._close_unanswered
+        closed_before = streamer._maybe_closed
         try:
             # The stream still holds the note a close that failed was
             # given, so closing again does not give it again.
@@ -512,7 +535,7 @@ async def _close_even_if_refused(
     try:
         return await _close_making_sure(close, again)
     except SlackApiError as error:
-        if error.response.get("error") == "message_not_in_streaming_state":
+        if is_no_longer_streaming(error):
             raise
         logger.debug("Slack refused to stop the stream", exc_info=True)
         return await _close_making_sure(again, again)
@@ -548,7 +571,7 @@ async def _close_making_sure(
         try:
             await again()
         except SlackApiError as error:
-            if error.response.get("error") != "message_not_in_streaming_state":
+            if not is_no_longer_streaming(error):
                 raise
             return False
     return True

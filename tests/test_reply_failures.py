@@ -8,7 +8,8 @@ state, and each run fails one of its calls, at every position and in every
 way that call can fail, and, once more, each call made after that failure,
 such as the post of the failure note. Putting the reaction on and opening,
 appending to or closing a message can also fail after Slack has done them,
-with only the answer lost.
+with only the answer lost, and appending to or closing one can find that
+Slack has closed it itself.
 
 Whatever fails, no streamed message may be left open unless Slack refused
 to close it twice, the reaction that went on must come off unless taking it
@@ -25,7 +26,7 @@ from collections.abc import Callable
 
 import aiohttp
 import pytest
-from footfault import Boundary, Case, cases, raises, restores
+from footfault import Boundary, Case, Failure, cases, raises, restores
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -198,14 +199,25 @@ def notes_left(case: Case) -> tuple[int, ...]:
     return (1, 2) if len(unanswered) >= 2 else (1,)
 
 
+def closed_by_slack(slack: FakeSlack) -> Failure:
+    """Slack has closed the message itself, and says so to the call."""
+
+    def act(**kwargs: object) -> None:
+        slack.open.discard(str(kwargs["ts"]))
+        raise slack_error("message_not_in_streaming_state")
+
+    return Failure("the message closed by Slack", act)
+
+
 def boundaries(slack: FakeSlack) -> list[Boundary]:
+    closed = closed_by_slack(slack)
     return [
         Boundary(slack, "chat_startStream", failures=[*ANY_CALL, LOST]),
-        Boundary(slack, "chat_appendStream", failures=[*ANY_CALL, FULL, LOST]),
+        Boundary(slack, "chat_appendStream", failures=[*ANY_CALL, FULL, LOST, closed]),
         Boundary(
             slack,
             "chat_stopStream",
-            failures=[*ANY_CALL, FULL, LOST],
+            failures=[*ANY_CALL, FULL, LOST, closed],
         ),
         Boundary(slack, "chat_postMessage", failures=ANY_CALL),
         Boundary(slack, "files_upload_v2", failures=ANY_CALL),
@@ -370,6 +382,7 @@ def test_a_reply_that_fails_midway_ends_with_one_note():
         return None
 
     stop, post = boundaries(slack)[2:4]
+    closed = stop.failures[-1]
     runs = cases(
         fail_midway, [stop, post], before=starts_over(slack), second_failures=True
     )
@@ -392,6 +405,10 @@ def test_a_reply_that_fails_midway_ends_with_one_note():
         # not close, is posted on its own as well.
         rolled_over = closes[:1] == [FULL] and closes[1:] == [SLACK_ERROR]
         notes = (1, 2) if unknown or rolled_over else (1,)
+        # Slack closing the message itself right after a close got no answer
+        # looks the same as that close having gone through with the note.
+        if unknown and closes[0] is not FULL and closes[1] is closed:
+            notes = (0, 1)
         assert text.count(REPLY_FAILURE_TEXT) in notes, (case, text)
         assert text.startswith("Hello"), (case, text)
         if len(closes) < 2:
