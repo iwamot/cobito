@@ -222,9 +222,7 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
         for selection in FILES
         if not selection.editable and selection is not NOT_A_PDF
     }
-    downloaded = [
-        str(call.args[1]) for call in happy.calls if call.boundary.name == "get"
-    ]
+    downloaded = [str(call.args[1]) for call in happy.calls_to("get")]
     assert sorted(downloaded) == sorted(
         selection.url for selection in FILES if selection not in kept
     )
