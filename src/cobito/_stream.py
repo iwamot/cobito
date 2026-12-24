@@ -92,6 +92,9 @@ class RotatingChatStream:
         # stream has no timestamp for. A call that gets no answer while
         # there is no timestamp yet is one that opened the message.
         self._start_unanswered = False
+        # Moving on to a new message failed before the last append to replay
+        # was handed to it, so what the reply ends with is not held there.
+        self._end_dropped = False
 
     @property
     def ts(self) -> str | None:
@@ -200,6 +203,7 @@ class RotatingChatStream:
         # close a stream its own caller is already closing.
         _open_streams.discard(self)
         self._pending.record(markdown_text=markdown_text, chunks=chunks)
+        self._end_dropped = False
         if self._streamer is None:
             self._streamer = await self._new_streamer()
         try:
@@ -294,9 +298,11 @@ class RotatingChatStream:
         fence = open_fence(self._text[: len(self._text) - len(undelivered)])
         self._text = ""
         self._streamer = await self._new_streamer()
+        self._end_dropped = bool(replay)
         if fence is not None:
             await self._append_to_streamer(markdown_text=fence + "\n", chunks=None)
         for item in replay:
+            self._end_dropped = item is not replay[-1]
             await self._append_to_streamer(
                 markdown_text=item.markdown_text, chunks=item.chunks
             )
@@ -431,7 +437,9 @@ async def report_reply_failure(
     earlier close of the reply got no answer either, or Slack had said
     before that the message was no longer streaming. Opening the message
     can get no answer too, leaving it open with no timestamp to close it
-    by: the thread is read for it, and it is closed with the note.
+    by: the thread is read for it, and it is closed with the note. The
+    message can be full as well, and the note then goes in a new one, or is
+    posted when no new one opens.
 
     Args:
         client (AsyncWebClient): The Slack Web API client.
@@ -449,6 +457,30 @@ async def report_reply_failure(
     # even when its message never opened because opening it failed.
     if streamer is not None:
         _open_streams.discard(streamer)
+    if streamer is not None and streamer.ts is not None:
+
+        async def close_with_note() -> None:
+            await streamer.stop(markdown_text=note_after_reply(text))
+
+        async def close_again() -> None:
+            # The message was full, and the next one failed to open.
+            if streamer.ts is None:
+                raise RuntimeError("The stream has no message to close")
+            # The stream still holds the note the failed close was given,
+            # unless it failed to move on to a new message with it.
+            if streamer._end_dropped:
+                await close_with_note()
+            else:
+                await streamer.stop()
+
+        # Read before the close below, which can set it as well.
+        closed_before = streamer._maybe_closed
+        try:
+            closed = await _close_even_if_refused(close_with_note, close_again)
+            if closed or not closed_before:
+                return
+        except Exception:
+            logger.debug("Failed to stop the stream", exc_info=True)
     if streamer is not None and streamer.ts is None and streamer._start_unanswered:
         try:
             if await _close_unanswered_start(client, channel_id, thread_ts, text):
@@ -457,21 +489,6 @@ async def report_reply_failure(
             logger.debug(
                 "Failed to close a message opened with no answer", exc_info=True
             )
-    if streamer is not None and streamer.ts is not None:
-
-        async def close_with_note() -> None:
-            await streamer.stop(markdown_text=note_after_reply(text))
-
-        # Read before the close below, which can set it as well.
-        closed_before = streamer._maybe_closed
-        try:
-            # The stream still holds the note a close that failed was
-            # given, so closing again does not give it again.
-            closed = await _close_even_if_refused(close_with_note, streamer.stop)
-            if closed or not closed_before:
-                return
-        except Exception:
-            logger.debug("Failed to stop the stream", exc_info=True)
     await client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=text)
 
 
