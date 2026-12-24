@@ -28,10 +28,28 @@ def is_message_too_long(error: SlackApiError) -> bool:
         bool: True if Slack answered `msg_too_long`; False for any other
             failure, including one that never carried a response.
     """
+    return _reason(error) == "msg_too_long"
+
+
+def is_no_longer_streaming(error: SlackApiError) -> bool:
+    """
+    Tell whether a stream call failed because the message is closed already.
+
+    Args:
+        error (SlackApiError): The error the chat stream call raised.
+
+    Returns:
+        bool: True if Slack answered `message_not_in_streaming_state`; False
+            for any other failure, including one that never carried a
+            response.
+    """
+    return _reason(error) == "message_not_in_streaming_state"
+
+
+def _reason(error: SlackApiError) -> object:
     if not isinstance(error.response, AsyncSlackResponse):
-        return False
-    reason = error.response.get("error")
-    return isinstance(reason, str) and reason == "msg_too_long"
+        return None
+    return error.response.get("error")
 
 
 def note_after_reply(text: str) -> str:

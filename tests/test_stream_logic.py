@@ -8,6 +8,7 @@ from cobito._stream_logic import (
     PendingAppend,
     PendingAppends,
     is_message_too_long,
+    is_no_longer_streaming,
     note_after_reply,
     unheld_streaming_message,
 )
@@ -133,6 +134,22 @@ def test_another_api_error_is_not_a_full_message():
 
 def test_an_error_without_a_response_is_not_a_full_message():
     assert not is_message_too_long(SlackApiError("connection dropped", None))
+
+
+# --- is_no_longer_streaming ---------------------------------------------------
+
+
+def test_a_message_closed_already_is_recognized():
+    assert is_no_longer_streaming(
+        _stream_error({"ok": False, "error": "message_not_in_streaming_state"})
+    )
+
+
+def test_another_failure_is_not_a_closed_message():
+    assert not is_no_longer_streaming(
+        _stream_error({"ok": False, "error": "msg_too_long"})
+    )
+    assert not is_no_longer_streaming(SlackApiError("connection dropped", None))
 
 
 def _message(ts: str, state: str | None) -> dict:
