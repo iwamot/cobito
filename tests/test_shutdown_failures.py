@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 
-from footfault import Boundary, cases
+from footfault import Boundary, Case, cases, check
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from test_reply_failures import (
     ANY_CALL,
@@ -72,18 +72,35 @@ def test_one_close_that_fails_leaves_the_other_replies_closed_with_the_note():
     assert not slack.open
     assert not _open_streams
 
-    checked = 0
-    for case in runs:
-        checked += 1
-        assert case.result is None, case
-        assert not _open_streams, case
-        [refused] = [str(call.kwargs["ts"]) for call in case.failed_calls]
-        # The one refused is left as it was, open; the others are closed
-        # with the note, as when nothing fails.
-        assert slack.open == {refused}, case
-        assert SHUTDOWN_TEXT not in slack.streams[refused], case
-        assert slack.streams == {**closed, refused: slack.streams[refused]}, case
-        assert not slack.posts, case
+    def refused(case: Case[None]) -> str:
+        [ts] = [str(call.kwargs["ts"]) for call in case.failed_calls]
+        return ts
+
+    def shutting_down_does_not_raise(case: Case[None]):
+        assert case.result is None
+
+    def no_reply_is_left_on_the_list_of_those_still_open(case: Case[None]):
+        assert not _open_streams
+
+    def only_the_reply_slack_refused_is_left_open_as_it_was(case: Case[None]):
+        assert slack.open == {refused(case)}
+        assert SHUTDOWN_TEXT not in slack.streams[refused(case)]
+
+    def the_others_are_closed_with_the_note_as_when_nothing_fails(case: Case[None]):
+        ts = refused(case)
+        assert slack.streams == {**closed, ts: slack.streams[ts]}
+
+    def nothing_is_posted(case: Case[None]):
+        assert not slack.posts
+
+    checked = check(
+        runs,
+        shutting_down_does_not_raise,
+        no_reply_is_left_on_the_list_of_those_still_open,
+        only_the_reply_slack_refused_is_left_open_as_it_was,
+        the_others_are_closed_with_the_note_as_when_nothing_fails,
+        nothing_is_posted,
+    )
     assert checked == REPLIES * (len(ANY_CALL) + 1)
 
 

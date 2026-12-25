@@ -27,7 +27,7 @@ from dataclasses import replace
 
 import aiohttp
 import pytest
-from footfault import Boundary, Case, Failure, cases, raises, restores
+from footfault import Boundary, Case, Failure, cases, check, only_when, raises, restores
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -320,38 +320,78 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
     assert REPLY_FAILURE_TEXT not in whole
     assert files == [e.name for e in events if isinstance(e, FileOutput)]
 
-    for case in runs:
-        text = slack.text()
+    def only_a_marker_or_one_full_message_failed(case: Case) -> bool:
         first, *later = failed = case.failed_calls
-        stops_failed = len(case.failed("chat_stopStream"))
-        # A message whose closing Slack refused twice has nothing left to
-        # close it, and neither does one opened with no answer when reading
-        # the thread for it fails too; Slack closes such a message itself
-        # some minutes later.
-        if stops_failed < 2 and not case.failed("conversations_replies"):
-            assert not slack.open, case
-        assert not _open_streams, case
-        if not case.failed("reactions_remove"):
-            assert not slack.reacted, case
-        assert len(slack.files) == len(set(slack.files)), case
-        if case.result is not None:
-            # Only a note that could not be posted fails the reply itself.
-            assert case.then_call is not None, case
-            assert case.then_call.boundary.name == "chat_postMessage", case
-            assert REPLY_FAILURE_TEXT not in text, (case, text)
-            assert whole.startswith(text), (case, text)
-        elif all(call.boundary.name in MARKERS for call in failed) or (
+        return all(call.boundary.name in MARKERS for call in failed) or (
             not later and first.failure is FULL
-        ):
-            assert (text, slack.files) == (whole, files), case
-        elif REPLY_FAILURE_TEXT in text:
-            assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), (case, text)
-            arrived = text.replace(note, "").replace(REPLY_FAILURE_TEXT, "")
-            if any(call.failure is LOST for call in case.failed("chat_appendStream")):
-                arrived = without_repeat(arrived, whole)
-            assert whole.startswith(arrived), (case, text)
-        else:
-            assert (text, slack.files) == (whole, files), case
+        )
+
+    # A message whose closing Slack refused twice has nothing left to close
+    # it, and neither does one opened with no answer when reading the thread
+    # for it fails too; Slack closes such a message itself some minutes
+    # later.
+    def no_streamed_message_is_left_open(case: Case) -> None:
+        only_when(len(case.failed("chat_stopStream")) < 2)
+        only_when(not case.failed("conversations_replies"))
+        assert not slack.open
+
+    def no_reply_is_left_on_the_list_of_those_still_open(case: Case) -> None:
+        assert not _open_streams
+
+    def the_reaction_comes_off_unless_taking_it_off_failed(case: Case) -> None:
+        only_when(not case.failed("reactions_remove"))
+        assert not slack.reacted
+
+    def no_file_arrives_twice(case: Case) -> None:
+        assert len(slack.files) == len(set(slack.files))
+
+    # Only a note that could not be posted fails the reply itself.
+    def the_reply_raises_only_when_the_note_could_not_be_posted(case: Case) -> None:
+        only_when(case.result is not None)
+        assert case.then_call is not None
+        assert case.then_call.boundary.name == "chat_postMessage"
+
+    def a_reply_that_raised_leaves_the_part_that_arrived(case: Case) -> None:
+        only_when(case.result is not None)
+        text = slack.text()
+        assert REPLY_FAILURE_TEXT not in text, text
+        assert whole.startswith(text), text
+
+    def a_failed_marker_or_one_full_message_leaves_the_reply_whole(case: Case) -> None:
+        only_when(case.result is None)
+        only_when(only_a_marker_or_one_full_message_failed(case))
+        assert (slack.text(), slack.files) == (whole, files)
+
+    def a_note_follows_the_part_that_arrived(case: Case) -> None:
+        text = slack.text()
+        only_when(case.result is None)
+        only_when(not only_a_marker_or_one_full_message_failed(case))
+        only_when(REPLY_FAILURE_TEXT in text)
+        assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), text
+        arrived = text.replace(note, "").replace(REPLY_FAILURE_TEXT, "")
+        if any(call.failure is LOST for call in case.failed("chat_appendStream")):
+            arrived = without_repeat(arrived, whole)
+        assert whole.startswith(arrived), text
+
+    def a_thread_with_no_note_holds_the_whole_reply(case: Case) -> None:
+        text = slack.text()
+        only_when(case.result is None)
+        only_when(not only_a_marker_or_one_full_message_failed(case))
+        only_when(REPLY_FAILURE_TEXT not in text)
+        assert (text, slack.files) == (whole, files)
+
+    check(
+        runs,
+        no_streamed_message_is_left_open,
+        no_reply_is_left_on_the_list_of_those_still_open,
+        the_reaction_comes_off_unless_taking_it_off_failed,
+        no_file_arrives_twice,
+        the_reply_raises_only_when_the_note_could_not_be_posted,
+        a_reply_that_raised_leaves_the_part_that_arrived,
+        a_failed_marker_or_one_full_message_leaves_the_reply_whole,
+        a_note_follows_the_part_that_arrived,
+        a_thread_with_no_note_holds_the_whole_reply,
+    )
 
 
 def test_a_reply_that_fails_midway_ends_with_one_note():
@@ -391,12 +431,13 @@ def test_a_reply_that_fails_midway_ends_with_one_note():
     assert happy.result is None
     assert slack.text() == f"Hello{note}"
 
-    for case in runs:
+    def only_a_note_that_could_not_be_posted_fails_the_report(case: Case) -> None:
+        only_when(case.result is not None)
+        assert case.failed_calls[-1].boundary.name == "chat_postMessage"
+
+    def the_note_is_there_once_unless_closing_again_failed_too(case: Case) -> None:
+        only_when(case.result is None)
         text = slack.text()
-        if case.result is not None:
-            # Only a note that could not be posted fails the report.
-            assert case.failed_calls[-1].boundary.name == "chat_postMessage", case
-            continue
         closes = [call.failure for call in case.failed("chat_stopStream")]
         # When a close got no answer and closing again failed too, whether
         # the message closed cannot be told, and the note is posted rather
@@ -410,10 +451,25 @@ def test_a_reply_that_fails_midway_ends_with_one_note():
         # looks the same as that close having gone through with the note.
         if unknown and closes[0] is not FULL and closes[1] is closed:
             notes = (0, 1)
-        assert text.count(REPLY_FAILURE_TEXT) in notes, (case, text)
-        assert text.startswith("Hello"), (case, text)
-        if len(closes) < 2:
-            assert not slack.open, case
+        assert text.count(REPLY_FAILURE_TEXT) in notes, text
+
+    def the_first_part_is_still_there(case: Case) -> None:
+        only_when(case.result is None)
+        text = slack.text()
+        assert text.startswith("Hello"), text
+
+    def the_message_is_left_open_only_when_both_closes_failed(case: Case) -> None:
+        only_when(case.result is None)
+        only_when(len(case.failed("chat_stopStream")) < 2)
+        assert not slack.open
+
+    check(
+        runs,
+        only_a_note_that_could_not_be_posted_fails_the_report,
+        the_note_is_there_once_unless_closing_again_failed_too,
+        the_first_part_is_still_there,
+        the_message_is_left_open_only_when_both_closes_failed,
+    )
 
 
 def test_a_reply_that_fails_ends_with_a_note():
@@ -454,21 +510,45 @@ def test_a_reply_that_fails_ends_with_a_note():
     assert happy.result == (False, None)
     assert slack.text() == "Hello"
 
-    for case in runs:
-        text = slack.text()
+    def the_note_was_left(case: Case) -> bool:
         reported, raised = case.result
-        if not reported:
-            assert text == "Hello", case
-            continue
-        if raised is not None:
-            # Only a note that could not be posted fails the report.
-            assert case.failed_calls[-1].boundary.name == "chat_postMessage", case
-            continue
-        assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), (case, text)
+        return reported and raised is None
+
+    def a_reply_that_did_not_fail_is_whole(case: Case) -> None:
+        reported, _ = case.result
+        only_when(not reported)
+        assert slack.text() == "Hello"
+
+    def only_a_note_that_could_not_be_posted_fails_the_report(case: Case) -> None:
+        reported, raised = case.result
+        only_when(reported)
+        only_when(raised is not None)
+        assert case.failed_calls[-1].boundary.name == "chat_postMessage"
+
+    def a_reply_that_failed_is_left_with_the_note(case: Case) -> None:
+        only_when(the_note_was_left(case))
+        text = slack.text()
+        assert text.count(REPLY_FAILURE_TEXT) in notes_left(case), text
+
+    def the_note_follows_the_part_that_arrived(case: Case) -> None:
+        only_when(the_note_was_left(case))
+        text = slack.text()
         arrived = text.split(REPLY_FAILURE_TEXT)[0].rstrip("\n")
-        assert "Hello".startswith(arrived), (case, text)
-        if len(case.failed("chat_stopStream")) < 2:
-            assert not slack.open, case
+        assert "Hello".startswith(arrived), text
+
+    def the_message_is_left_open_only_when_two_closes_failed(case: Case) -> None:
+        only_when(the_note_was_left(case))
+        only_when(len(case.failed("chat_stopStream")) < 2)
+        assert not slack.open
+
+    check(
+        runs,
+        a_reply_that_did_not_fail_is_whole,
+        only_a_note_that_could_not_be_posted_fails_the_report,
+        a_reply_that_failed_is_left_with_the_note,
+        the_note_follows_the_part_that_arrived,
+        the_message_is_left_open_only_when_two_closes_failed,
+    )
 
 
 # Moving on from inside a code block opens the block again in the new message.
@@ -542,16 +622,28 @@ def test_a_reply_with_a_part_still_to_send_ends_with_a_note(
     assert happy.result is None
     assert slack.text().count(REPLY_FAILURE_TEXT) == 1
 
-    for case in runs:
-        if case.result is not None:
-            # Only a note that could not be posted fails the report.
-            assert case.failed_calls[-1].boundary.name == "chat_postMessage", case
-            continue
+    def only_a_note_that_could_not_be_posted_fails_the_report(case: Case) -> None:
+        only_when(case.result is not None)
+        assert case.failed_calls[-1].boundary.name == "chat_postMessage"
+
+    def the_note_is_left(case: Case) -> None:
+        only_when(case.result is None)
         closes = [call.failure for call in case.failed("chat_stopStream")]
         # Slack closing the message itself right after a close got no answer
         # looks the same as that close having gone through with the note.
-        if len(closes) == 2 and closes[1] is closed and closes[0] in unanswered:
-            continue
-        assert REPLY_FAILURE_TEXT in slack.text(), case
-        if len(closes) < 2:
-            assert not slack.open, case
+        only_when(
+            not (len(closes) == 2 and closes[1] is closed and closes[0] in unanswered)
+        )
+        assert REPLY_FAILURE_TEXT in slack.text()
+
+    def the_message_is_left_open_only_when_two_closes_failed(case: Case) -> None:
+        only_when(case.result is None)
+        only_when(len(case.failed("chat_stopStream")) < 2)
+        assert not slack.open
+
+    check(
+        runs,
+        only_a_note_that_could_not_be_posted_fails_the_report,
+        the_note_is_left,
+        the_message_is_left_open_only_when_two_closes_failed,
+    )

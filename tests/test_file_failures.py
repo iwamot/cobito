@@ -26,7 +26,17 @@ from typing import Self
 
 import aiohttp
 import pytest
-from footfault import Boundary, Failure, cases, raises, restores, returns
+from footfault import (
+    Boundary,
+    Case,
+    Failure,
+    cases,
+    check,
+    only_when,
+    raises,
+    restores,
+    returns,
+)
 from slack_sdk.errors import SlackApiError
 
 from cobito import _files
@@ -227,18 +237,39 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
         selection.url for selection in FILES if selection not in kept
     )
 
-    for case in runs:
-        if any(call.failure not in PASSING for call in case.failed("get")):
-            assert isinstance(case.result, SlackApiError), case
-        else:
-            assert case.result == given, case
+    def a_download_failed_past_retrying(case: Case) -> bool:
+        return any(call.failure not in PASSING for call in case.failed("get"))
+
+    def a_download_that_fails_past_retrying_fails_the_whole_call(case: Case) -> None:
+        only_when(a_download_failed_past_retrying(case))
+        assert isinstance(case.result, SlackApiError)
+
+    def any_other_failure_gives_what_the_reply_would_have_had(case: Case) -> None:
+        only_when(not a_download_failed_past_retrying(case))
+        assert case.result == given
+
+    def the_bucket_holds_only_copies_of_checked_files(case: Case) -> None:
         for key, content in s3.objects.items():
-            assert copies.get(key) == content, (case, key)
-        if not case.failed("put_object") and not isinstance(case.result, SlackApiError):
-            assert s3.objects == copies, case
+            assert copies.get(key) == content, key
+
+    def every_copy_is_kept_unless_a_put_or_the_whole_call_failed(case: Case) -> None:
+        only_when(not case.failed("put_object"))
+        only_when(not isinstance(case.result, SlackApiError))
+        assert s3.objects == copies
+
+    def a_file_whose_content_can_change_never_reaches_the_bucket(case: Case) -> None:
         snippet = file_key(TEAM, SNIPPET)
         for call in case.calls:
-            assert call.kwargs.get("Key") != snippet, case
+            assert call.kwargs.get("Key") != snippet
+
+    check(
+        runs,
+        a_download_that_fails_past_retrying_fails_the_whole_call,
+        any_other_failure_gives_what_the_reply_would_have_had,
+        the_bucket_holds_only_copies_of_checked_files,
+        every_copy_is_kept_unless_a_put_or_the_whole_call_failed,
+        a_file_whose_content_can_change_never_reaches_the_bucket,
+    )
 
 
 class SlowS3(FakeS3):
