@@ -25,7 +25,7 @@ from typing import NamedTuple
 
 import aiohttp
 import pytest
-from footfault import Boundary, cases, raises, restores
+from footfault import Boundary, Case, cases, check, only_when, raises, restores
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -151,6 +151,76 @@ async def handed_over[T](
     return call(*args, **kwargs)
 
 
+def delete_failed(case: Case[Outcome]) -> set[str]:
+    return {str(call.kwargs["ReceiptHandle"]) for call in case.failed("delete_message")}
+
+
+def handed_to_the_answer(case: Case[Outcome]) -> list[object]:
+    return [call.args[0] for call in case.calls_to("answer")]
+
+
+def prompts_handed(case: Case[Outcome]) -> list[str]:
+    return [
+        r.prompt for r in handed_to_the_answer(case) if isinstance(r, QueuedRequest)
+    ]
+
+
+def opened(case: Case[Outcome], receipt: str) -> bool:
+    return prompt(receipt) in case.result.openings
+
+
+def cancelling_leaves_no_task_behind(case: Case[Outcome]) -> None:
+    assert case.result.tasks_left == 0
+
+
+# Nothing is answered twice, and nothing without its opening: each request
+# opened is handed to the answer once, failing or not.
+def only_requests_are_handed_to_the_answer(case: Case[Outcome]) -> None:
+    assert len(prompts_handed(case)) == len(handed_to_the_answer(case))
+
+
+def no_request_is_answered_twice(case: Case[Outcome]) -> None:
+    handed = prompts_handed(case)
+    assert len(handed) == len(set(handed))
+
+
+def a_request_is_answered_just_when_its_opening_was_posted(
+    case: Case[Outcome],
+) -> None:
+    assert sorted(prompts_handed(case)) == sorted(case.result.openings)
+
+
+def a_body_that_is_not_a_request_gets_no_post(case: Case[Outcome]) -> None:
+    assert "not a request" not in case.result.openings
+
+
+def a_body_that_is_not_a_request_comes_off_the_queue_unless_its_delete_failed(
+    case: Case[Outcome],
+) -> None:
+    assert ("r-3" in case.result.deleted) != ("r-3" in delete_failed(case))
+
+
+def a_request_that_was_opened_comes_off_the_queue_unless_its_delete_failed(
+    case: Case[Outcome],
+) -> None:
+    answered = [r for r in REQUESTS if opened(case, r)]
+    only_when(answered)
+    for receipt in answered:
+        assert receipt in case.result.deleted or receipt in delete_failed(case), receipt
+
+
+# Only an opening that could not be posted leaves a request to be delivered
+# again.
+def a_request_is_left_unopened_only_by_a_failed_post_and_stays_on_the_queue(
+    case: Case[Outcome],
+) -> None:
+    unopened = [r for r in REQUESTS if not opened(case, r)]
+    only_when(unopened)
+    for receipt in unopened:
+        assert case.failed("chat_postMessage"), receipt
+        assert receipt not in case.result.deleted, receipt
+
+
 def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -202,28 +272,14 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
     assert outcome.tasks_left == 0
     assert happy.calls_to("change_message_visibility")
 
-    for case in runs:
-        outcome = case.result
-        delete_failed = {
-            str(call.kwargs["ReceiptHandle"]) for call in case.failed("delete_message")
-        }
-        assert outcome.tasks_left == 0, case
-        # Nothing is answered twice, and nothing without its opening: each
-        # request opened is handed to the answer once, failing or not.
-        requests = [call.args[0] for call in case.calls_to("answer")]
-        handed = [r.prompt for r in requests if isinstance(r, QueuedRequest)]
-        assert len(handed) == len(requests), case
-        assert len(handed) == len(set(handed)), case
-        assert sorted(handed) == sorted(outcome.openings), case
-        assert "not a request" not in outcome.openings, case
-        for receipt in REQUESTS:
-            opened = prompt(receipt) in outcome.openings
-            deleted = receipt in outcome.deleted
-            if opened:
-                assert deleted or receipt in delete_failed, (case, receipt)
-            else:
-                # Only an opening that could not be posted leaves a request
-                # to be delivered again.
-                assert case.failed("chat_postMessage"), (case, receipt)
-                assert not deleted, (case, receipt)
-        assert ("r-3" in outcome.deleted) != ("r-3" in delete_failed), case
+    check(
+        runs,
+        cancelling_leaves_no_task_behind,
+        only_requests_are_handed_to_the_answer,
+        no_request_is_answered_twice,
+        a_request_is_answered_just_when_its_opening_was_posted,
+        a_body_that_is_not_a_request_gets_no_post,
+        a_body_that_is_not_a_request_comes_off_the_queue_unless_its_delete_failed,
+        a_request_that_was_opened_comes_off_the_queue_unless_its_delete_failed,
+        a_request_is_left_unopened_only_by_a_failed_post_and_stays_on_the_queue,
+    )
