@@ -259,7 +259,7 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         Boundary(answers, "answer", failures=[ANSWER_FAILURE]),
     ]
     runs = cases(
-        lambda: asyncio.run(poll()),
+        poll,
         boundaries,
         before=restores(queue, slack, answers),
         second_failures=True,
