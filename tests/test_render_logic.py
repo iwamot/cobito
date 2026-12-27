@@ -18,8 +18,10 @@ EVENTS = [
     Thinking(thinking_id=None),
     ToolUse(name="search", tool_use_id="t1"),
     ToolUse(name=None, tool_use_id="t1"),
+    ToolUse(name="other", tool_use_id="t1"),
     ToolUse(name="fetch", tool_use_id="t2"),
     ToolUse(name=None, tool_use_id=None),
+    ToolUse(name="search", tool_use_id=None),
     ToolResult(tool_use_id="t1", error=False),
     ToolResult(tool_use_id="t1", error=True),
     ToolResult(tool_use_id="t2", error=False),
@@ -96,78 +98,61 @@ def test_thinking_shows_only_as_a_task_that_completes_when_the_model_moves_on():
                         assert chunk["status"] != "error", events
 
 
-def test_thinking_stays_open_through_a_repeat_and_closes_on_what_follows():
-    thinking = Thinking(thinking_id="r1")
-
-    assert plan_event(thinking, Thinking(thinking_id="r1")) == (thinking, [])
-    # A result for some call says nothing about the thinking.
-    assert plan_event(thinking, ToolResult(tool_use_id="r1", error=True)) == (
-        thinking,
-        [],
-    )
-    for after in [TextDelta("x"), ToolUse(name="search", tool_use_id="t1")]:
-        _, appends = plan_event(thinking, after)
-        assert ("r1", "complete") in _task_updates(appends[0]), after
+TASKS = [event for event in EVENTS if isinstance(event, ToolUse | Thinking)]
 
 
-def test_text_is_appended_as_it_came():
-    texts = [a.markdown_text for a in _render([TextDelta("a"), TextDelta("b")])]
-
-    assert texts == ["a", "b"]
-
-
-def test_a_later_event_of_the_same_call_names_its_task():
-    appends = _render(
-        [ToolUse(name=None, tool_use_id="t1"), ToolUse(name="search", tool_use_id="t1")]
-    )
-
-    titles = [c["title"] for a in appends for c in a.chunks or [] if "title" in c]
-    assert "Using a tool" in titles
-    assert "Using search" in titles
+def test_text_and_files_reach_the_reply_or_leave_it_as_they_came():
+    for count in range(4):
+        for events in product(EVENTS, repeat=count):
+            shown = [a.markdown_text for a in _render(events) if a.chunks is None]
+            assert shown == [e.text for e in events if isinstance(e, TextDelta)]
+            # A file goes beside the stream, so nothing shows it was there.
+            assert _render(events) == _render(
+                [e for e in events if not isinstance(e, FileOutput)]
+            )
 
 
-def test_a_repeat_that_names_nothing_new_is_ignored():
-    first = ToolUse(name="search", tool_use_id="t1")
+def test_a_task_closes_on_its_own_result_or_when_the_model_moves_on():
+    for active, event in product([None, *TASKS], EVENTS):
+        after, appends = plan_event(active, event)
+        updates = [
+            (chunk["title"], chunk["status"])
+            for append in appends
+            for chunk in append.chunks or []
+            if chunk["type"] == "task_update"
+        ]
+        completed = [(_title(active), "complete")] if active else []
+        same_call = (
+            isinstance(active, ToolUse)
+            and isinstance(event, ToolUse | ToolResult)
+            and event.tool_use_id == active.tool_use_id
+        )
+        case = (active, event)
 
-    for repeat in [
-        ToolUse(name="search", tool_use_id="t1"),
-        ToolUse(name="other", tool_use_id="t1"),
-        ToolUse(name=None, tool_use_id="t1"),
-    ]:
-        assert plan_event(first, repeat) == (first, [])
+        if isinstance(event, FileOutput):
+            assert (after, appends) == (active, []), case
+        elif isinstance(event, TextDelta):
+            assert (after, updates) == (None, completed), case
+        elif isinstance(event, ToolResult):
+            # A result for another call says nothing about the task showing.
+            status = "error" if event.error else "complete"
+            assert (after, updates) == (
+                (None, [(_title(active), status)]) if same_call else (active, [])
+            ), case
+        elif same_call and not (event.tool_use_id and event.name and not active.name):
+            # A repeat that names nothing new. Calls without IDs look the
+            # same, so one is not renamed into the other.
+            assert (after, appends) == (active, []), case
+        elif same_call:
+            assert (after, updates) == (event, [(_title(event), "in_progress")]), case
+        elif event == active:
+            assert (after, appends) == (active, []), case
+        else:
+            started = [(_title(event), "in_progress")]
+            assert (after, updates) == (event, [*completed, *started]), case
 
 
-def test_two_calls_without_ids_are_not_renamed_into_each_other():
-    unnamed = ToolUse(name=None, tool_use_id=None)
-
-    assert plan_event(unnamed, ToolUse(name="search", tool_use_id=None)) == (
-        unnamed,
-        [],
-    )
-
-
-def test_a_result_for_another_call_leaves_the_task_showing():
-    active = ToolUse(name="search", tool_use_id="t1")
-
-    assert plan_event(active, ToolResult(tool_use_id="t2", error=False)) == (
-        active,
-        [],
-    )
-    assert plan_event(None, ToolResult(tool_use_id="t1", error=False)) == (None, [])
-
-
-def test_a_failed_call_closes_as_an_error():
-    appends = _render(
-        [ToolUse(name="search", tool_use_id="t1"), ToolResult("t1", error=True)]
-    )
-
-    assert _task_updates(appends[-1]) == [("t1", "error")]
-
-
-def test_a_file_leaves_the_task_of_the_tool_that_made_it_showing():
-    active = ToolUse(name="chart", tool_use_id="t1")
-
-    assert plan_event(active, FileOutput(name="chart.png", data=b"png")) == (
-        active,
-        [],
-    )
+def _title(task: object) -> str:
+    if isinstance(task, ToolUse):
+        return f"Using {task.name or 'a tool'}"
+    return "Thinking"

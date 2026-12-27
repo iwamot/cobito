@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from itertools import pairwise, product
+
 import pytest
 
 from cobito._queue_logic import (
@@ -12,17 +14,13 @@ from cobito._queue_logic import (
 )
 
 
-def test_the_wait_doubles_from_a_second_up_to_a_minute():
-    waits = [receive_backoff_seconds(failures) for failures in range(1, 10)]
-
-    assert waits == [1, 2, 4, 8, 16, 32, 60, 60, 60]
-
-
-def test_the_wait_never_passes_a_minute_however_long_the_failures_go_on():
+def test_the_wait_doubles_from_a_second_and_stays_at_a_minute():
     waits = [receive_backoff_seconds(failures) for failures in range(1, 10_000)]
 
-    assert max(waits) == MAX_RECEIVE_BACKOFF_SECONDS
-    assert waits == sorted(waits)
+    assert waits[0] == 1
+    assert MAX_RECEIVE_BACKOFF_SECONDS == 60
+    for wait, longer in pairwise(waits):
+        assert longer == 2 * wait or (longer == 60 and 2 * wait > 60)
 
 
 def test_a_message_is_renewed_well_before_it_would_reappear():
@@ -31,43 +29,35 @@ def test_a_message_is_renewed_well_before_it_would_reappear():
     assert RENEW_EVERY_SECONDS * 2 < VISIBILITY_SECONDS
 
 
-@pytest.mark.parametrize(
-    "url, region",
-    [
-        (
-            "https://sqs.ap-northeast-1.amazonaws.com/123456789012/requests.fifo",
-            "ap-northeast-1",
-        ),
-        ("https://sqs.us-east-1.amazonaws.com/123456789012/q", "us-east-1"),
-        ("https://sqs.cn-north-1.amazonaws.com.cn/123456789012/q.fifo", "cn-north-1"),
-    ],
-)
-def test_the_region_is_read_from_the_queue_url(url, region):
-    assert queue_region(url) == region
+REGIONS = ("us-east-1", "ap-northeast-1", "cn-north-1", "us-gov-west-1")
+SCHEMES = {"https://": True, "http://": False, "": False}
+SERVICES = {"sqs.": True, "sns.": False, "": False}
+DOMAINS = {
+    ".amazonaws.com/": True,
+    ".amazonaws.com.cn/": True,
+    ".amazonaws.com": False,
+    ".amazonaws.com.evil.example/": False,
+    ".example.com/": False,
+}
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "requests.fifo",
-        "arn:aws:sqs:ap-northeast-1:123456789012:requests.fifo",
-        "https://example.com/123456789012/requests.fifo",
-    ],
-)
-def test_what_is_not_a_queue_url_is_refused_naming_it(url):
-    with pytest.raises(ValueError, match="not an SQS queue URL") as refused:
-        queue_region(url)
-
-    assert repr(url) in str(refused.value)
+def test_the_region_is_read_from_a_queue_url_and_from_nothing_else():
+    for scheme, service, region, domain, queue in product(
+        SCHEMES, SERVICES, REGIONS, DOMAINS, ("123456789012/q", "123456789012/q.fifo")
+    ):
+        url = f"{scheme}{service}{region}{domain}{queue}"
+        if SCHEMES[scheme] and SERVICES[service] and DOMAINS[domain]:
+            assert queue_region(url) == region
+        else:
+            with pytest.raises(ValueError, match="not an SQS queue URL") as refused:
+                queue_region(url)
+            assert repr(url) in str(refused.value)
 
 
-@pytest.mark.parametrize(
-    "header, scopes",
-    [
-        ("chat:write,files:read", ["chat:write", "files:read"]),
-        ("chat:write, files:read", ["chat:write", "files:read"]),
-        ("", []),
-    ],
-)
-def test_scopes_are_read_from_the_header(header, scopes):
-    assert scopes_from_header(header) == scopes
+def test_scopes_are_those_between_the_commas_in_order():
+    scopes = ("chat:write", "files:read", "im:history")
+    for count in range(4):
+        for listed in product(scopes, repeat=count):
+            for comma, around in product((",", ", ", " ,", ",,"), ("", " ", ",")):
+                header = around + comma.join(listed) + around
+                assert scopes_from_header(header) == list(listed), header

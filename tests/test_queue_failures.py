@@ -31,8 +31,9 @@ from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from cobito import _queue
-from cobito._queue import poll_queue
+from cobito._queue import answer_queued_message, poll_queue
 from cobito._queue_logic import ReceiveMessageResponse
+from cobito._requests import post_opening
 from cobito._requests_logic import QueuedRequest
 
 QUEUE_URL = "https://sqs.us-east-1.amazonaws.com/123456789012/requests.fifo"
@@ -283,4 +284,61 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         a_body_that_is_not_a_request_comes_off_the_queue_unless_its_delete_failed,
         a_request_that_was_opened_comes_off_the_queue_unless_its_delete_failed,
         a_request_is_left_unopened_only_by_a_failed_post_and_stays_on_the_queue,
+    )
+
+
+IN_THREAD = "1700000000.000100"
+
+
+@pytest.mark.parametrize("asked_in", [None, IN_THREAD])
+def test_opening_an_answer_gives_its_thread_or_raises(asked_in: str | None):
+    slack = FakeSlack()
+    request = QueuedRequest(channel=CHANNEL, prompt="hi", thread_ts=asked_in)
+
+    async def open_() -> str | Exception:
+        try:
+            return await post_opening(slack, request)
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+            return error
+
+    runs = run(
+        open_, [Patch(slack.chat_postMessage, failures=ANY_SLACK_CALL)], reset=[slack]
+    )
+    # An opening outside a thread starts one of its own.
+    assert next(runs).return_value == (asked_in or "1700000001.000001")
+
+    def an_opening_not_posted_raises_why(result: Result[str | Exception]) -> None:
+        assert [result.return_value] == [f.effect for f in result.failures()]
+
+    check(runs, an_opening_not_posted_raises_why)
+
+
+def test_a_queued_message_is_delivered_again_only_when_its_opening_was_not_posted():
+    slack = FakeSlack()
+    answers = Answers()
+
+    async def answer() -> bool:
+        return await answer_queued_message(slack, BODIES["r-1"], answers.answer)
+
+    runs = run(
+        answer,
+        [
+            Patch(slack.chat_postMessage, failures=ANY_SLACK_CALL),
+            Patch(answers.answer, failures=[ANSWER_FAILURE]),
+        ],
+        reset=[slack, answers],
+    )
+    assert next(runs).return_value is True
+    assert answers.prompts == [prompt("r-1")]
+
+    def it_is_done_with_just_when_its_opening_was_posted(result: Result[bool]) -> None:
+        assert result.return_value == bool(slack.openings)
+
+    def it_is_answered_just_when_its_opening_was_posted(result: Result[bool]) -> None:
+        assert len(result.calls(to=answers.answer)) == len(slack.openings)
+
+    check(
+        runs,
+        it_is_done_with_just_when_its_opening_was_posted,
+        it_is_answered_just_when_its_opening_was_posted,
     )

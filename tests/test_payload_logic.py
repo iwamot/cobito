@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from base64 import b64encode
+from collections.abc import Callable
 from copy import deepcopy
 from itertools import permutations, product
 
@@ -38,193 +40,118 @@ def _selection(file_id: str) -> FileToFetch:
     )
 
 
-def _compact(replies: list[dict], file_ids: list[str], budget: int):
-    kept_replies, kept_files = compact_to_payload_budget(
-        replies,
-        [_selection(f) for f in file_ids],
-        bot_user_id="UBOT",
-        display_names={},
-        file_overhead_bytes=OVERHEAD,
-        max_payload_bytes=budget,
-    )
-    return [r["text"] for r in kept_replies], [f.file_id for f in kept_files]
-
-
 # --- estimates ---------------------------------------------------------------
 
 
 def test_a_file_costs_its_base64_and_the_overhead():
-    for size, encoded in [(0, 0), (1, 4), (2, 4), (3, 4), (4, 8), (3_000, 4_000)]:
-        assert file_payload_bytes(size, overhead_bytes=7) == encoded + 7
+    for size, overhead in product(range(200), (0, 7, OVERHEAD)):
+        encoded = len(b64encode(b"x" * size))
+        assert file_payload_bytes(size, overhead_bytes=overhead) == encoded + overhead
 
 
-def test_a_reply_costs_its_text_as_json_and_the_message_overhead():
-    plain = reply_payload_bytes(
-        _reply("U0AAA", "hi"), bot_user_id="UBOT", display_names={}
-    )
-    named = reply_payload_bytes(
-        _reply("U0AAA", "hi"), bot_user_id="UBOT", display_names={"U0AAA": "iwamot"}
-    )
-    japanese = reply_payload_bytes(
-        _reply("U0AAA", "ああ"), bot_user_id="UBOT", display_names={}
-    )
-
-    # "@U0AAA: hi" and "@iwamot: hi" differ by one character; "ああ" escapes
-    # to twelve ASCII bytes where "hi" is two.
-    assert named - plain == 1
-    assert japanese - plain == 10
-
-
-def test_rewrite_is_counted_as_it_is_sent():
-    reply = _reply("U0AAA", "secret")
-    plain = reply_payload_bytes(reply, bot_user_id="UBOT", display_names={})
-    masked = reply_payload_bytes(
-        reply, bot_user_id="UBOT", display_names={}, rewrite=lambda _: "x"
-    )
-
-    assert plain - masked == len("secret") - len("x")
-
-
-def test_rewrite_is_applied_when_compacting():
-    replies = [_reply("U0AAA", "a" * 100), _reply("U0AAA", "new")]
-    budget = reply_payload_bytes(
-        replies[0], bot_user_id="UBOT", display_names={}, rewrite=lambda _: ""
-    ) + reply_payload_bytes(replies[1], bot_user_id="UBOT", display_names={})
-
-    kept, _ = compact_to_payload_budget(
-        replies,
-        [],
+def _cost(
+    reply: dict,
+    display_names: dict[str, str] | None = None,
+    rewrite: Callable[[str], str] | None = None,
+) -> int:
+    return reply_payload_bytes(
+        reply,
         bot_user_id="UBOT",
-        display_names={},
-        file_overhead_bytes=OVERHEAD,
-        rewrite=lambda text: text.replace("a" * 100, ""),
-        max_payload_bytes=budget,
+        display_names=display_names or {},
+        rewrite=rewrite,
     )
 
-    assert kept == replies
+
+# What each character is sent as by `json.dumps`.
+COSTS = {"a": 1, "/": 1, '"': 2, "\\": 2, "\n": 2, "あ": 6, "😀": 12}
 
 
-def test_the_default_ceiling_is_max_payload_bytes():
-    replies = [_reply("U0AAA", "old", [("F1", 10)]), _reply("U0AAA", "new")]
+def test_a_reply_costs_what_is_sent_of_it_as_json_and_an_overhead():
+    overhead = _cost(_reply("UBOT", ""))
+    # Room for the role and the lists around the text, in either request shape.
+    assert overhead >= len('""') + 57
+    for characters in product(COSTS, repeat=3):
+        # Whitespace at an end is not part of what a reply says.
+        text = f"a{''.join(characters)}a"
+        cost = overhead + 2 + sum(COSTS[character] for character in characters)
 
-    assert compact_to_payload_budget(
-        replies,
-        [_selection("F1")],
-        bot_user_id="UBOT",
-        display_names={},
-        file_overhead_bytes=OVERHEAD,
-    ) == (replies, [_selection("F1")])
-    assert MAX_PAYLOAD_BYTES == 30_000_000
+        assert _cost(_reply("UBOT", text)) == cost
+        # A person's goes behind their name, or their ID without one.
+        assert _cost(_reply("U0AAA", text)) == cost + len("@U0AAA: ")
+        assert (
+            _cost(_reply("U0AAA", text), display_names={"U0AAA": "岩"})
+            == cost + len("@: ") + 6
+        )
+        # And what a rewrite makes of it is what counts.
+        assert _cost(_reply("UBOT", "secret"), rewrite=lambda _, t=text: t) == cost
 
 
 # --- compaction --------------------------------------------------------------
 
 
-def test_nothing_is_dropped_when_it_already_fits():
-    replies = [_reply("U0AAA", "old", [("F1", 10)]), _reply("U0AAA", "new")]
-
-    assert _compact(replies, ["F1"], MAX_PAYLOAD_BYTES) == (["old", "new"], ["F1"])
-
-
-def test_the_bots_replies_go_with_what_they_answered():
-    replies = [
-        _reply("U0AAA", "x" * 1_000),
-        _reply("UBOT", "answer"),
-        _reply("U0AAA", "new"),
-    ]
-
-    assert _compact(replies, [], 1_000) == (["new"], [])
-
-
-def test_the_last_attachment_goes_before_any_message():
-    replies = [
-        _reply("U0AAA", "old", [("F1", 3_000_000), ("F2", 3_000_000)]),
-        _reply("U0AAA", "new"),
-    ]
-
-    # Room for one of the two files, and both texts. The one attached first
-    # is the one kept.
-    budget = _file_bytes(3_000_000) + 1_000
-
-    assert _compact(replies, ["F1", "F2"], budget) == (["old", "new"], ["F1"])
+def test_a_rewrite_is_applied_before_what_fits_is_told():
+    long, short = "a" * 100, "b"
+    for texts in product((long, short), repeat=3):
+        replies = [_reply("U0AAA", text) for text in texts]
+        rewritten = [_reply("U0AAA", text.replace(long, short)) for text in texts]
+        for budget in range(60, 700, 20):
+            kept = [
+                compact_to_payload_budget(
+                    given,
+                    [],
+                    bot_user_id="UBOT",
+                    display_names={},
+                    file_overhead_bytes=OVERHEAD,
+                    rewrite=rewrite,
+                    max_payload_bytes=budget,
+                )[0]
+                for given, rewrite in (
+                    (replies, lambda text: text.replace(long, short)),
+                    (rewritten, None),
+                )
+            ]
+            assert len(kept[0]) == len(kept[1]), (texts, budget)
 
 
-def test_a_message_goes_only_once_its_own_attachments_are_gone():
-    replies = [
-        _reply("U0AAA", "old", [("F1", 3_000_000)]),
-        _reply("U0AAA", "mid", [("F2", 3_000_000)]),
-        _reply("U0AAA", "new"),
-    ]
-
-    # Room for one file and two texts: the oldest message gives up its file,
-    # and then, still one text too many, gives up itself.
-    budget = (
-        _file_bytes(3_000_000)
-        + reply_payload_bytes(replies[1], bot_user_id="UBOT", display_names={})
-        + reply_payload_bytes(replies[2], bot_user_id="UBOT", display_names={})
-    )
-
-    assert _compact(replies, ["F1", "F2"], budget) == (["mid", "new"], ["F2"])
+def test_without_a_budget_given_thirty_million_bytes_fit_and_no_more():
+    assert MAX_PAYLOAD_BYTES == 30_000_000
+    texts = sum(_cost(_reply("U0AAA", text)) for text in ("old", "new"))
+    room = MAX_PAYLOAD_BYTES - texts - OVERHEAD
+    largest = room // 4 * 3
+    for size, fits in ((largest, True), (largest + 1, False)):
+        replies = [_reply("U0AAA", "old", [("F1", size)]), _reply("U0AAA", "new")]
+        assert compact_to_payload_budget(
+            replies,
+            [_selection("F1")],
+            bot_user_id="UBOT",
+            display_names={},
+            file_overhead_bytes=OVERHEAD,
+        ) == (replies, [_selection("F1")] if fits else [])
 
 
-def test_an_older_message_is_emptied_before_a_newer_one_is_touched():
-    replies = [
-        _reply("U0AAA", "old", [("F1", 3_000_000)]),
-        _reply("U0AAA", "new", [("F2", 3_000_000)]),
-    ]
-
-    # Only the text fits, so both files go — the older one first.
-    budget = 1_000
-
-    kept_texts, kept_files = _compact(replies, ["F1", "F2"], budget)
-
-    assert kept_files == []
-    assert kept_texts == ["new"]
-
-
-def test_the_last_reply_survives_even_when_it_does_not_fit():
-    replies = [_reply("U0AAA", "the question", [("F1", 3_000_000)])]
-
-    kept_texts, kept_files = _compact(replies, ["F1"], 1)
-
-    assert kept_texts == ["the question"]
-    assert kept_files == []
-
-
-def test_both_files_of_the_oldest_message_go_before_the_message_does():
-    replies = [
-        _reply("U0AAA", "old", [("F1", 10), ("F2", 10)]),
-        _reply("U0AAA", "new"),
-    ]
-
-    # Only the newest text fits, so both of the older message's files go
-    # first, and the message itself follows.
-    budget = reply_payload_bytes(replies[1], bot_user_id="UBOT", display_names={})
-
-    assert _compact(replies, ["F1", "F2"], budget) == (["new"], [])
-
-
-def test_a_reply_whose_files_key_is_not_a_list_has_nothing_to_give_up():
-    replies = [
-        {"user": "U0AAA", "text": "old", "files": "nonsense"},
-        _reply("U0AAA", "new"),
-    ]
-
-    # With no attachment to drop, the reply itself is what goes.
-    budget = reply_payload_bytes(replies[1], bot_user_id="UBOT", display_names={})
-
-    assert _compact(replies, [], budget) == (["new"], [])
-
-
-def test_malformed_file_entries_do_not_break_the_walk():
-    replies = [
-        {"user": "U0AAA", "text": "old", "files": ["nope", {"size": 5}, {"id": "F1"}]},
-        _reply("U0AAA", "new"),
-    ]
-
-    budget = reply_payload_bytes(replies[1], bot_user_id="UBOT", display_names={})
-
-    assert _compact(replies, ["F1"], budget) == (["new"], [])
+def test_file_entries_that_name_no_file_count_for_nothing():
+    file = {"id": "F1", "size": 3_000}
+    malformed: list[object] = ["nonsense", None, ["nope"], [{"size": 5}, 3]]
+    for odd, budget in product(malformed, (1, 200, 300, 2_500, 4_400, 9_000)):
+        for with_file in (False, True) if isinstance(odd, list) else (False,):
+            shown = [file] if with_file else []
+            selections = [_selection("F1")] if with_file else []
+            kept = [
+                compact_to_payload_budget(
+                    [
+                        {"user": "U0AAA", "text": "old", "files": files},
+                        _reply("U0AAA", "new"),
+                    ],
+                    selections,
+                    bot_user_id="UBOT",
+                    display_names={},
+                    file_overhead_bytes=OVERHEAD,
+                    max_payload_bytes=budget,
+                )
+                for files in ([*odd, *shown] if isinstance(odd, list) else odd, shown)
+            ]
+            assert [r["text"] for r in kept[0][0]] == [r["text"] for r in kept[1][0]]
+            assert kept[0][1] == kept[1][1]
 
 
 def test_the_thread_that_survives_fits_and_is_cut_only_from_the_oldest_end():

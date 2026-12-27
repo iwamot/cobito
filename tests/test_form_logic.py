@@ -3,13 +3,13 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 from itertools import permutations, product
-
-import pytest
+from zoneinfo import ZoneInfo
 
 from cobito import (
     MAX_FORM_CHOICES,
     Form,
     FormButton,
+    FormValue,
     build_form_blocks,
     describe_answer,
     parse_form,
@@ -18,6 +18,7 @@ from cobito import (
     show_form_problems,
 )
 
+ABSENT = object()
 FORM_ID = "q1"
 BUTTONS = (
     FormButton(action_id="send", label="Send", value="accept", style="primary"),
@@ -48,11 +49,6 @@ def _element(form: Form, index: int = 0) -> dict:
     return _blocks(form)[index]["element"]
 
 
-def _option_value(element: dict, label: str) -> dict:
-    """The option a person picks by its label, as Slack sends it back."""
-    return next(o for o in element["options"] if o["text"]["text"] == label)
-
-
 def _state(*elements: dict) -> dict:
     """A press's state, one element per field, shaped as Slack sends it."""
     return {
@@ -63,283 +59,286 @@ def _state(*elements: dict) -> dict:
     }
 
 
-# Empty inputs, as Slack sends a field nobody touched.
-EMPTY = {
-    "text": {"type": "plain_text_input", "value": None},
-    "radio": {"type": "radio_buttons", "selected_option": None},
-    "select": {"type": "static_select", "selected_option": None},
-    "multi": {"type": "multi_static_select", "selected_options": []},
-    "date": {"type": "datepicker", "selected_date": None},
-    "date_time": {"type": "datetimepicker", "selected_date_time": None},
-}
-
-
-@pytest.mark.parametrize(
-    ("schema", "reason"),
-    [
-        (None, "the answer it asks for is not an object of fields"),
-        ({"type": "array"}, "the answer it asks for is not an object of fields"),
-        ({"type": "object"}, "it asks for no fields"),
-        ({"type": "object", "properties": {}}, "it asks for no fields"),
-        (
-            {
-                "type": "object",
-                "properties": {"f": {"type": "string"}},
-                "required": "f",
-            },
-            "its required fields are not a list",
-        ),
-        (_schema("string"), "field 'f': it is not a schema"),
-        (_schema({"type": "object"}), "field 'f': its type 'object' cannot be asked"),
-        (_schema({}), "field 'f': its type None cannot be asked"),
-        (
-            _schema({"type": "string", "enum": []}),
-            "field 'f': it has no options",
-        ),
-        (
-            _schema({"type": "string", "enum": [1, 2]}),
-            "field 'f': its options are not a list of strings",
-        ),
-        (
-            _schema({"type": "string", "oneOf": "a"}),
-            "field 'f': its options are not a list",
-        ),
-        (
-            _schema({"type": "string", "oneOf": [{"const": 1, "title": "One"}]}),
-            "field 'f': an option has no string value",
-        ),
-        (
-            _schema({"type": "string", "enum": [str(i) for i in range(101)]}),
-            "field 'f': it has 101 options, over the 100 Slack can show",
-        ),
-        (_schema({"type": "array"}), "field 'f': its items are not a schema"),
-        (
-            _schema({"type": "array", "items": {"type": "string"}}),
-            "field 'f': its items are not a list of options",
-        ),
-        (
-            _schema(
-                {
-                    "type": "array",
-                    "items": {"anyOf": [{"const": str(i)} for i in range(101)]},
-                }
-            ),
-            "field 'f': it has 101 options, over the 100 Slack can show",
-        ),
-    ],
-)
-def test_a_schema_that_cannot_be_shown_whole_is_refused_with_why(schema, reason):
-    assert parse_form(schema) == reason
-
-
-def test_a_select_holds_up_to_the_slack_limit():
-    values = [str(i) for i in range(MAX_FORM_CHOICES)]
-    form = _form(_schema({"type": "string", "enum": values}))
-    assert len(_element(form)["options"]) == MAX_FORM_CHOICES
-
-
-def test_one_bad_field_refuses_the_whole_form():
-    schema = {
-        "type": "object",
-        "properties": {"ok": {"type": "string"}, "bad": {"type": "object"}},
-    }
-    assert parse_form(schema) == "field 'bad': its type 'object' cannot be asked"
-
-
-def test_each_field_kind_gets_its_widget():
-    schema = {
-        "type": "object",
-        "properties": {
-            "flag": {"type": "boolean"},
-            "one": {"type": "string", "enum": ["a", "b"]},
-            "many": {"type": "array", "items": {"enum": ["a", "b"]}},
-            "day": {"type": "string", "format": "date"},
-            "at": {"type": "string", "format": "date-time"},
-            "text": {"type": "string"},
-            "email": {"type": "string", "format": "email"},
-            "count": {"type": "integer"},
-            "ratio": {"type": "number"},
-        },
-    }
-    blocks = _blocks(_form(schema))
-    assert [b["type"] for b in blocks] == ["input"] * 9 + ["actions"]
-    assert [b["element"]["type"] for b in blocks[:-1]] == [
-        "radio_buttons",
-        "static_select",
-        "multi_static_select",
-        "datepicker",
-        "datetimepicker",
-        "plain_text_input",
-        "plain_text_input",
-        "plain_text_input",
-        "plain_text_input",
-    ]
-    assert all(b["element"]["action_id"] == "value" for b in blocks[:-1])
-    assert [b["block_id"] for b in blocks] == [f"q1.{i}" for i in range(9)] + [
-        "q1.actions"
-    ]
-
-
-def test_buttons_sit_under_the_form():
-    actions = _blocks(_form(_schema({"type": "string"})))[-1]
-    assert actions["elements"] == [
-        {
-            "type": "button",
-            "action_id": "send",
-            "text": {"type": "plain_text", "text": "Send"},
-            "value": "accept",
-            "style": "primary",
-        },
-        {
-            "type": "button",
-            "action_id": "decline",
-            "text": {"type": "plain_text", "text": "Decline"},
-            "value": "decline",
-        },
-    ]
-
-
-@pytest.mark.parametrize(
-    ("field", "required", "label"),
-    [
-        ({"type": "string"}, False, "f"),
-        ({"type": "string"}, True, "f (required)"),
-        ({"type": "string", "title": "Name"}, True, "Name (required)"),
-        ({"type": "string", "title": ""}, False, "f"),
-        ({"type": "string", "title": 3}, False, "f"),
-    ],
-)
-def test_the_label_names_the_field_and_marks_it_required(field, required, label):
-    block = _blocks(_form(_schema(field, required=required)))[0]
-    assert block["label"] == {"type": "plain_text", "text": label}
-
-
-@pytest.mark.parametrize(
-    ("field", "hint"),
-    [
-        ({"type": "string"}, None),
-        ({"type": "boolean", "description": "Tell me."}, "Tell me."),
-        ({"type": "string", "description": 3}, None),
-        ({"type": "string", "minLength": 2}, "Use at least 2 characters."),
-        ({"type": "string", "maxLength": 1}, "Use up to 1 character."),
-        ({"type": "string", "minLength": 2, "maxLength": 2}, "Use 2 characters."),
-        (
-            {"type": "string", "minLength": 1, "maxLength": 5, "description": "Name."},
-            "Name. Use 1 to 5 characters.",
-        ),
-        (
-            {"type": "array", "items": {"enum": ["a", "b", "c"]}, "minItems": 1},
-            "Choose at least 1 option.",
-        ),
-        (
-            {"type": "array", "items": {"enum": ["a", "b", "c"]}, "maxItems": 2},
-            "Choose up to 2 options.",
-        ),
-        ({"type": "array", "items": {"enum": ["a", "b"]}}, None),
-        ({"type": "integer"}, "A whole number."),
-        ({"type": "number"}, "A number."),
-        (
-            {"type": "integer", "minimum": 1, "maximum": 10},
-            "A whole number from 1 to 10.",
-        ),
-        ({"type": "number", "minimum": 0.5}, "A number of at least 0.5."),
-        ({"type": "number", "maximum": 2.0}, "A number of at most 2."),
-        ({"type": "number", "minimum": True}, "A number."),
-    ],
-)
-def test_the_hint_says_what_the_field_accepts(field, hint):
-    block = _blocks(_form(_schema(field)))[0]
-    assert block.get("hint") == (
-        None if hint is None else {"type": "plain_text", "text": hint}
-    )
-
-
-def test_long_text_is_clipped_to_slack_limits():
-    field = {
-        "type": "string",
-        "title": "t" * 2100,
-        "description": "d" * 2100,
-        "enum": ["v"],
-        "enumNames": ["o" * 80],
-    }
-    block = _blocks(_form(_schema(field)))[0]
-    label = block["label"]["text"]
-    assert len(label) == 2000
-    assert label.endswith("…")
-    assert len(block["hint"]["text"]) == 2000
-    assert len(block["element"]["options"][0]["text"]["text"]) == 75
-
-
-@pytest.mark.parametrize(
-    ("field", "labels"),
-    [
-        ({"type": "string", "enum": ["a", "b"]}, ["a", "b"]),
-        (
-            {"type": "string", "enum": ["a", "b"], "enumNames": ["A", "B"]},
-            ["A", "B"],
-        ),
-        # enumNames that do not line up with enum are not used.
-        ({"type": "string", "enum": ["a", "b"], "enumNames": ["A"]}, ["a", "b"]),
-        ({"type": "string", "enum": ["a", "b"], "enumNames": ["A", ""]}, ["a", "b"]),
-        ({"type": "string", "enum": ["a"], "enumNames": "A"}, ["a"]),
-        (
-            {"type": "string", "oneOf": [{"const": "a", "title": "A"}, {"const": "b"}]},
-            ["A", "b"],
-        ),
-        (
-            {"type": "array", "items": {"anyOf": [{"const": "a", "title": "A"}]}},
-            ["A"],
-        ),
-        ({"type": "array", "items": {"enum": ["a", "b"]}}, ["a", "b"]),
-    ],
-)
-def test_options_show_their_titles(field, labels):
-    options = _element(_form(_schema(field)))["options"]
-    assert [o["text"]["text"] for o in options] == labels
-
-
-@pytest.mark.parametrize(
-    ("field", "limits"),
-    [
-        ({"type": "string"}, {}),
-        (
-            {"type": "string", "minLength": 2, "maxLength": 5},
-            {"min_length": 2, "max_length": 5},
-        ),
-        # Out of what Slack accepts: left to the check at send.
-        ({"type": "string", "maxLength": 0}, {}),
-        ({"type": "string", "maxLength": 3001}, {}),
-        ({"type": "string", "minLength": 3001}, {}),
-        ({"type": "string", "minLength": True, "maxLength": 2.5}, {}),
-        (
-            {"type": "array", "items": {"enum": ["a", "b"]}, "maxItems": 1},
-            {"max_selected_items": 1},
-        ),
-        ({"type": "array", "items": {"enum": ["a", "b"]}, "maxItems": 0}, {}),
-        ({"type": "array", "items": {"enum": ["a", "b"]}, "minItems": 1}, {}),
-    ],
-)
-def test_slack_enforces_the_limits_it_can(field, limits):
-    element = _element(_form(_schema(field)))
-    keys = ("min_length", "max_length", "max_selected_items")
-    assert {k: element[k] for k in keys if k in element} == limits
-
-
-def _pick(element: dict, *labels: str) -> dict:
-    """What Slack sends for a select after a person picks these labels."""
-    picked = [_option_value(element, label) for label in labels]
-    if element["type"] == "multi_static_select":
-        return {"type": element["type"], "selected_options": picked}
-    return {"type": element["type"], "selected_option": picked[0]}
-
-
-def _typed(text: str) -> dict:
+def _typed(text: str | None) -> dict:
     return {"type": "plain_text_input", "value": text}
 
 
-# --- a form sent as it was shown reads back its defaults -------------------------
+# --- schemas that cannot be asked ------------------------------------------------
 
-ABSENT = object()
+UNASKABLE: list[tuple[object, str]] = [
+    ("string", "it is not a schema"),
+    (None, "it is not a schema"),
+    ({"type": "object"}, "its type 'object' cannot be asked"),
+    ({}, "its type None cannot be asked"),
+    ({"type": "string", "enum": []}, "it has no options"),
+    ({"type": "string", "oneOf": []}, "it has no options"),
+    ({"type": "string", "enum": "ab"}, "its options are not a list of strings"),
+    ({"type": "string", "enum": ["a", 2]}, "its options are not a list of strings"),
+    ({"type": "string", "oneOf": "a"}, "its options are not a list"),
+    ({"type": "string", "oneOf": ["a"]}, "an option has no string value"),
+    (
+        {"type": "string", "oneOf": [{"const": "a"}, {"const": 1, "title": "One"}]},
+        "an option has no string value",
+    ),
+    ({"type": "array"}, "its items are not a schema"),
+    (
+        {"type": "array", "items": {"type": "string"}},
+        "its items are not a list of options",
+    ),
+    ({"type": "array", "items": {"enum": []}}, "it has no options"),
+]
+
+
+def test_one_field_that_cannot_be_asked_refuses_the_whole_form_saying_why():
+    good = {"type": "string"}
+    for (bad, reason), before, after in product(UNASKABLE, range(3), range(3)):
+        properties = {
+            **{f"before{n}": good for n in range(before)},
+            "bad": bad,
+            **{f"after{n}": good for n in range(after)},
+        }
+
+        assert parse_form({"type": "object", "properties": properties}) == (
+            f"field 'bad': {reason}"
+        )
+
+
+def test_a_schema_that_is_no_object_of_fields_is_refused():
+    not_an_object = "the answer it asks for is not an object of fields"
+    for schema in (
+        None,
+        "object",
+        [],
+        {},
+        {"type": "array"},
+        {"properties": {"f": {}}},
+    ):
+        assert parse_form(schema) == not_an_object
+    for properties in ({}, {"properties": {}}, {"properties": None}):
+        assert parse_form({"type": "object", **properties}) == "it asks for no fields"
+    for required in ("f", {"f": True}, 1):
+        schema = {**_schema({"type": "string"}), "required": required}
+        assert parse_form(schema) == "its required fields are not a list"
+
+
+def test_options_are_shown_all_or_refused_past_what_slack_holds():
+    assert MAX_FORM_CHOICES == 100
+    for count in (1, 2, 99, 100, 101, 250):
+        values = [f"v{n}" for n in range(count)]
+        constants = [{"const": value} for value in values]
+        for field in (
+            {"type": "string", "enum": values},
+            {"type": "string", "oneOf": constants},
+            {"type": "array", "items": {"enum": values}},
+            {"type": "array", "items": {"anyOf": constants}},
+        ):
+            if count <= 100:
+                options = _element(_form(_schema(field)))["options"]
+                assert [o["text"]["text"] for o in options] == values
+            else:
+                assert parse_form(_schema(field)) == (
+                    f"field 'f': it has {count} options, over the 100 Slack can show"
+                )
+
+
+# --- how a form is shown -----------------------------------------------------------
+
+WIDGETS: list[tuple[dict, str]] = [
+    ({"type": "boolean"}, "radio_buttons"),
+    ({"type": "string", "enum": ["a", "b"]}, "static_select"),
+    ({"type": "array", "items": {"enum": ["a", "b"]}}, "multi_static_select"),
+    ({"type": "string", "format": "date"}, "datepicker"),
+    ({"type": "string", "format": "date-time"}, "datetimepicker"),
+    ({"type": "string"}, "plain_text_input"),
+    ({"type": "string", "format": "email"}, "plain_text_input"),
+    ({"type": "integer"}, "plain_text_input"),
+    ({"type": "number"}, "plain_text_input"),
+]
+
+
+def test_a_form_is_an_input_per_field_in_order_with_its_buttons_under_them():
+    for count in range(1, 4):
+        for fields in product(WIDGETS, repeat=count):
+            properties = {f"f{n}": spec for n, (spec, _) in enumerate(fields)}
+            form = _form({"type": "object", "properties": properties})
+            for buttons in ((), BUTTONS[:1], BUTTONS):
+                blocks = build_form_blocks(
+                    form, form_id=FORM_ID, field_action_id="value", buttons=buttons
+                )
+
+                inputs = blocks[:count]
+                assert [b["type"] for b in inputs] == ["input"] * count
+                assert [b["element"]["type"] for b in inputs] == [w for _, w in fields]
+                assert [b["label"]["text"] for b in inputs] == list(properties)
+                assert {b["element"]["action_id"] for b in inputs} == {"value"}
+                assert [b["block_id"] for b in blocks] == [
+                    *(f"{FORM_ID}.{n}" for n in range(count)),
+                    *([f"{FORM_ID}.actions"] if buttons else []),
+                ]
+                shown = [
+                    FormButton(
+                        action_id=element["action_id"],
+                        label=element["text"]["text"],
+                        value=element["value"],
+                        style=element.get("style"),
+                    )
+                    for block in blocks[count:]
+                    for element in block["elements"]
+                ]
+                assert shown == list(buttons)
+
+
+def _clipped(text: str, limit: int) -> bool:
+    return len(text) == limit and text.endswith("…")
+
+
+def test_the_label_is_the_title_or_name_marked_when_required():
+    for title, required in product(
+        (ABSENT, "", 3, "Name", "t" * 1989, "t" * 1990, "t" * 2000, "t" * 2001),
+        (False, True),
+    ):
+        spec = {"type": "string"} | ({} if title is ABSENT else {"title": title})
+        block = _blocks(_form(_schema(spec, required=required)))[0]
+
+        named = title if isinstance(title, str) and title else "f"
+        whole = f"{named} (required)" if required else named
+        label = block["label"]["text"]
+        if len(whole) <= 2000:
+            assert label == whole
+        else:
+            assert _clipped(label, 2000)
+            assert whole.startswith(label[:-1])
+
+
+# What a range of counts is said as, for the ways it can be bounded.
+RANGES: list[tuple[int | None, int | None, str | None]] = [
+    (None, None, None),
+    (0, None, "at least 0 {}s"),
+    (1, None, "at least 1 {}"),
+    (2, None, "at least 2 {}s"),
+    (None, 0, "up to 0 {}s"),
+    (None, 1, "up to 1 {}"),
+    (None, 3, "up to 3 {}s"),
+    (1, 1, "1 {}"),
+    (2, 2, "2 {}s"),
+    (0, 1, "0 to 1 {}"),
+    (2, 3, "2 to 3 {}s"),
+]
+# And a range of numbers.
+NUMBERS: list[tuple[object, object, str]] = [
+    (ABSENT, ABSENT, ""),
+    (True, "9", ""),
+    (0.5, ABSENT, " of at least 0.5"),
+    (0, ABSENT, " of at least 0"),
+    (ABSENT, 2.0, " of at most 2"),
+    (1, 10, " from 1 to 10"),
+    (-1.5, 1, " from -1.5 to 1"),
+]
+OPTIONS = {"type": "array", "items": {"enum": ["a", "b", "c", "d"]}}
+
+
+def _bounded(spec: dict, low_key: str, low: object, high_key: str, high: object):
+    bounds = {low_key: low, high_key: high}
+    return {**spec, **{k: v for k, v in bounds.items() if v not in (None, ABSENT)}}
+
+
+def _ruled() -> list[tuple[dict, str | None]]:
+    """Fields with each kind of limit, and what is said of the limit."""
+    fields: list[tuple[dict, str | None]] = [
+        (spec, None) for spec, widget in WIDGETS if widget != "plain_text_input"
+    ]
+    for low, high, words in RANGES:
+        text = _bounded({"type": "string"}, "minLength", low, "maxLength", high)
+        picks = _bounded(OPTIONS, "minItems", low, "maxItems", high)
+        fields += [
+            (text, words and f"Use {words.format('character')}."),
+            (picks, words and f"Choose {words.format('option')}."),
+        ]
+    for low, high, words in NUMBERS:
+        for kind, noun in (("integer", "A whole number"), ("number", "A number")):
+            field = _bounded({"type": kind}, "minimum", low, "maximum", high)
+            fields.append((field, f"{noun}{words}."))
+    return fields
+
+
+def test_the_hint_is_the_description_then_what_the_field_accepts():
+    for (spec, rule), description in product(
+        _ruled(), (ABSENT, "", 3, "Tell me.", "d" * 2100)
+    ):
+        field = spec | ({} if description is ABSENT else {"description": description})
+        hint = _blocks(_form(_schema(field)))[0].get("hint")
+
+        said = description if isinstance(description, str) else ""
+        whole = " ".join(part for part in (said, rule) if part)
+        if not whole:
+            assert hint is None
+        elif len(whole) <= 2000:
+            assert hint == {"type": "plain_text", "text": whole}, field
+        else:
+            assert hint is not None
+            assert _clipped(hint["text"], 2000)
+
+
+def test_options_show_their_titles_or_else_their_values():
+    titles = (ABSENT, "", 3, "A", "o" * 75, "o" * 76)
+    for pair in product(titles, repeat=2):
+        options = [
+            {"const": value} | ({} if title is ABSENT else {"title": title})
+            for value, title in zip("ab", pair, strict=True)
+        ]
+        usable = [isinstance(title, str) and title != "" for title in pair]
+        each = [t if u else v for t, u, v in zip(pair, usable, "ab", strict=True)]
+        # The older names beside `enum` are used only when all of them can be.
+        together = list(pair) if all(usable) else ["a", "b"]
+        for field, expected in (
+            ({"type": "string", "oneOf": options}, each),
+            ({"type": "array", "items": {"anyOf": options}}, each),
+            (
+                {
+                    "type": "string",
+                    "enum": ["a", "b"],
+                    "enumNames": [None if t is ABSENT else t for t in pair],
+                },
+                together,
+            ),
+            ({"type": "string", "enum": ["a", "b"], "enumNames": ["A"]}, ["a", "b"]),
+            ({"type": "string", "enum": ["a", "b"], "enumNames": "AB"}, ["a", "b"]),
+        ):
+            shown = _element(_form(_schema(field)))["options"]
+            for option, label in zip(shown, expected, strict=True):
+                text = option["text"]["text"]
+                if len(str(label)) <= 75:
+                    assert text == label
+                else:
+                    assert _clipped(text, 75)
+
+
+def test_slack_is_given_the_limits_it_can_enforce():
+    counts = (None, True, 2.5, 0, 1, 2, 3000, 3001)
+    for low, high in product(counts, repeat=2):
+        text = _element(
+            _form(
+                _schema(
+                    _bounded({"type": "string"}, "minLength", low, "maxLength", high)
+                )
+            )
+        )
+        picks = _element(
+            _form(_schema(_bounded(OPTIONS, "minItems", low, "maxItems", high)))
+        )
+        whole = [n if type(n) is int else None for n in (low, high)]
+        # Slack takes lengths of 0 to 3000 at least and 1 to 3000 at most, and
+        # one option at most or more; the rest is checked when it is sent.
+        assert text.get("min_length") == (
+            whole[0] if whole[0] in (0, 1, 2, 3000) else None
+        )
+        assert text.get("max_length") == (
+            whole[1] if whole[1] in (1, 2, 3000) else None
+        )
+        assert picks.get("max_selected_items") == (whole[1] or None)
+
+
+# --- a form sent as it was shown reads back its defaults -------------------------
 
 # Fields of every kind, each with the values it offers (in its order) and
 # the rule a value out of its limits is reported with.
@@ -558,7 +557,7 @@ def test_a_form_sent_as_shown_reads_back_its_default():
     assert count > 1000
 
 
-# --- a press reads what was picked ---------------------------------------------
+# --- a press reads what was picked or typed ----------------------------------------
 
 
 def test_a_press_reads_the_picked_options_in_the_order_they_were_picked():
@@ -566,8 +565,7 @@ def test_a_press_reads_the_picked_options_in_the_order_they_were_picked():
         if values is None:
             continue
         form = _form(_schema(spec))
-        element = _element(form)
-        options = element["options"]
+        options = _element(form)["options"]
         if spec["type"] == "string":
             for option, value in zip(options, values, strict=True):
                 state = _state({"type": "static_select", "selected_option": option})
@@ -588,296 +586,263 @@ def test_a_press_reads_the_picked_options_in_the_order_they_were_picked():
 
 def test_a_press_reads_yes_and_no_as_booleans():
     form = _form(_schema({"type": "boolean"}))
-    for label, value in [("Yes", True), ("No", False)]:
-        state = _state(_pick(_element(form), label))
+    options = _element(form)["options"]
+    assert [o["text"]["text"] for o in options] == ["Yes", "No"]
+    for option, value in zip(options, (True, False), strict=True):
+        state = _state({"type": "radio_buttons", "selected_option": option})
         assert read_form(form, form_id=FORM_ID, state=state) == {"f": value}
 
 
-@pytest.mark.parametrize(
-    ("field", "press", "problem"),
-    [
-        (
-            {"type": "string", "minLength": 3},
-            _typed("aa"),
-            "Use at least 3 characters.",
-        ),
-        ({"type": "string", "maxLength": 1}, _typed("aa"), "Use up to 1 character."),
-        # Past what Slack's own input can enforce.
-        (
-            {"type": "string", "maxLength": 3001},
-            _typed("a" * 3002),
-            "Use up to 3001 characters.",
-        ),
-        ({"type": "integer"}, _typed("2.5"), "A whole number."),
-        ({"type": "integer"}, _typed("aa"), "A whole number."),
-        ({"type": "number"}, _typed("aa"), "A number."),
-        ({"type": "number"}, _typed("nan"), "A number."),
-        ({"type": "number"}, _typed("inf"), "A number."),
-        (
-            {"type": "number", "minimum": 1, "maximum": 10},
-            _typed("0"),
-            "A number from 1 to 10.",
-        ),
-        (
-            {"type": "number", "minimum": 1, "maximum": 10},
-            _typed("10.5"),
-            "A number from 1 to 10.",
-        ),
-        (
-            {"type": "integer", "minimum": 0},
-            _typed("-1"),
-            "A whole number of at least 0.",
-        ),
-    ],
-)
-def test_a_value_outside_the_schema_is_a_problem(field, press, problem):
-    form = _form(_schema({"title": "Count", **field}))
-    assert read_form(form, form_id=FORM_ID, state=_state(press)) == [
-        f"Count: {problem}"
-    ]
+# What can be typed for a number, and the number it is.
+TYPED: dict[str, float | None] = {
+    "0": 0,
+    "-1": -1,
+    "7": 7,
+    " 10 ": 10,
+    "10.5": 10.5,
+    "2.5": 2.5,
+    "1e2": 100.0,
+    "aa": None,
+    "1,000": None,
+    "nan": None,
+    "inf": None,
+    "-inf": None,
+}
 
 
-@pytest.mark.parametrize(
-    ("picks", "problem"),
-    [
-        (("a",), "Choose 2 to 3 options."),
-        (("a", "b", "c", "d"), "Choose 2 to 3 options."),
-    ],
-)
-def test_a_count_of_options_outside_the_schema_is_a_problem(picks, problem):
-    field = {
-        "type": "array",
-        "title": "Labels",
-        "items": {"enum": ["a", "b", "c", "d"]},
-        "minItems": 2,
-        "maxItems": 3,
-    }
-    form = _form(_schema(field))
-    state = _state(_pick(_element(form), *picks))
-    assert read_form(form, form_id=FORM_ID, state=state) == [f"Labels: {problem}"]
+def test_a_typed_value_is_read_or_told_what_the_field_accepts():
+    for spec, rule in _ruled():
+        form = _form(_schema({"title": "Count", **spec}))
+        if _element(form)["type"] != "plain_text_input":
+            continue
+        if spec["type"] == "string":
+            for length in (1, 2, 3, 4):
+                text = "あ" * length
+                read = read_form(form, form_id=FORM_ID, state=_state(_typed(text)))
+                fits = _fits(spec, text)
+                assert read == ({"f": text} if fits else [f"Count: {rule}"]), spec
+            continue
+        limits = {
+            k: v for k, v in spec.items() if type(v) in (int, float) or k == "type"
+        }
+        for text, number in TYPED.items():
+            read = read_form(form, form_id=FORM_ID, state=_state(_typed(text)))
+            whole = "." not in text and "e" not in text
+            fits = (
+                number is not None
+                and (spec["type"] == "number" or whole)
+                and _fits(limits, number)
+            )
+            assert read == ({"f": number} if fits else [f"Count: {rule}"]), (spec, text)
 
 
-@pytest.mark.parametrize(
-    ("field", "empty"),
-    [
-        ({"type": "boolean"}, EMPTY["radio"]),
-        ({"type": "string", "enum": ["a"]}, EMPTY["select"]),
-        ({"type": "array", "items": {"enum": ["a"]}, "minItems": 1}, EMPTY["multi"]),
-        ({"type": "string", "format": "date"}, EMPTY["date"]),
-        ({"type": "string", "format": "date-time"}, EMPTY["date_time"]),
-        ({"type": "string", "minLength": 1}, EMPTY["text"]),
-        ({"type": "string"}, {"type": "plain_text_input", "value": ""}),
-        ({"type": "integer"}, EMPTY["text"]),
-    ],
-)
-def test_an_empty_field_is_left_out_or_required(field, empty):
-    for required, read in ((False, {}), (True, ["f: required."])):
-        form = _form(_schema(field, required=required))
-        assert read_form(form, form_id=FORM_ID, state=_state(empty)) == read
+def test_a_text_past_what_slack_can_limit_is_checked_when_sent():
+    form = _form(_schema({"type": "string", "maxLength": 3001}))
+    for length, fits in ((3001, True), (3002, False)):
+        text = "a" * length
+        assert read_form(form, form_id=FORM_ID, state=_state(_typed(text))) == (
+            {"f": text} if fits else ["f: Use up to 3001 characters."]
+        )
 
 
-@pytest.mark.parametrize(
-    "state",
-    [
+# The ways Slack, or a message changed since, sends a field nobody filled.
+EMPTY: dict[str, list[dict]] = {
+    "plain_text_input": [{"value": None}, {"value": ""}],
+    "radio_buttons": [{"selected_option": None}],
+    "static_select": [{"selected_option": None}],
+    "multi_static_select": [{"selected_options": []}],
+    "datepicker": [{"selected_date": None}],
+    "datetimepicker": [{"selected_date_time": None}],
+}
+
+
+def test_a_field_nobody_filled_is_left_out_or_required():
+    absent: list[object] = [
         None,
         {},
         {"values": None},
         {"values": {}},
         {"values": {"q1.0": {}}},
         {"values": {"q1.0": {"value": None}}},
-    ],
-)
-def test_a_press_without_the_fields_reads_them_as_empty(state):
-    form = _form(_schema({"type": "string"}, required=True))
-    assert read_form(form, form_id=FORM_ID, state=state) == ["f: required."]
-
-
-def test_every_problem_is_reported_at_once_and_fields_are_matched_by_place():
-    schema = {
-        "type": "object",
-        "properties": {
-            "name": {"type": "string", "title": "Name"},
-            "count": {"type": "integer", "title": "Count"},
-            "ok": {"type": "boolean", "title": "OK"},
-        },
-        "required": ["name", "ok"],
-    }
-    form = _form(schema)
-    state = _state(EMPTY["text"], _typed("x"), EMPTY["radio"])
-    assert read_form(form, form_id=FORM_ID, state=state) == [
-        "Name: required.",
-        "Count: A whole number.",
-        "OK: required.",
+        # Another form's field in the same message.
+        {"values": {"q2.0": {"value": _typed("x")}}},
     ]
-    # Another form's fields in the same message are not read as this one's.
-    other = _state(_typed("x"), _typed("1"), _pick(_element(form, 2), "Yes"))
-    other = {"values": {k.replace("q1.", "q2."): v for k, v in other["values"].items()}}
-    assert read_form(form, form_id=FORM_ID, state=other) == [
-        "Name: required.",
-        "OK: required.",
+    for (spec, _), required in product(_ruled(), (False, True)):
+        form = _form(_schema(spec, required=required))
+        widget = _element(form)["type"]
+        states = [_state({"type": widget, **empty}) for empty in EMPTY[widget]]
+        for state in [*states, *absent]:
+            assert read_form(form, form_id=FORM_ID, state=state) == (
+                ["f: required."] if required else {}
+            ), (spec, state)
+
+
+def test_every_problem_is_told_at_once_or_else_every_answer_read():
+    typed = {"": None, "x": "A whole number.", "7": 7}
+    for texts in product(typed, repeat=3):
+        for required in product((False, True), repeat=3):
+            names = ("a", "b", "c")
+            form = _form(
+                {
+                    "type": "object",
+                    "properties": {
+                        name: {"type": "integer", "title": name.upper()}
+                        for name in names
+                    },
+                    "required": [n for n, r in zip(names, required, strict=True) if r],
+                }
+            )
+            problems, answer = [], {}
+            for name, text, needed in zip(names, texts, required, strict=True):
+                read = typed[text]
+                if isinstance(read, str):
+                    problems.append(f"{name.upper()}: {read}")
+                elif read is not None:
+                    answer[name] = read
+                elif needed:
+                    problems.append(f"{name.upper()}: required.")
+
+            state = _state(*(_typed(text) for text in texts))
+            assert read_form(form, form_id=FORM_ID, state=state) == (problems or answer)
+
+
+def test_a_date_time_is_the_moment_picked_in_the_pressers_time_zone():
+    # Around both changes of the clocks in New York in 2026, and the epoch.
+    moments = [
+        0,
+        1782907200,
+        1797195600,
+        *(change + n for change in (1772953200, 1793512800) for n in (-3600, 0, 3600)),
     ]
-
-
-def test_describe_answer_shows_labels_in_form_order():
-    schema = {
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean", "title": "OK"},
-            "skipped": {"type": "string", "title": "Skipped"},
-            "one": {
-                "type": "string",
-                "title": "One",
-                "oneOf": [{"const": "h", "title": "High"}],
-            },
-            "many": {
-                "type": "array",
-                "title": "Many",
-                "items": {
-                    "anyOf": [
-                        {"const": "a", "title": "A"},
-                        {"const": "b", "title": "B"},
-                    ]
-                },
-            },
-            "text": {"type": "string", "title": "Text"},
-            "count": {"type": "number", "title": "Count"},
-            "no": {"type": "boolean", "title": "No"},
-        },
-    }
-    form = _form(schema)
-    answer = {
-        "no": False,
-        "count": 3.0,
-        "text": "hi",
-        "many": ["b", "a"],
-        "one": "h",
-        "ok": True,
-    }
-    assert describe_answer(form, answer).splitlines() == [
-        "*OK*: Yes",
-        "*One*: High",
-        "*Many*: B, A",
-        "*Text*: hi",
-        "*Count*: 3",
-        "*No*: No",
-    ]
-
-
-def _message(form: Form) -> list[dict]:
-    """A message holding a section, this form, another form, and a footer."""
-    other = build_form_blocks(
-        form, form_id="q2", field_action_id="value", buttons=BUTTONS
-    )
-    section = {
-        "type": "section",
-        "block_id": "head",
-        "text": {"type": "mrkdwn", "text": "asks"},
-    }
-    footer = {"type": "context", "elements": []}
-    return [section, *_blocks(form), *other, footer]
-
-
-def test_an_answered_form_becomes_a_receipt_and_others_stay():
-    form = _form(
-        {
-            "type": "object",
-            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
-        }
-    )
-    blocks = show_form_problems(
-        _message(form), form_id=FORM_ID, problems=["a: required."]
-    )
-    before = deepcopy(blocks)
-    replaced = replace_form_blocks(blocks, form_id=FORM_ID, receipt="*a*: x")
-    assert blocks == before
-    assert [b.get("block_id") for b in replaced] == [
-        "head",
-        "q1.receipt",
-        "q2.0",
-        "q2.1",
-        "q2.actions",
-        None,
-    ]
-    assert replaced[1] == {
-        "type": "context",
-        "block_id": "q1.receipt",
-        "elements": [{"type": "mrkdwn", "text": "*a*: x"}],
-    }
-
-
-def test_problems_show_under_the_buttons_and_replace_earlier_ones():
-    form = _form(_schema({"type": "string"}))
-    blocks = _message(form)
-    before = deepcopy(blocks)
-    once = show_form_problems(blocks, form_id=FORM_ID, problems=["a", "b"])
-    assert blocks == before
-    twice = show_form_problems(once, form_id=FORM_ID, problems=["c"])
-    ids = [b.get("block_id") for b in twice]
-    assert ids == [
-        "head",
-        "q1.0",
-        "q1.actions",
-        "q1.problems",
-        "q2.0",
-        "q2.actions",
-        None,
-    ]
-    assert twice[3]["elements"] == [{"type": "mrkdwn", "text": ":warning: c"}]
-    assert once[3]["elements"] == [
-        {"type": "mrkdwn", "text": ":warning: a\n:warning: b"}
-    ]
-
-
-@pytest.mark.parametrize(
-    ("moment", "time_zone", "answer"),
-    [
-        # The probe's press: 6:00 AM picked by someone in Tokyo.
-        (1797195600, "Asia/Tokyo", "2026-12-14T06:00:00+09:00"),
-        (1797195600, None, "2026-12-13T21:00:00Z"),
-        (1797195600, "UTC", "2026-12-13T21:00:00Z"),
-        # The offset is the one in force at that moment, not today's.
-        (1797195600, "America/New_York", "2026-12-13T16:00:00-05:00"),
-        (1782907200, "America/New_York", "2026-07-01T08:00:00-04:00"),
-    ],
-)
-def test_a_date_time_is_written_in_the_pressers_time_zone(moment, time_zone, answer):
     form = _form(_schema({"type": "string", "format": "date-time"}))
-    state = _state({"type": "datetimepicker", "selected_date_time": moment})
-    read = read_form(form, form_id=FORM_ID, state=state, time_zone=time_zone)
-    assert read == {"f": answer}
-    # Whatever the zone, it is the moment that was picked.
-    assert datetime.fromisoformat(answer).timestamp() == moment
+    for moment, zone in product(
+        moments, (None, "UTC", "Asia/Tokyo", "America/New_York", "Asia/Kolkata")
+    ):
+        state = _state({"type": "datetimepicker", "selected_date_time": moment})
+        read = read_form(form, form_id=FORM_ID, state=state, time_zone=zone)
+
+        assert isinstance(read, dict)
+        written = str(read["f"])
+        assert datetime.fromisoformat(written).timestamp() == moment
+        # The wall clock the presser saw, as time.localtime would show it.
+        local = datetime.fromtimestamp(moment, ZoneInfo(zone or "UTC"))
+        assert written.startswith(local.strftime("%Y-%m-%dT%H:%M:%S"))
+        assert written.endswith("Z") == (zone in (None, "UTC"))
 
 
-def test_forms_can_share_the_callers_buttons():
+# --- once a form is answered -------------------------------------------------------
+
+
+def test_an_answer_is_described_by_its_labels_a_line_a_field_in_form_order():
+    choices = [{"const": "a", "title": "A"}, {"const": "b"}]
+    fields: dict[str, tuple[dict, FormValue, str]] = {
+        "ok": ({"type": "boolean"}, True, "Yes"),
+        "one": ({"type": "string", "oneOf": choices}, "a", "A"),
+        "many": ({"type": "array", "items": {"anyOf": choices}}, ["b", "a"], "b, A"),
+        "text": ({"type": "string"}, "hi", "hi"),
+        "count": ({"type": "number"}, 3.0, "3"),
+        "no": ({"type": "boolean"}, False, "No"),
+    }
     form = _form(
         {
             "type": "object",
-            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "properties": {
+                name: {**spec, "title": f"The {name}"}
+                for name, (spec, _, _) in fields.items()
+            },
         }
     )
-    first = build_form_blocks(form, form_id="q1", field_action_id="value", buttons=())
-    second = build_form_blocks(form, form_id="q2", field_action_id="value", buttons=())
-    shared = {"type": "actions", "block_id": "shared", "elements": []}
-    blocks = [*first, *second, shared]
-    assert [b["block_id"] for b in blocks] == ["q1.0", "q1.1", "q2.0", "q2.1", "shared"]
-    # Each form's problems go under that form.
-    shown = show_form_problems(blocks, form_id="q1", problems=["a"])
-    shown = show_form_problems(shown, form_id="q2", problems=["b"])
-    assert [b["block_id"] for b in shown] == [
-        "q1.0",
-        "q1.1",
-        "q1.problems",
-        "q2.0",
-        "q2.1",
-        "q2.problems",
-        "shared",
-    ]
-    replaced = replace_form_blocks(shown, form_id="q1", receipt="done")
-    assert [b["block_id"] for b in replaced] == [
-        "q1.receipt",
-        "q2.0",
-        "q2.1",
-        "q2.problems",
-        "shared",
-    ]
+    for size in range(len(fields) + 1):
+        for filled in permutations(fields, size):
+            answer = {name: fields[name][1] for name in filled}
+
+            assert describe_answer(form, answer).splitlines() == [
+                f"*The {name}*: {shown}"
+                for name, (_, _, shown) in fields.items()
+                if name in filled
+            ]
+
+
+def _messages():
+    """Messages with one to three forms, each with a number of fields, some
+    with buttons of their own, among other blocks."""
+    head = {"type": "section", "block_id": "head"}
+    foot = {"type": "context", "elements": []}
+    for count in range(1, 4):
+        for sizes in product((1, 2), repeat=count):
+            for buttons in ((), BUTTONS):
+                parts = []
+                for n, size in enumerate(sizes, 1):
+                    properties = {f"f{i}": {"type": "string"} for i in range(size)}
+                    form = _form({"type": "object", "properties": properties})
+                    # An ID that starts as another's does is still its own.
+                    parts.append(
+                        build_form_blocks(
+                            form,
+                            form_id="q" + "1" * n,
+                            field_action_id="value",
+                            buttons=buttons,
+                        )
+                    )
+                yield head, parts, foot
+
+
+def _context(block_id: str, text: str) -> dict:
+    return {
+        "type": "context",
+        "block_id": block_id,
+        "elements": [{"type": "mrkdwn", "text": text}],
+    }
+
+
+def test_problems_show_right_under_their_form_in_place_of_earlier_ones():
+    for head, parts, foot in _messages():
+        blocks = [head, *(block for part in parts for block in part), foot]
+        before = deepcopy(blocks)
+        for n, _ in enumerate(parts):
+            form_id = "q" + "1" * (n + 1)
+            once = show_form_problems(blocks, form_id=form_id, problems=["a", "b"])
+            twice = show_form_problems(once, form_id=form_id, problems=["c"])
+
+            assert blocks == before
+            for shown, text in (
+                (once, ":warning: a\n:warning: b"),
+                (twice, ":warning: c"),
+            ):
+                told = _context(f"{form_id}.problems", text)
+                expected = [
+                    [*part, told] if m == n else part for m, part in enumerate(parts)
+                ]
+                assert shown == [head, *(b for part in expected for b in part), foot]
+
+
+def test_an_answered_form_becomes_a_receipt_and_the_rest_stays():
+    for head, parts, foot in _messages():
+        blocks = [head, *(block for part in parts for block in part), foot]
+        for n, _ in enumerate(parts):
+            form_id = "q" + "1" * (n + 1)
+            told = show_form_problems(blocks, form_id=form_id, problems=["a"])
+            receipt = _context(f"{form_id}.receipt", "*a*: x")
+            expected = [[receipt] if m == n else part for m, part in enumerate(parts)]
+            for shown in (blocks, told):
+                before = deepcopy(shown)
+                replaced = replace_form_blocks(shown, form_id=form_id, receipt="*a*: x")
+
+                assert shown == before
+                assert replaced == [head, *(b for p in expected for b in p), foot]
+
+
+def test_a_receipt_or_problem_too_long_for_slack_is_clipped():
+    form = _form(_schema({"type": "string"}))
+    for length in (2999, 3000, 3001, 9000):
+        text = "x" * length
+        receipt = replace_form_blocks(_blocks(form), form_id=FORM_ID, receipt=text)[0]
+        problems = show_form_problems(_blocks(form), form_id=FORM_ID, problems=[text])[
+            -1
+        ]
+        for block, whole in ((receipt, text), (problems, f":warning: {text}")):
+            shown = block["elements"][0]["text"]
+            if len(whole) <= 3000:
+                assert shown == whole
+            else:
+                assert _clipped(shown, 3000)
