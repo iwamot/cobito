@@ -24,7 +24,7 @@ from cobito import (
     RotatingChatStream,
     report_reply_failure,
 )
-from cobito._stream import _open_streams
+from cobito._stream_service import _open_streams
 from cobito._texts import REPLY_FAILURE_TEXT
 
 logger = logging.getLogger(__name__)

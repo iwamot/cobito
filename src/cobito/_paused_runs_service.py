@@ -14,7 +14,7 @@ import asyncio
 import json
 from uuid import uuid4
 
-from cobito._file_cache import S3Client
+from cobito._file_cache_service import S3Client
 
 # The one prefix the runs are kept under, for permissions and lifecycle
 # rules to name.

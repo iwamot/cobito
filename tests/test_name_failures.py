@@ -16,7 +16,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from test_reply_failures import response, slack_error
 
-from cobito._names import DisplayNames
+from cobito._names_service import DisplayNames
 
 PEOPLE = {"U1": "alice", "U2": "bob", "U3": "carol"}
 

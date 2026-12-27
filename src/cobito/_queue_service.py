@@ -25,8 +25,8 @@ from cobito._queue_logic import (
     ReceiveMessageResponse,
     receive_backoff_seconds,
 )
-from cobito._requests import post_opening
 from cobito._requests_logic import NotARequestError, QueuedRequest, parse_queued_request
+from cobito._requests_service import post_opening
 
 logger = logging.getLogger(__name__)
 

@@ -23,7 +23,7 @@ from test_reply_failures import (
 )
 
 from cobito import RotatingChatStream
-from cobito._stream import _open_streams
+from cobito._stream_service import _open_streams
 
 PARAGRAPH = "word " * 1200 + "\n\n"
 

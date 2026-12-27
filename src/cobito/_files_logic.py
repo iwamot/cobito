@@ -1,6 +1,6 @@
 """Pure logic for deciding which Slack files to fetch, and how to retry.
 
-The actual download is I/O (`cobito._files`); this module only inspects
+The actual download is I/O (`cobito._files_service`); this module only inspects
 Slack file metadata, applies the allowed modalities, and judges a failed
 download's worth of another attempt, so it can be covered by
 fixture-driven tests. Shaping a downloaded file into what the model is sent

@@ -21,7 +21,7 @@ from test_file_failures import (
     FakeS3,
 )
 
-from cobito._file_cache import S3FileCache
+from cobito._file_cache_service import S3FileCache
 from cobito._files_logic import file_key
 
 COPIES = {file_key(TEAM, IMAGE): b"image", file_key(TEAM, DOCUMENT): b"document"}

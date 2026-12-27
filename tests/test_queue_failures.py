@@ -23,11 +23,11 @@ from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
-from cobito import _queue
-from cobito._queue import _answer_and_settle, answer_queued_message, poll_queue
+from cobito import _queue_service
 from cobito._queue_logic import ReceiveMessageResponse
-from cobito._requests import post_opening
+from cobito._queue_service import _answer_and_settle, answer_queued_message, poll_queue
 from cobito._requests_logic import QueuedRequest
+from cobito._requests_service import post_opening
 
 QUEUE_URL = "https://sqs.us-east-1.amazonaws.com/123456789012/requests.fifo"
 CHANNEL = "C0AAA0001"
@@ -142,8 +142,8 @@ async def handed_over[T](
 def at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Nothing waits, so the hidden time is renewed as the loop comes round."""
     monkeypatch.setattr(asyncio, "to_thread", handed_over)
-    monkeypatch.setattr(_queue, "receive_backoff_seconds", lambda _: 0)
-    monkeypatch.setattr(_queue, "RENEW_EVERY_SECONDS", 0)
+    monkeypatch.setattr(_queue_service, "receive_backoff_seconds", lambda _: 0)
+    monkeypatch.setattr(_queue_service, "RENEW_EVERY_SECONDS", 0)
 
 
 @pytest.mark.parametrize("room", [1, 2, 10])

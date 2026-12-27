@@ -161,14 +161,16 @@ def compact_to_payload_budget(
     while over := _modalities_past_slots(
         kept_replies, kept_files, max_slots_by_modality
     ):
-        _drop_oldest_file_in(kept_replies, kept_files, over)
+        kept_files = _without_oldest_file_in(kept_replies, kept_files, over)
     while True:
         total = sum(text_bytes[len(replies) - len(kept_replies) :]) + _attached_bytes(
             kept_replies, kept_files, sizes, file_overhead_bytes
         )
         if total <= max_payload_bytes:
             break
-        if _drop_last_file_of(kept_replies[0], kept_replies[1:], kept_files):
+        fewer = _without_last_file_of(kept_replies[0], kept_replies[1:], kept_files)
+        if len(fewer) < len(kept_files):
+            kept_files = fewer
             continue
         if len(kept_replies) == 1:
             break
@@ -217,14 +219,14 @@ def _modalities_past_slots(
     }
 
 
-def _drop_oldest_file_in(
+def _without_oldest_file_in(
     replies: list[dict], kept_files: list[FileToFetch], modalities: set[Modality]
-) -> None:
+) -> list[FileToFetch]:
     """
-    Drop the oldest message's last kept file of these modalities.
+    Give the files without the oldest message's last kept one of these modalities.
 
     A file that a newer message also carries is passed over, as in
-    `_drop_last_file_of`. The newest message listing such a file has no
+    `_without_last_file_of`. The newest message listing such a file has no
     newer one carrying it, so there is always one to drop.
     """
     modality_of = {selection.file_id: selection.modality for selection in kept_files}
@@ -235,29 +237,30 @@ def _drop_oldest_file_in(
         if modality_of.get(file_id) in modalities
         and not any(file_id in _file_ids_of(newer) for newer in replies[index + 1 :])
     )
-    kept_files[:] = [s for s in kept_files if s.file_id != dropped]
+    return [s for s in kept_files if s.file_id != dropped]
 
 
-def _drop_last_file_of(
+def _without_last_file_of(
     reply: dict, newer_replies: list[dict], kept_files: list[FileToFetch]
-) -> bool:
+) -> list[FileToFetch]:
     """
-    Drop the reply's last still-kept attachment, if it has one of its own.
+    Give the files without the reply's last still-kept one, if it has one of its own.
 
     A file that a newer reply also carries is left alone: the download feeds
     every message listing it, so dropping it here would take it from the
     newer reply too. It leaves this reply's cost when the reply itself goes.
     """
     newer_ids = {file_id for newer in newer_replies for file_id in _file_ids_of(newer)}
-    for file_id in reversed(_file_ids_of(reply)):
-        if file_id in newer_ids:
-            continue
-        matching = [s for s in kept_files if s.file_id == file_id]
-        if matching:
-            for selection in matching:
-                kept_files.remove(selection)
-            return True
-    return False
+    kept_ids = {selection.file_id for selection in kept_files}
+    dropped = next(
+        (
+            file_id
+            for file_id in reversed(_file_ids_of(reply))
+            if file_id in kept_ids and file_id not in newer_ids
+        ),
+        None,
+    )
+    return [s for s in kept_files if s.file_id != dropped]
 
 
 def _file_ids_of(reply: dict) -> list[str]:

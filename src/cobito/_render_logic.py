@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from cobito._tools import Thinking, ToolUse, tool_chunks
+from cobito._tools_logic import Thinking, ToolUse, tool_chunks
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,7 @@ What each reply says, as the model is given it: the reply read as the
 Markdown it shows (the `slack-as-markdown` package's), the files it shows
 named under it, everyone else's words behind their speaker's name, and
 every mention turned into the name it points at. Looking the names up is
-I/O (`cobito._names`).
+I/O (`cobito._names_service`).
 """
 
 from __future__ import annotations
