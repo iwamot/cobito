@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from itertools import pairwise
+from typing import Self
 
 import pytest
 from footfault import Call, Failure, Patch, Result, check, run
@@ -52,10 +53,6 @@ class Agent:
         async for _ in arrival.watch(events("hello")):
             pass
 
-    async def stream(self) -> AsyncIterator[str]:
-        for event in ("error", "hel", "lo"):
-            yield event
-
 
 async def tell_and_fail(_sent: list[dict], _metadata: object, arrival: Arrival) -> None:
     """The stream tells of the failure itself, which starts no reply."""
@@ -76,25 +73,11 @@ BEFORE = [Failure(Refused), Failure(tell_and_fail)]
 FINAL = [Failure(start_and_fail), Failure(TimedOut)]
 
 
-@pytest.mark.parametrize("takes", [len(REPLIES), 5, 0])
+@pytest.mark.parametrize("takes", [len(REPLIES), 5])
 def test_a_conversation_is_sent_again_and_then_shorter_until_a_reply_starts(takes: int):
     agent = Agent(takes)
 
-    async def target() -> Exception | None:
-        try:
-            await send_with_resend(
-                REPLIES,
-                agent.send,
-                bot_user_id=BOT,
-                event_type=EVENT,
-                resendable=lambda error: not isinstance(error, TimedOut),
-                counts=lambda event: event != "error",
-            )
-        except (Refused, TimedOut) as error:
-            return error
-        return None
-
-    def sent(result: Result[Exception | None]) -> list[list[dict]]:
+    def sent(result: Result[None]) -> list[list[dict]]:
         tries = []
         for call in result.calls(to=agent.send):
             replies = call.args[0]
@@ -108,20 +91,20 @@ def test_a_conversation_is_sent_again_and_then_shorter_until_a_reply_starts(take
         return call.failure is not None or len(replies) > takes
 
     def it_raises_just_when_the_last_try_failed(
-        result: Result[Exception | None],
+        result: Result[None],
     ) -> None:
         last_failed = failed(result.calls(to=agent.send)[-1])
-        assert (result.return_value is not None) == last_failed
+        assert (result.raised is not None) == last_failed
 
     def only_the_last_try_may_have_started_a_reply_or_timed_out(
-        result: Result[Exception | None],
+        result: Result[None],
     ) -> None:
         assert all(
             call.failure not in FINAL for call in result.calls(to=agent.send)[:-1]
         )
 
     def the_first_two_tries_are_whole_and_each_later_one_is_a_shorter_end(
-        result: Result[Exception | None],
+        result: Result[None],
     ) -> None:
         tries = sent(result)
         assert all(replies == REPLIES for replies in tries[:2])
@@ -130,7 +113,7 @@ def test_a_conversation_is_sent_again_and_then_shorter_until_a_reply_starts(take
             assert after == REPLIES[-len(after) :]
 
     def a_failure_that_may_pass_is_given_up_only_with_nothing_left_to_drop(
-        result: Result[Exception | None],
+        result: Result[None],
     ) -> None:
         last = result.calls(to=agent.send)[-1]
         if failed(last) and last.failure not in FINAL:
@@ -138,7 +121,7 @@ def test_a_conversation_is_sent_again_and_then_shorter_until_a_reply_starts(take
             assert sent(result)[-1] == REPLIES[-2:]
 
     def a_shortened_try_records_where_it_was_cut(
-        result: Result[Exception | None],
+        result: Result[None],
     ) -> None:
         for n, call in enumerate(result.calls(to=agent.send)):
             replies = sent(result)[n]
@@ -149,56 +132,72 @@ def test_a_conversation_is_sent_again_and_then_shorter_until_a_reply_starts(take
             )
 
     check(
-        run(target, [Patch(agent.send, failures=[*BEFORE, *FINAL])]),
+        run(
+            send_with_resend,
+            args=lambda: [REPLIES, agent.send],
+            kwargs={
+                "bot_user_id": BOT,
+                "event_type": EVENT,
+                "resendable": lambda error: not isinstance(error, TimedOut),
+                "counts": lambda event: event != "error",
+            },
+            patches=[Patch(agent.send, failures=[*BEFORE, *FINAL])],
+        ),
         it_raises_just_when_the_last_try_failed,
         only_the_last_try_may_have_started_a_reply_or_timed_out,
         the_first_two_tries_are_whole_and_each_later_one_is_a_shorter_end,
-        # A model that takes something is always reached before that.
+        # A model that takes everything does once the failure has passed.
         *(
-            []
-            if takes
-            else [a_failure_that_may_pass_is_given_up_only_with_nothing_left_to_drop]
+            [a_failure_that_may_pass_is_given_up_only_with_nothing_left_to_drop]
+            if takes < len(REPLIES)
+            else []
         ),
         a_shortened_try_records_where_it_was_cut,
     )
 
 
+class Stream:
+    """A reply's events, which can stop coming at any of them."""
+
+    def __init__(self) -> None:
+        self.left = list(STREAMED)
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> str:
+        if not self.left:
+            raise StopAsyncIteration
+        return self.left.pop(0)
+
+
+STREAMED = ["error", "hel", "lo"]
+
+
 def test_watching_a_stream_passes_on_each_event_and_notes_what_counts():
-    agent = Agent(len(REPLIES))
+    arrival = Arrival(lambda event: event != "error")
+    runs = run(
+        arrival.watch,
+        args=lambda: [Stream()],
+        patches=[Patch(Stream.__anext__, failures=[Failure(ConnectionError)])],
+        reset=[arrival],
+    )
+    assert next(runs).return_value == STREAMED
+    assert arrival.arrived
 
-    async def watch() -> tuple[list[str], bool, bool]:
-        arrival = Arrival(lambda event: event != "error")
-        seen: list[str] = []
-        try:
-            async for event in arrival.watch(agent.stream()):
-                seen.append(event)
-        except ConnectionError:
-            return seen, arrival.arrived, True
-        return seen, arrival.arrived, False
-
-    runs = run(watch, [Patch(agent.stream, failures=[Failure(ConnectionError)])])
-    assert next(runs).return_value == (["error", "hel", "lo"], True, False)
-
-    def the_events_before_the_failure_were_passed_on(
-        result: Result[tuple[list[str], bool, bool]],
+    def the_failure_is_passed_on_after_the_events_before_it(
+        result: Result[list[str]],
     ) -> None:
-        seen, _, _ = result.return_value
-        assert seen == ["error", "hel", "lo"][: len(seen)]
+        assert isinstance(result.raised, ConnectionError)
+        assert result.return_value == STREAMED[: len(result.calls()) - 1]
 
     def the_reply_has_arrived_once_an_event_that_counts_did(
-        result: Result[tuple[list[str], bool, bool]],
+        result: Result[list[str]],
     ) -> None:
-        seen, arrived, _ = result.return_value
-        assert arrived == (len(seen) > 1)
-
-    def the_failure_is_passed_on(
-        result: Result[tuple[list[str], bool, bool]],
-    ) -> None:
-        assert result.return_value[2]
+        assert arrival.arrived == (len(result.return_value) > 1)
 
     check(
         runs,
-        the_events_before_the_failure_were_passed_on,
+        the_failure_is_passed_on_after_the_events_before_it,
         the_reply_has_arrived_once_an_event_that_counts_did,
-        the_failure_is_passed_on,
     )

@@ -10,8 +10,6 @@ users:read scope nothing is asked any more, in this lookup or later.
 
 from __future__ import annotations
 
-import asyncio
-
 import aiohttp
 from footfault import Failure, Patch, Result, check, run
 from slack_sdk.web.async_client import AsyncWebClient
@@ -43,11 +41,8 @@ def test_a_failed_lookup_gives_the_names_found_and_remembers_only_what_lasts():
     slack = People()
     names = DisplayNames()
 
-    def look_up() -> dict[str, str]:
-        return asyncio.run(names.fetch(slack, list(PEOPLE)))
-
-    lookup = Patch(People.users_info, failures=[NO_SCOPE, NOBODY, *PASSING])
-    runs = run(look_up, [lookup], reset=[names])
+    lookup = Patch(slack.users_info, failures=[NO_SCOPE, NOBODY, *PASSING])
+    runs = run(names.fetch, [lookup], args=[slack, list(PEOPLE)], reset=[names])
     happy = next(runs)
     assert happy.return_value == PEOPLE
 

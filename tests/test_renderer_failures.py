@@ -6,6 +6,7 @@ replaced, so that nothing reaches Slack.
 
 from __future__ import annotations
 
+import pytest
 from footfault import Failure, Patch, Result, check, run
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -19,13 +20,6 @@ from cobito import (
     ToolUse,
 )
 
-EVENTS: list[ReplyEvent] = [
-    TextDelta("Let me look."),
-    ToolUse(name="search", tool_use_id="t1"),
-    FileOutput(name="report.txt", data=b"data"),
-    ToolResult(tool_use_id="t1", error=False),
-    TextDelta("Done."),
-]
 LOST = Failure(TimeoutError())
 
 
@@ -56,32 +50,41 @@ def shown(result: Result) -> list[object]:
     return given
 
 
-def test_events_are_shown_in_order_up_to_the_one_the_stream_fails():
+SEARCH = ToolUse(name="search", tool_use_id="t1")
+CASES: list[tuple[list[ReplyEvent], ReplyEvent, list[str]]] = [
+    ([], TextDelta("Let me look."), ["Let me look."]),
+    ([], SEARCH, ["in_progress"]),
+    ([], FileOutput(name="report.txt", data=b"data"), ["report.txt"]),
+    ([SEARCH], ToolResult(tool_use_id="t1", error=False), ["complete"]),
+    # Text ends the task still showing.
+    ([SEARCH], TextDelta("Done."), ["complete", "Done."]),
+]
+
+
+@pytest.mark.parametrize(("before", "event", "whole"), CASES)
+def test_an_event_is_shown_in_order_up_to_what_the_stream_fails(
+    before: list[ReplyEvent], event: ReplyEvent, whole: list[str]
+):
     streamer = stream()
 
-    async def handle() -> bool:
+    async def after_those_before() -> list[object]:
         renderer = ReplyRenderer(streamer)
-        for event in EVENTS:
-            try:
-                await renderer.handle(event)
-            except TimeoutError:
-                return False
-        return True
+        for earlier in before:
+            await renderer.handle(earlier)
+        return [renderer, event]
 
     runs = run(
-        handle,
-        [
+        ReplyRenderer.handle,
+        args=after_those_before,
+        patches=[
             Patch(streamer.append, fake=nothing, failures=[LOST]),
             Patch(streamer.upload_file, fake=nothing, failures=[LOST]),
         ],
     )
-    happy = next(runs)
-    assert happy.return_value is True
-    whole = ["Let me look.", "in_progress", "report.txt", "complete", "Done."]
-    assert shown(happy) == whole
+    assert shown(next(runs)) == whole
 
     def the_failure_is_raised_and_nothing_is_shown_after_it(result: Result) -> None:
-        assert result.return_value is False
+        assert result.raised is LOST.effect
         given = shown(result)
         assert given == whole[: len(given)]
         assert result.calls()[-1].failure is LOST
@@ -93,29 +96,26 @@ def test_finishing_completes_the_task_still_showing_or_raises():
     streamer = stream()
     metadata = {"event_type": "app_history", "event_payload": {}}
 
-    async def finish() -> bool:
+    async def a_task_showing() -> list[ReplyRenderer]:
         renderer = ReplyRenderer(streamer)
-        await renderer.handle(EVENTS[1])
-        try:
-            await renderer.finish(metadata=metadata)
-        except TimeoutError:
-            return False
-        return True
+        await renderer.handle(SEARCH)
+        return [renderer]
 
     runs = run(
-        finish,
-        [
+        ReplyRenderer.finish,
+        args=a_task_showing,
+        kwargs={"metadata": metadata},
+        patches=[
             Patch(streamer.append, fake=nothing),
             Patch(streamer.stop, fake=nothing, failures=[LOST]),
         ],
     )
     happy = next(runs)
-    assert happy.return_value is True
-    assert shown(happy) == ["in_progress", "complete"]
+    assert shown(happy) == ["complete"]
     assert happy.calls(to=streamer.stop)[0].kwargs["metadata"] == metadata
 
     def the_failure_is_raised_after_one_try(result: Result) -> None:
-        assert result.return_value is False
+        assert result.raised is LOST.effect
         assert len(result.calls(to=streamer.stop)) == 1
 
     check(runs, the_failure_is_raised_after_one_try)

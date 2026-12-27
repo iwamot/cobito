@@ -29,7 +29,7 @@ REPLIES = 3
 def test_one_close_that_fails_leaves_the_other_replies_closed_with_the_note():
     slack = FakeSlack()
 
-    async def shut_down() -> None:
+    async def replies_streaming() -> list[object]:
         streams = [
             RotatingChatStream(
                 slack,
@@ -43,15 +43,15 @@ def test_one_close_that_fails_leaves_the_other_replies_closed_with_the_note():
         ]
         for n, stream in enumerate(streams):
             await stream.append(markdown_text=f"Part {n}.")
-        await close_open_streams()
+        return []
 
     runs = run(
-        shut_down,
-        [Patch(slack.chat_stopStream, failures=[*ANY_CALL, FULL])],
+        close_open_streams,
+        args=replies_streaming,
+        patches=[Patch(slack.chat_stopStream, failures=[*ANY_CALL, FULL])],
         reset=[slack, _open_streams.clear],
     )
-    happy = next(runs)
-    assert happy.return_value is None
+    next(runs)
     closed = dict(slack.streams)
     assert len(closed) == REPLIES
     assert all(SHUTDOWN_TEXT in text for text in closed.values())
@@ -63,7 +63,7 @@ def test_one_close_that_fails_leaves_the_other_replies_closed_with_the_note():
         return {str(call.kwargs["ts"]) for call in result.failed_calls()}
 
     def shutting_down_does_not_raise(result: Result[None]):
-        assert result.return_value is None
+        assert result.raised is None
 
     def no_reply_is_left_on_the_list_of_those_still_open(result: Result[None]):
         assert not _open_streams

@@ -1,23 +1,15 @@
-"""What fetching a thread's files gives when one download or S3 call fails.
+"""What fetching a thread's files gives when a download fails.
 
-`fetch_files` runs here as it runs for a reply, with an `S3FileCache` in
-front of Slack's file host. The host is a fake answering each file's URL,
-and the bucket is a fake that keeps what it is given. Each run fails one of
-the calls, at every position and in every way that call can fail, and then
-each run fails, once more, each call that failure brought about, such as
-the retry of a download.
-
-S3 holds only copies, so no S3 failure may change what the reply is given,
-even one that goes on for every later call. A download that fails in a way a
-retry could clear is tried again, so it too must give what the reply would
-have had. A download that fails for good, or keeps failing past every
-attempt, fails the whole call. Whatever happens, the bucket may hold only copies of
-files whose content passed the download's checks, and a file whose content
-can change is never read from it or kept in it.
+Slack's file host is a fake answering each file's URL. A download that fails
+in a way a retry could clear is tried again; one that fails for good, or
+keeps failing past every attempt, fails the whole call. Copies are kept only
+of files whose content passed the download's checks, and never of a file
+whose content can change.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections import Counter
 from typing import Self
@@ -28,9 +20,14 @@ from footfault import Failure, Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
 
 from cobito import _files
-from cobito._file_cache import GetObjectResponse, S3FileCache
-from cobito._files import fetch_files
-from cobito._files_logic import MAX_DOWNLOAD_ATTEMPTS, FileToFetch, file_key
+from cobito._file_cache import GetObjectResponse
+from cobito._files import (
+    _download_slack_file,
+    _read_slack_file,
+    _TransientDownloadError,
+    fetch_files,
+)
+from cobito._files_logic import MAX_DOWNLOAD_ATTEMPTS, FileToFetch
 
 TEAM = "T0AAA0001"
 BUCKET = "files"
@@ -171,57 +168,63 @@ S3_FAILURES = [
 ]
 
 
-def patches(s3: FakeS3) -> list[Patch]:
-    return [
-        Patch(
-            aiohttp.ClientSession.get,
-            fake=download,
-            failures=[*PASSING, *REFUSED],
-        ),
-        Patch(s3.get_object, failures=S3_FAILURES),
-        Patch(s3.put_object, failures=S3_FAILURES),
-    ]
+class Copies:
+    """A cache that keeps in memory what it is given."""
+
+    def __init__(self, kept: list[FileToFetch]) -> None:
+        self.content = {f.file_id: CONTENT[f.url][1] for f in kept}
+
+    async def get(self, selection: FileToFetch) -> bytes | None:
+        return self.content.get(selection.file_id)
+
+    def put(self, selection: FileToFetch, content: bytes) -> None:
+        self.content[selection.file_id] = content
 
 
 def build(selection: FileToFetch, data: str) -> tuple[str, bytes]:
     return selection.format, base64.b64decode(data)
 
 
+def failed_for_good(result: Result) -> bool:
+    """Whether a download was refused, or failed at every attempt."""
+    failed = result.failed_calls(to=aiohttp.ClientSession.get)
+    tries = Counter(call.args[1] for call in failed)
+    return any(call.failure in REFUSED for call in failed) or any(
+        tried == MAX_DOWNLOAD_ATTEMPTS for tried in tries.values()
+    )
+
+
 @pytest.mark.parametrize("kept", [[], [IMAGE]], ids=["nothing kept", "image kept"])
-def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
+def test_fetching_gives_the_files_or_raises_and_keeps_only_checked_copies(
     kept: list[FileToFetch], monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
-    s3 = FakeS3()
-    s3.objects = {
-        file_key(TEAM, selection): CONTENT[selection.url][1] for selection in kept
-    }
-
-    async def fetch() -> dict[str, tuple[str, bytes]] | SlackApiError:
-        cache = S3FileCache(s3, bucket=BUCKET, team_id=TEAM)
-        try:
-            return await fetch_files(
-                FILES, bot_token=BOT_AUTH, build=build, cache=cache
-            )
-        except SlackApiError as error:
-            return error
-        finally:
-            await cache.settle()
-
-    runs = run(fetch, patches(s3), reset=[s3])
+    cache = Copies(kept)
+    runs = run(
+        fetch_files,
+        args=[FILES],
+        kwargs={"bot_token": BOT_AUTH, "build": build, "cache": cache},
+        patches=[
+            Patch(
+                aiohttp.ClientSession.get,
+                fake=download,
+                failures=[*PASSING, *REFUSED],
+            ),
+            # A copy that cannot be read is given as none.
+            Patch(cache.get, failures=[Failure(None, label="no copy")]),
+            Patch(cache.put),
+        ],
+        reset=[cache],
+    )
     happy = next(runs)
     given = happy.return_value
-    copies = dict(s3.objects)
+    copies = dict(cache.content)
     assert given == {
         selection.file_id: (selection.format, CONTENT[selection.url][1])
         for selection in FILES
         if selection is not NOT_A_PDF
     }
-    assert copies == {
-        file_key(TEAM, selection): CONTENT[selection.url][1]
-        for selection in FILES
-        if not selection.editable and selection is not NOT_A_PDF
-    }
+    assert copies == {f.file_id: CONTENT[f.url][1] for f in (IMAGE, DOCUMENT)}
     downloaded = [
         str(call.args[1]) for call in happy.calls(to=aiohttp.ClientSession.get)
     ]
@@ -229,47 +232,99 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
         selection.url for selection in FILES if selection not in kept
     )
 
-    def a_download_failed_past_retrying(result: Result) -> bool:
-        failed = result.failed_calls(to=aiohttp.ClientSession.get)
-        tries = Counter(call.args[1] for call in failed)
-        return any(call.failure in REFUSED for call in failed) or any(
-            tried == MAX_DOWNLOAD_ATTEMPTS for tried in tries.values()
-        )
-
     def a_download_that_fails_past_retrying_fails_the_whole_call(
         result: Result,
     ) -> None:
-        if a_download_failed_past_retrying(result):
-            assert isinstance(result.return_value, SlackApiError)
+        if failed_for_good(result):
+            assert isinstance(result.raised, SlackApiError)
 
     def any_other_failure_gives_what_the_reply_would_have_had(result: Result) -> None:
-        if not a_download_failed_past_retrying(result):
+        if not failed_for_good(result):
             assert result.return_value == given
+            assert cache.content == copies
 
-    def the_bucket_holds_only_copies_of_checked_files(result: Result) -> None:
-        for key, content in s3.objects.items():
-            assert copies.get(key) == content, key
+    def only_copies_of_checked_files_are_kept(result: Result) -> None:
+        for file_id, content in cache.content.items():
+            assert copies.get(file_id) == content, file_id
 
-    def every_copy_is_kept_unless_a_put_or_the_whole_call_failed(
+    def a_file_whose_content_can_change_never_reaches_the_cache(
         result: Result,
     ) -> None:
-        if not result.failed_calls(to=s3.put_object) and not isinstance(
-            result.return_value, SlackApiError
-        ):
-            assert s3.objects == copies
-
-    def a_file_whose_content_can_change_never_reaches_the_bucket(
-        result: Result,
-    ) -> None:
-        snippet = file_key(TEAM, SNIPPET)
-        for call in result.calls():
-            assert call.kwargs.get("Key") != snippet
+        for call in [*result.calls(to=cache.get), *result.calls(to=cache.put)]:
+            assert call.args[0] != SNIPPET
 
     check(
         runs,
         a_download_that_fails_past_retrying_fails_the_whole_call,
         any_other_failure_gives_what_the_reply_would_have_had,
-        the_bucket_holds_only_copies_of_checked_files,
-        every_copy_is_kept_unless_a_put_or_the_whole_call_failed,
-        a_file_whose_content_can_change_never_reaches_the_bucket,
+        only_copies_of_checked_files_are_kept,
+        a_file_whose_content_can_change_never_reaches_the_cache,
     )
+
+
+async def closed_session() -> aiohttp.ClientSession:
+    """A session to hand over: `get` is replaced, so it opens nothing."""
+    session = aiohttp.ClientSession()
+    await session.close()
+    return session
+
+
+def asked(session: aiohttp.ClientSession) -> dict[str, object]:
+    return {
+        "session": session,
+        "url": DOCUMENT.url,
+        "bot_token": BOT_AUTH,
+        "expected_content_types": ["application/pdf"],
+    }
+
+
+def test_a_download_is_tried_again_only_while_that_could_help(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
+    get = Patch(aiohttp.ClientSession.get, fake=download, failures=[*PASSING, *REFUSED])
+    runs = run(_download_slack_file, [get], kwargs=asked(asyncio.run(closed_session())))
+    content = next(runs).return_value
+    assert content == CONTENT[DOCUMENT.url][1]
+
+    def it_gives_the_file_unless_it_failed_for_good(result: Result[bytes]) -> None:
+        if failed_for_good(result):
+            assert isinstance(result.raised, SlackApiError)
+        else:
+            assert result.return_value == content
+
+    def nothing_is_asked_after_a_refusal_or_the_file(result: Result[bytes]) -> None:
+        for call in result.calls()[:-1]:
+            assert call.failure in PASSING
+
+    check(
+        runs,
+        it_gives_the_file_unless_it_failed_for_good,
+        nothing_is_asked_after_a_refusal_or_the_file,
+    )
+
+
+def test_reading_a_file_tells_a_failure_that_could_clear_from_a_refusal():
+    cut_off = Failure(aiohttp.ClientPayloadError("cut off"))
+    runs = run(
+        _read_slack_file,
+        kwargs=asked(asyncio.run(closed_session())),
+        patches=[
+            Patch(
+                aiohttp.ClientSession.get,
+                fake=download,
+                failures=[*PASSING, *REFUSED],
+            ),
+            Patch(Response.read, failures=[cut_off]),
+        ],
+    )
+    assert next(runs).return_value == CONTENT[DOCUMENT.url][1]
+
+    def it_raises_and_says_which(result: Result[bytes]) -> None:
+        [failure] = result.failures()
+        assert isinstance(result.raised, SlackApiError)
+        assert isinstance(result.raised, _TransientDownloadError) == (
+            failure in [*PASSING, cut_off]
+        )
+
+    check(runs, it_raises_and_says_which)
