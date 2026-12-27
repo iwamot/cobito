@@ -25,7 +25,7 @@ from typing import NamedTuple
 
 import aiohttp
 import pytest
-from footfault import Boundary, Case, cases, check, only_when, raises, restores
+from footfault import Failure, Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -126,21 +126,21 @@ class Outcome(NamedTuple):
 
 # How an SQS call fails: AWS refuses it, or it cannot be reached.
 ANY_SQS_CALL = [
-    raises(lambda: RuntimeError("ServiceUnavailable")),
-    raises(lambda: ConnectionError("endpoint unreachable")),
+    Failure(RuntimeError("ServiceUnavailable")),
+    Failure(ConnectionError("endpoint unreachable")),
 ]
 # How a Slack call fails: Slack answers with an error, the connection drops
 # again after the SDK's one retry, or the call times out.
 ANY_SLACK_CALL = [
-    raises(
-        lambda: SlackApiError(
+    Failure(
+        SlackApiError(
             "internal_error", response({"ok": False, "error": "internal_error"})
         )
     ),
-    raises(lambda: aiohttp.ServerDisconnectedError()),
-    raises(lambda: TimeoutError()),
+    Failure(aiohttp.ServerDisconnectedError()),
+    Failure(TimeoutError()),
 ]
-ANSWER_FAILURE = raises(lambda: RuntimeError("the agent failed"))
+ANSWER_FAILURE = Failure(RuntimeError("the agent failed"))
 
 
 async def handed_over[T](
@@ -151,74 +151,80 @@ async def handed_over[T](
     return call(*args, **kwargs)
 
 
-def delete_failed(case: Case[Outcome]) -> set[str]:
-    return {str(call.kwargs["ReceiptHandle"]) for call in case.failed("delete_message")}
+def delete_failed(result: Result[Outcome]) -> set[str]:
+    return {
+        str(call.kwargs["ReceiptHandle"])
+        for call in result.failed_calls(to=FakeQueue.delete_message)
+    }
 
 
-def handed_to_the_answer(case: Case[Outcome]) -> list[object]:
-    return [call.args[0] for call in case.calls_to("answer")]
+def handed_to_the_answer(result: Result[Outcome]) -> list[object]:
+    # The first argument is the instance.
+    return [call.args[1] for call in result.calls(to=Answers.answer)]
 
 
-def prompts_handed(case: Case[Outcome]) -> list[str]:
+def prompts_handed(result: Result[Outcome]) -> list[str]:
     return [
-        r.prompt for r in handed_to_the_answer(case) if isinstance(r, QueuedRequest)
+        r.prompt for r in handed_to_the_answer(result) if isinstance(r, QueuedRequest)
     ]
 
 
-def opened(case: Case[Outcome], receipt: str) -> bool:
-    return prompt(receipt) in case.result.openings
+def opened(result: Result[Outcome], receipt: str) -> bool:
+    return prompt(receipt) in result.return_value.openings
 
 
-def cancelling_leaves_no_task_behind(case: Case[Outcome]) -> None:
-    assert case.result.tasks_left == 0
+def cancelling_leaves_no_task_behind(result: Result[Outcome]) -> None:
+    assert result.return_value.tasks_left == 0
 
 
 # Nothing is answered twice, and nothing without its opening: each request
 # opened is handed to the answer once, failing or not.
-def only_requests_are_handed_to_the_answer(case: Case[Outcome]) -> None:
-    assert len(prompts_handed(case)) == len(handed_to_the_answer(case))
+def only_requests_are_handed_to_the_answer(result: Result[Outcome]) -> None:
+    assert len(prompts_handed(result)) == len(handed_to_the_answer(result))
 
 
-def no_request_is_answered_twice(case: Case[Outcome]) -> None:
-    handed = prompts_handed(case)
+def no_request_is_answered_twice(result: Result[Outcome]) -> None:
+    handed = prompts_handed(result)
     assert len(handed) == len(set(handed))
 
 
 def a_request_is_answered_just_when_its_opening_was_posted(
-    case: Case[Outcome],
+    result: Result[Outcome],
 ) -> None:
-    assert sorted(prompts_handed(case)) == sorted(case.result.openings)
+    assert sorted(prompts_handed(result)) == sorted(result.return_value.openings)
 
 
-def a_body_that_is_not_a_request_gets_no_post(case: Case[Outcome]) -> None:
-    assert "not a request" not in case.result.openings
+def a_body_that_is_not_a_request_gets_no_post(result: Result[Outcome]) -> None:
+    assert "not a request" not in result.return_value.openings
 
 
 def a_body_that_is_not_a_request_comes_off_the_queue_unless_its_delete_failed(
-    case: Case[Outcome],
+    result: Result[Outcome],
 ) -> None:
-    assert ("r-3" in case.result.deleted) != ("r-3" in delete_failed(case))
+    assert ("r-3" in result.return_value.deleted) != ("r-3" in delete_failed(result))
 
 
 def a_request_that_was_opened_comes_off_the_queue_unless_its_delete_failed(
-    case: Case[Outcome],
+    result: Result[Outcome],
 ) -> None:
-    answered = [r for r in REQUESTS if opened(case, r)]
-    only_when(answered)
-    for receipt in answered:
-        assert receipt in case.result.deleted or receipt in delete_failed(case), receipt
+    answered = [r for r in REQUESTS if opened(result, r)]
+    if answered:
+        for receipt in answered:
+            assert receipt in result.return_value.deleted or receipt in delete_failed(
+                result
+            ), receipt
 
 
 # Only an opening that could not be posted leaves a request to be delivered
 # again.
 def a_request_is_left_unopened_only_by_a_failed_post_and_stays_on_the_queue(
-    case: Case[Outcome],
+    result: Result[Outcome],
 ) -> None:
-    unopened = [r for r in REQUESTS if not opened(case, r)]
-    only_when(unopened)
-    for receipt in unopened:
-        assert case.failed("chat_postMessage"), receipt
-        assert receipt not in case.result.deleted, receipt
+    unopened = [r for r in REQUESTS if not opened(result, r)]
+    if unopened:
+        for receipt in unopened:
+            assert result.failed_calls(to=FakeSlack.chat_postMessage), receipt
+            assert receipt not in result.return_value.deleted, receipt
 
 
 def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones(
@@ -251,26 +257,21 @@ def test_one_failed_call_answers_each_request_once_and_leaves_only_unopened_ones
         left = len(asyncio.all_tasks() - {here})
         return Outcome(queue.deleted, slack.openings, answers.prompts, left)
 
-    boundaries = [
-        Boundary(queue, "receive_message", failures=ANY_SQS_CALL),
-        Boundary(queue, "change_message_visibility", failures=ANY_SQS_CALL),
-        Boundary(queue, "delete_message", failures=ANY_SQS_CALL),
-        Boundary(slack, "chat_postMessage", failures=ANY_SLACK_CALL),
-        Boundary(answers, "answer", failures=[ANSWER_FAILURE]),
+    patches = [
+        Patch(FakeQueue.receive_message, failures=ANY_SQS_CALL),
+        Patch(FakeQueue.change_message_visibility, failures=ANY_SQS_CALL),
+        Patch(FakeQueue.delete_message, failures=ANY_SQS_CALL),
+        Patch(FakeSlack.chat_postMessage, failures=ANY_SLACK_CALL),
+        Patch(Answers.answer, failures=[ANSWER_FAILURE]),
     ]
-    runs = cases(
-        poll,
-        boundaries,
-        before=restores(queue, slack, answers),
-        second_failures=True,
-    )
+    runs = run(poll, patches, reset=[queue, slack, answers])
     happy = next(runs)
-    outcome = happy.result
+    outcome = happy.return_value
     assert sorted(outcome.deleted) == sorted(BODIES)
     assert sorted(outcome.openings) == sorted(prompt(r) for r in REQUESTS)
     assert sorted(outcome.answered) == sorted(prompt(r) for r in REQUESTS)
     assert outcome.tasks_left == 0
-    assert happy.calls_to("change_message_visibility")
+    assert happy.calls(to=FakeQueue.change_message_visibility)
 
     check(
         runs,
