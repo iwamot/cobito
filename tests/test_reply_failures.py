@@ -12,7 +12,6 @@ itself could not be posted.
 
 import contextlib
 import logging
-from collections.abc import Callable
 
 import aiohttp
 import pytest
@@ -185,17 +184,6 @@ def patches(slack: FakeSlack) -> list[Patch]:
     ]
 
 
-def failing_when(when: Callable[..., bool], patch: Patch) -> Patch:
-    """The patch, with its failures for the calls `when` holds for only."""
-    return Patch(
-        patch.function,
-        failures=[
-            Failure(failure.effect, label=failure.label, when=when)
-            for failure in patch.failures
-        ],
-    )
-
-
 LOST = "Lost"
 TASK = {"type": "task_update", "id": "t1", "title": "Search"}
 CODE = "```\n" + "code\n" * 40
@@ -252,16 +240,16 @@ def test_a_failed_reply_ends_with_a_note_once(
             return await super().chat_stopStream(**kwargs)
 
     slack = FailingSlack()
+    streamer = RotatingChatStream(
+        slack,
+        channel=CHANNEL,
+        thread_ts=THREAD,
+        recipient_team_id="T0AAA0001",
+        recipient_user_id=None,
+        buffer_size=buffer_size,
+    )
 
-    async def fail_midway() -> Exception | None:
-        streamer = RotatingChatStream(
-            slack,
-            channel=CHANNEL,
-            thread_ts=THREAD,
-            recipient_team_id="T0AAA0001",
-            recipient_user_id=None,
-            buffer_size=buffer_size,
-        )
+    async def failed_midway() -> list[object]:
         if opening:
             with contextlib.suppress(TimeoutError):
                 await streamer.append(markdown_text=opening)
@@ -269,27 +257,22 @@ def test_a_failed_reply_ends_with_a_note_once(
             with contextlib.suppress(SlackApiError):
                 await streamer.append(**refused)
         slack.reply_failed = True
-        try:
-            await report_reply_failure(
-                slack, channel_id=CHANNEL, thread_ts=THREAD, streamer=streamer
-            )
-        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
-            return error
-        return None
+        return [slack]
 
-    # Only the calls that report the failure.
-    failing = [
-        failing_when(lambda **_: slack.reply_failed, patch) for patch in patches(slack)
-    ]
-    runs = run(fail_midway, failing, reset=[slack, _open_streams.clear])
-    happy = next(runs)
-    assert happy.return_value is None
+    runs = run(
+        report_reply_failure,
+        args=failed_midway,
+        kwargs={"channel_id": CHANNEL, "thread_ts": THREAD, "streamer": streamer},
+        patches=patches(slack),
+        reset=[slack, streamer, _open_streams.clear],
+    )
+    next(runs)
     assert len(slack.streams) == (2 if full else 1 if opening else 0)
     assert slack.text().startswith(opening or REPLY_FAILURE_TEXT)
     assert slack.text().count(REPLY_FAILURE_TEXT) == 1
 
     def only_a_note_that_could_not_be_posted_fails_the_report(result: Result) -> None:
-        if result.return_value is not None:
+        if result.raised is not None:
             assert result.failed_calls(to=slack.chat_postMessage)
 
     def the_first_part_is_still_there(result: Result) -> None:
@@ -301,7 +284,7 @@ def test_a_failed_reply_ends_with_a_note_once(
         # the thread cannot be read, so the note is posted as well.
         if result.failed_calls(to=slack.conversations_replies):
             allowed = (*allowed, 2)
-        if result.return_value is not None:
+        if result.raised is not None:
             allowed = (0, *allowed)
         # The new message may have the note and not close, or not say that it
         # has it; the note is then posted as well.
@@ -320,9 +303,7 @@ def test_a_failed_reply_ends_with_a_note_once(
             failed = [*failed, *result.failed_calls(to=slack.chat_appendStream)]
         # One opened with no answer is found by reading the thread.
         unread = result.failed_calls(to=slack.conversations_replies)
-        assert not slack.open or len(failed) >= 2 or unread or result.return_value, (
-            slack.open
-        )
+        assert not slack.open or len(failed) >= 2 or unread or result.raised, slack.open
 
     check(
         runs,

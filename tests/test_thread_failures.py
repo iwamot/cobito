@@ -6,17 +6,16 @@ if it stood alone, nor passed over as if it were not for the bot.
 
 from __future__ import annotations
 
-import aiohttp
+import asyncio
+
 import pytest
 from footfault import Patch, Result, check, run
-from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from test_reply_failures import ANY_CALL, CHANNEL, THREAD, response
 
 from cobito import ParentMentions, get_replies, is_addressed_to_bot
 
-CALL_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
 BOT = "UBOT00001"
 PERSON = "U0AAA0001"
 IN_THREAD = {"user": PERSON, "ts": "1700000009.000100", "thread_ts": THREAD}
@@ -46,23 +45,18 @@ class Threads(AsyncWebClient):
 def test_getting_replies_gives_the_whole_thread_or_raises():
     parent = {"ts": THREAD, "user": PERSON, "text": "a question"}
     slack = Threads(parent)
-
-    async def get() -> list[dict] | Exception:
-        try:
-            return await get_replies(
-                slack, IN_THREAD, channel_id=CHANNEL, user_id=PERSON
-            )
-        except CALL_FAILURES as error:
-            return error
-
-    runs = run(get, [Patch(slack.conversations_replies, failures=ANY_CALL)])
+    runs = run(
+        get_replies,
+        args=[slack, IN_THREAD],
+        kwargs={"channel_id": CHANNEL, "user_id": PERSON},
+        patches=[Patch(slack.conversations_replies, failures=ANY_CALL)],
+    )
     replies = next(runs).return_value
-    assert isinstance(replies, list)
     assert replies[0] == parent
     assert "metadata" in replies[1]
 
-    def a_thread_not_read_raises_why(result: Result[list[dict] | Exception]) -> None:
-        assert [result.return_value] == [f.effect for f in result.failures()]
+    def a_thread_not_read_raises_why(result: Result[list[dict]]) -> None:
+        assert [result.raised] == [f.effect for f in result.failures()]
 
     check(runs, a_thread_not_read_raises_why)
 
@@ -80,39 +74,43 @@ def test_whether_a_post_is_for_the_bot_is_remembered_only_once_the_thread_was_re
     parent: dict, bots: bool
 ):
     slack = Threads({"ts": THREAD, **parent})
+    mentions = ParentMentions()
 
-    async def ask() -> list[bool | Exception]:
-        mentions = ParentMentions()
-        answers: list[bool | Exception] = []
-        for _ in range(3):
-            try:
-                answer: bool | Exception = await is_addressed_to_bot(
-                    slack,
-                    IN_THREAD,
-                    channel_id=CHANNEL,
-                    bot_user_id=BOT,
-                    parent_mentions=mentions,
-                )
-            except CALL_FAILURES as error:
-                answer = error
-            answers.append(answer)
-        return answers
-
-    def each_ask_raises_why_or_tells_whose_thread_it_is(
-        result: Result[list[bool | Exception]],
-    ) -> None:
-        failed = [f.effect for f in result.failures()]
-        left = 3 - len(failed)
-        assert result.return_value == [*failed, *[bots] * left]
-
-    def slack_is_not_asked_again_once_it_has_answered(
-        result: Result[list[bool | Exception]],
-    ) -> None:
-        asked = result.calls(to=slack.conversations_history)
-        assert len(asked) == min(3, len(result.failed_calls()) + 1)
-
-    check(
-        run(ask, [Patch(slack.conversations_history, failures=ANY_CALL)]),
-        each_ask_raises_why_or_tells_whose_thread_it_is,
-        slack_is_not_asked_again_once_it_has_answered,
+    asked = {
+        "channel_id": CHANNEL,
+        "bot_user_id": BOT,
+        "parent_mentions": mentions,
+    }
+    runs = run(
+        is_addressed_to_bot,
+        args=[slack, IN_THREAD],
+        kwargs=asked,
+        patches=[Patch(slack.conversations_history, failures=ANY_CALL)],
+        reset=[mentions],
     )
+    assert next(runs).return_value is bots
+    assert mentions.get(CHANNEL, THREAD) is bots
+
+    def a_thread_not_read_raises_why_and_is_not_remembered(
+        result: Result[bool],
+    ) -> None:
+        assert [result.raised] == [f.effect for f in result.failures()]
+        assert mentions.get(CHANNEL, THREAD) is None
+
+    check(runs, a_thread_not_read_raises_why_and_is_not_remembered)
+
+
+@pytest.mark.parametrize("bots", [True, False])
+def test_a_thread_told_of_once_is_not_read_again(bots: bool):
+    # Read again, the parent would say the opposite.
+    slack = Threads({"ts": THREAD, "user": PERSON if bots else BOT, "text": "hello"})
+    mentions = ParentMentions()
+    mentions.remember(CHANNEL, THREAD, bots)
+    asked = is_addressed_to_bot(
+        slack,
+        IN_THREAD,
+        channel_id=CHANNEL,
+        bot_user_id=BOT,
+        parent_mentions=mentions,
+    )
+    assert asyncio.run(asked) is bots
