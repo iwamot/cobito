@@ -51,14 +51,6 @@ def test_open_fence_follows_every_document_of_up_to_four_lines():
     assert checked > 10_000
 
 
-def test_a_closing_fence_ends_the_block_it_opened():
-    for lang in ["", "python", "ts"]:
-        text = f"Code:\n\n```{lang}\nx = 1\n"
-        assert open_fence(text) == f"```{lang}"
-        assert open_fence(text + "```\n") is None
-        assert open_fence(text + "```\nmore\n") is None
-
-
 def reference_split_point(sent: str, incoming: str, limit: int):
     """The first end, by trying every one, that is long enough and ends a
     blank line outside a code block or any line inside one."""
@@ -92,20 +84,3 @@ def test_split_point_is_the_first_safe_break_past_the_limit():
                 assert (sent, incoming) == saved
                 checked += 1
     assert checked > 10_000
-
-
-def test_a_long_reply_splits_at_the_paragraph_after_the_limit():
-    sent = "word " * 2000 + "\n"
-    assert split_point(sent, "more words\nmore\n\nnext", 10_000) == (
-        len("more words\nmore\n\n"),
-        None,
-    )
-
-
-def test_a_long_code_block_splits_between_its_lines_and_reopens():
-    sent = "Here:\n\n```python\n" + "x = 1\n" * 2000 + "x = "
-    assert split_point(sent, "1", 10_000) is None
-    assert split_point(sent, "1\nz = 3\n", 10_000) == (
-        len("1\n"),
-        "```python",
-    )

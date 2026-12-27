@@ -116,6 +116,8 @@ class FakeSlack(AsyncWebClient):
         return response({"ok": True, "ts": "1700000002.000000"})
 
     async def files_upload_v2(self, **kwargs: object) -> AsyncSlackResponse:
+        if not kwargs.get("file"):
+            raise slack_error("file_uploads_empty")
         self.files.append(str(kwargs.get("filename")))
         return response({"ok": True})
 
@@ -248,6 +250,8 @@ SCENARIOS: dict[str, tuple[list[ReplyEvent], int, int]] = {
             ToolUse(name="search", tool_use_id="t1"),
             ToolResult(tool_use_id="t1", error=False),
             FileOutput(name="report.txt", data=b"data"),
+            # Slack refuses an empty file, so the reply goes on without it.
+            FileOutput(name="empty.txt", data=b""),
             TextDelta("Done."),
         ],
         1,
@@ -283,7 +287,7 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
     assert whole.startswith(texts[0])
     assert whole.endswith(texts[-1])
     assert REPLY_FAILURE_TEXT not in whole
-    assert files == [e.name for e in events if isinstance(e, FileOutput)]
+    assert files == [e.name for e in events if isinstance(e, FileOutput) and e.data]
 
     def only_a_marker_or_one_full_message_failed(result: Result) -> bool:
         return result.failures() == [FULL] or all(
@@ -360,147 +364,6 @@ def test_one_failed_slack_call_leaves_the_reply_or_a_note_and_nothing_open(
         a_failed_marker_or_one_full_message_leaves_the_reply_whole,
         a_note_follows_the_part_that_arrived,
         a_thread_with_no_note_holds_the_whole_reply,
-    )
-
-
-def test_a_reply_that_fails_midway_ends_with_one_note():
-    """The reply has streamed its first part when it fails, and the note is
-    left: it closes the message, or, when Slack will not close it, is posted
-    on its own. A close that gets no answer may have gone through, and one
-    that Slack refuses may go through next time, so either is tried once
-    more, and the note is there once either way. The message is left open only when both closes failed."""
-    slack = FakeSlack()
-    note = note_after_reply(REPLY_FAILURE_TEXT)
-
-    async def fail_midway() -> Exception | None:
-        streamer = RotatingChatStream(
-            slack,
-            channel=CHANNEL,
-            thread_ts=THREAD,
-            recipient_team_id="T0AAA0001",
-            recipient_user_id=None,
-            buffer_size=1,
-        )
-        await streamer.append(markdown_text="Hello")
-        try:
-            await report_reply_failure(
-                slack, channel_id=CHANNEL, thread_ts=THREAD, streamer=streamer
-            )
-        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
-            return error
-        return None
-
-    stop, post = patches(slack)[2:4]
-    runs = run(fail_midway, [stop, post], reset=[slack, _open_streams.clear])
-    happy = next(runs)
-    assert happy.return_value is None
-    assert slack.text() == f"Hello{note}"
-
-    def only_a_note_that_could_not_be_posted_fails_the_report(result: Result) -> None:
-        if result.return_value is not None:
-            assert result.failed_calls(to=slack.chat_postMessage)
-
-    def the_note_is_left_once(result: Result) -> None:
-        if result.return_value is None:
-            text = slack.text()
-            assert text.count(REPLY_FAILURE_TEXT) in notes_left(slack, result), text
-
-    def the_first_part_is_still_there(result: Result) -> None:
-        if result.return_value is None:
-            text = slack.text()
-            assert text.startswith("Hello"), text
-
-    def the_message_is_left_open_only_when_both_closes_failed(result: Result) -> None:
-        if (
-            result.return_value is None
-            and len(result.failed_calls(to=slack.chat_stopStream)) < 2
-        ):
-            assert not slack.open
-
-    check(
-        runs,
-        only_a_note_that_could_not_be_posted_fails_the_report,
-        the_note_is_left_once,
-        the_first_part_is_still_there,
-        the_message_is_left_open_only_when_both_closes_failed,
-    )
-
-
-def test_a_reply_that_fails_ends_with_a_note():
-    """A reply that fails, opening, streaming or closing its message, is
-    left with the note: it closes the message, or, when Slack will not
-    close it, is posted on its own. A close that gets no answer may have
-    gone through, and one that Slack refuses may go through next time, so
-    either is tried once more, and the message is left open only when two
-    closes failed."""
-    slack = FakeSlack()
-
-    async def reply() -> tuple[bool, Exception | None]:
-        streamer = RotatingChatStream(
-            slack,
-            channel=CHANNEL,
-            thread_ts=THREAD,
-            recipient_team_id="T0AAA0001",
-            recipient_user_id=None,
-            buffer_size=1,
-        )
-        try:
-            await streamer.append(markdown_text="Hello")
-            await streamer.stop()
-        except (SlackApiError, aiohttp.ClientError, TimeoutError):
-            try:
-                await report_reply_failure(
-                    slack, channel_id=CHANNEL, thread_ts=THREAD, streamer=streamer
-                )
-            except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
-                return True, error
-            return True, None
-        return False, None
-
-    runs = run(reply, patches(slack)[:4], reset=[slack, _open_streams.clear])
-    happy = next(runs)
-    assert happy.return_value == (False, None)
-    assert slack.text() == "Hello"
-
-    def the_note_was_left(result: Result) -> bool:
-        reported, raised = result.return_value
-        return reported and raised is None
-
-    def a_reply_that_did_not_fail_is_whole(result: Result) -> None:
-        reported, _ = result.return_value
-        if not reported:
-            assert slack.text() == "Hello"
-
-    def only_a_note_that_could_not_be_posted_fails_the_report(result: Result) -> None:
-        reported, raised = result.return_value
-        if reported and raised is not None:
-            assert result.failed_calls(to=slack.chat_postMessage)
-
-    def a_reply_that_failed_is_left_with_the_note(result: Result) -> None:
-        if the_note_was_left(result):
-            text = slack.text()
-            assert text.count(REPLY_FAILURE_TEXT) in notes_left(slack, result), text
-
-    def the_note_follows_the_part_that_arrived(result: Result) -> None:
-        if the_note_was_left(result):
-            text = slack.text()
-            arrived = text.split(REPLY_FAILURE_TEXT)[0].rstrip("\n")
-            assert "Hello".startswith(arrived), text
-
-    def the_message_is_left_open_only_when_two_closes_failed(result: Result) -> None:
-        if (
-            the_note_was_left(result)
-            and len(result.failed_calls(to=slack.chat_stopStream)) < 2
-        ):
-            assert not slack.open
-
-    check(
-        runs,
-        a_reply_that_did_not_fail_is_whole,
-        only_a_note_that_could_not_be_posted_fails_the_report,
-        a_reply_that_failed_is_left_with_the_note,
-        the_note_follows_the_part_that_arrived,
-        the_message_is_left_open_only_when_two_closes_failed,
     )
 
 

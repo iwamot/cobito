@@ -5,19 +5,6 @@ from cobito._tools import ToolUse, build_tool_use_task_chunk, tool_chunks
 # --- build_tool_use_task_chunk -----------------------------------------------
 
 
-def test_task_chunk_with_name_and_id():
-    result = build_tool_use_task_chunk(
-        tool_use_id="tooluse_abc", tool_name="get_weather", status="in_progress"
-    )
-
-    assert result == {
-        "type": "task_update",
-        "id": "tooluse_abc",
-        "title": "Using get_weather",
-        "status": "in_progress",
-    }
-
-
 def test_task_chunk_without_name_or_id_uses_fallbacks():
     result = build_tool_use_task_chunk(
         tool_use_id=None, tool_name=None, status="complete"

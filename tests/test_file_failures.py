@@ -100,8 +100,12 @@ class Response:
         return self._content
 
 
-def download(_session: aiohttp.ClientSession, url: str, **_: object) -> Response:
+def download(
+    _session: aiohttp.ClientSession, url: str, *, headers: dict[str, str], **_: object
+) -> Response:
     """Answer a download as Slack's file host does."""
+    if headers.get("Authorization") != f"Bearer {BOT_AUTH}":
+        return Response(200, "text/html", b"sign in")
     content_type, content = CONTENT[url]
     return Response(200, content_type, content)
 
@@ -156,8 +160,12 @@ PASSING = [
     answer_with(503),
 ]
 # How a download fails for good: the bot may not read the file, or Slack
-# answers with its sign-in page.
-REFUSED = [answer_with(403), answer_with(200, "text/html")]
+# answers with its sign-in page, or with something else than the file.
+REFUSED = [
+    answer_with(403),
+    answer_with(200, "text/html"),
+    answer_with(200, "application/zip"),
+]
 # How an S3 call fails: the bucket refuses it, or it cannot be reached.
 S3_FAILURES = [
     Failure(S3Error("AccessDenied")),

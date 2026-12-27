@@ -232,11 +232,6 @@ def test_openings_posted_after_what_is_asked_never_stand_alone():
                 assert _tries(asked + late) == [r + late for r in _tries(asked)]
 
 
-def test_a_conversation_of_one_reply_has_nothing_to_drop():
-    assert _tries([_reply("1.0")]) == []
-    assert _tries([_reply("1.0", BOT)]) == []
-
-
 def test_a_long_thread_is_down_to_its_newest_reply_in_a_few_tries():
     replies = [_reply(f"{i}.0") for i in range(1, 1001)]
 

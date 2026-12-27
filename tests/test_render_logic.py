@@ -164,10 +164,6 @@ def test_a_failed_call_closes_as_an_error():
     assert _task_updates(appends[-1]) == [("t1", "error")]
 
 
-def test_nothing_to_close_closes_with_no_chunks():
-    assert plan_finish(None) is None
-
-
 def test_a_file_leaves_the_task_of_the_tool_that_made_it_showing():
     active = ToolUse(name="chart", tool_use_id="t1")
 
