@@ -95,6 +95,13 @@ class RotatingChatStream:
         # Moving on to a new message failed before the last append to replay
         # was handed to it, so what the reply ends with is not held there.
         self._end_dropped = False
+        # A close of the current message with what the reply ends with got no
+        # answer, so Slack saying later that the message is no longer
+        # streaming can mean that the close went through.
+        self._end_unanswered = False
+        # The call that got no answer to opening a message, as the reply moved
+        # on, carried what the reply ends with, so the message holds it.
+        self._end_in_start = False
 
     @property
     def ts(self) -> str | None:
@@ -202,26 +209,46 @@ class RotatingChatStream:
         # Left here rather than after the close so a shutdown sweep does not
         # close a stream its own caller is already closing.
         _open_streams.discard(self)
-        self._pending.record(markdown_text=markdown_text, chunks=chunks)
+        # A close tried again adds nothing, and what the reply ends with has to
+        # stay the last to replay.
+        if markdown_text or chunks:
+            self._pending.record(markdown_text=markdown_text, chunks=chunks)
         self._end_dropped = False
         if self._streamer is None:
             self._streamer = await self._new_streamer()
         try:
             with self._noticing_closed():
                 try:
-                    await self._streamer.stop(
+                    await self._close(
                         markdown_text=markdown_text, chunks=chunks, metadata=metadata
                     )
                 except SlackApiError as error:
                     if not is_message_too_long(error):
                         raise
                     await self._rotate()
-                    await self._require_streamer().stop(metadata=metadata)
+                    await self._close(metadata=metadata)
                 else:
                     self._pending.clear()
         except (aiohttp.ClientError, TimeoutError):
             self._maybe_closed = True
             self._start_unanswered |= self.ts is None
+            raise
+
+    async def _close(
+        self,
+        *,
+        markdown_text: str | None = None,
+        chunks: list[dict] | None = None,
+        metadata: dict | None = None,
+    ) -> None:
+        """Close the current message with what the SDK helper holds and is given."""
+        try:
+            await self._require_streamer().stop(
+                markdown_text=markdown_text, chunks=chunks, metadata=metadata
+            )
+        except (aiohttp.ClientError, TimeoutError):
+            # With no message yet, the call opened one, which carries nothing.
+            self._end_unanswered |= self.ts is not None
             raise
 
     async def close_unfinished(self, *, markdown_text: str) -> None:
@@ -299,13 +326,19 @@ class RotatingChatStream:
         self._text = ""
         self._streamer = await self._new_streamer()
         self._end_dropped = bool(replay)
+        self._end_unanswered = False
+        self._end_in_start = False
         if fence is not None:
             await self._append_to_streamer(markdown_text=fence + "\n", chunks=None)
         for item in replay:
             self._end_dropped = item is not replay[-1]
-            await self._append_to_streamer(
-                markdown_text=item.markdown_text, chunks=item.chunks
-            )
+            try:
+                await self._append_to_streamer(
+                    markdown_text=item.markdown_text, chunks=item.chunks
+                )
+            except (aiohttp.ClientError, TimeoutError):
+                self._end_in_start = not self._end_dropped and self.ts is None
+                raise
 
     async def _append_or_rotate(
         self, *, markdown_text: str | None, chunks: list[dict] | None = None
@@ -439,7 +472,8 @@ async def report_reply_failure(
     can get no answer too, leaving it open with no timestamp to close it
     by: the thread is read for it, and it is closed with the note. The
     message can be full as well, and the note then goes in a new one, or is
-    posted when no new one opens.
+    posted when no new one opens. The note is posted too when Slack says the
+    message is no longer streaming and no close with the note went unanswered.
 
     Args:
         client (AsyncWebClient): The Slack Web API client.
@@ -457,6 +491,7 @@ async def report_reply_failure(
     # even when its message never opened because opening it failed.
     if streamer is not None:
         _open_streams.discard(streamer)
+    note_in_start = False
     if streamer is not None and streamer.ts is not None:
 
         async def close_with_note() -> None:
@@ -477,13 +512,16 @@ async def report_reply_failure(
         closed_before = streamer._maybe_closed
         try:
             closed = await _close_even_if_refused(close_with_note, close_again)
-            if closed or not closed_before:
+            if closed or (streamer._end_unanswered and not closed_before):
                 return
         except Exception:
             logger.debug("Failed to stop the stream", exc_info=True)
+        note_in_start = streamer._end_in_start
     if streamer is not None and streamer.ts is None and streamer._start_unanswered:
         try:
-            if await _close_unanswered_start(client, channel_id, thread_ts, text):
+            if await _close_unanswered_start(
+                client, channel_id, thread_ts, None if note_in_start else text
+            ):
                 return
         except Exception:
             logger.debug(
@@ -493,7 +531,7 @@ async def report_reply_failure(
 
 
 async def _close_unanswered_start(
-    client: AsyncWebClient, channel_id: str, thread_ts: str, text: str
+    client: AsyncWebClient, channel_id: str, thread_ts: str, text: str | None
 ) -> bool:
     """
     Find a message opened with no answer, and close it with the note.
@@ -505,10 +543,12 @@ async def _close_unanswered_start(
         client (AsyncWebClient): The Slack Web API client.
         channel_id (str): The ID of the channel the reply belongs in.
         thread_ts (str): The timestamp of the thread the reply belongs in.
-        text (str): The note.
+        text (str | None): The note, or None when the message was opened with
+            it.
 
     Returns:
-        bool: True when such a message was found and closed.
+        bool: True when such a message was found and closed, or was found and
+            holds the note already.
     """
     response = await client.conversations_replies(
         channel=channel_id, ts=thread_ts, limit=MAX_THREAD_REPLIES
@@ -517,6 +557,18 @@ async def _close_unanswered_start(
     ts = unheld_streaming_message(response.get("messages", []), held)
     if ts is None:
         return False
+
+    if text is None:
+
+        async def close() -> None:
+            await client.chat_stopStream(channel=channel_id, ts=ts)
+
+        try:
+            await _close_even_if_refused(close, close)
+        except Exception:
+            # Slack closes it itself some minutes later.
+            logger.debug("Failed to close a message with its note", exc_info=True)
+        return True
 
     async def close_with_note() -> None:
         await client.chat_stopStream(
