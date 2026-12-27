@@ -54,6 +54,7 @@ def test_one_close_that_fails_leaves_the_other_replies_closed_with_the_note():
         # The writers carry on, unaware the replies are over.
         for stream in streams:
             await stream.append(markdown_text=" More.")
+            await stream.upload_file(name="late.txt", data=b"late")
             await stream.stop(markdown_text=" Done.")
 
     runs = run(
@@ -68,6 +69,7 @@ def test_one_close_that_fails_leaves_the_other_replies_closed_with_the_note():
     assert all(SHUTDOWN_TEXT in text for text in closed.values())
     assert not any("More." in text or "Done." in text for text in closed.values())
     assert not slack.posts
+    assert not slack.files
     assert not slack.open
     assert not _open_streams
 

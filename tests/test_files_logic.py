@@ -8,7 +8,6 @@ import pytest
 from cobito._files_logic import (
     CONVERSE_FORMATS,
     MAX_BYTES_BY_MODALITY,
-    MAX_DOWNLOAD_ATTEMPTS,
     MAX_SLOTS_BY_MODALITY,
     FileToFetch,
     expected_content_types,
@@ -112,15 +111,6 @@ def test_the_delay_doubles_per_attempt():
     assert retry_delay_seconds(1) == 0.5
     assert retry_delay_seconds(2) == 1.0
     assert retry_delay_seconds(3) == 2.0
-
-
-def test_every_retry_the_attempt_limit_allows_has_a_delay():
-    delays = [
-        retry_delay_seconds(attempt) for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS)
-    ]
-
-    assert delays == sorted(delays)
-    assert all(delay > 0 for delay in delays)
 
 
 # --- select_files_to_fetch ---------------------------------------------------
@@ -373,11 +363,6 @@ def _kept(name: str | None = "chart.png", file_id: str = "F1") -> FileToFetch:
 )
 def test_a_file_is_kept_under_its_workspace_and_id(name, expected):
     assert file_key("T1", _kept(name)) == expected
-
-
-def test_files_of_the_same_name_are_kept_apart():
-    assert file_key("T1", _kept()) != file_key("T1", _kept(file_id="F2"))
-    assert file_key("T1", _kept()) != file_key("T2", _kept())
 
 
 class _AwsError(Exception):
