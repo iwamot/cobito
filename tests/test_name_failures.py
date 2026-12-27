@@ -1,11 +1,11 @@
 """What looking up a thread's names leaves when a lookup fails.
 
 `DisplayNames.fetch` looks up three people. Each run fails one of the
-lookups, at every position and in every way Slack can fail it. Whatever
-fails, the lookup raises nothing and gives the names that were found. What
-it remembers decides the next turn: an ID that names nobody is not asked
-again, a passing failure is, and without the users:read scope nothing is
-asked any more, in this lookup or later.
+lookups, at every position and in every way Slack can fail it, or all of
+them. Whatever fails, the lookup raises nothing and gives the names that
+were found. What it remembers decides the next turn: an ID that names
+nobody is not asked again, a passing failure is, and without the
+users:read scope nothing is asked any more, in this lookup or later.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 
 import aiohttp
-from footfault import Boundary, Case, cases, check, only_when, raises, restores
+from footfault import Failure, Patch, Result, check, run
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from test_reply_failures import response, slack_error
@@ -22,12 +22,12 @@ from cobito._names import DisplayNames
 
 PEOPLE = {"U1": "alice", "U2": "bob", "U3": "carol"}
 
-NO_SCOPE = raises(lambda: slack_error("missing_scope"))
-NOBODY = raises(lambda: slack_error("user_not_found"))
+NO_SCOPE = Failure(slack_error("missing_scope"))
+NOBODY = Failure(slack_error("user_not_found"))
 PASSING = [
-    raises(lambda: slack_error("ratelimited")),
-    raises(lambda: aiohttp.ServerDisconnectedError()),
-    raises(TimeoutError),
+    Failure(slack_error("ratelimited")),
+    Failure(aiohttp.ServerDisconnectedError()),
+    Failure(TimeoutError),
 ]
 
 
@@ -46,38 +46,37 @@ def test_a_failed_lookup_gives_the_names_found_and_remembers_only_what_lasts():
     def look_up() -> dict[str, str]:
         return asyncio.run(names.fetch(slack, list(PEOPLE)))
 
-    boundary = Boundary(People, "users_info", failures=[NO_SCOPE, NOBODY, *PASSING])
-    runs = cases(look_up, [boundary], before=restores(names))
+    lookup = Patch(People.users_info, failures=[NO_SCOPE, NOBODY, *PASSING])
+    runs = run(look_up, [lookup], reset=[names])
     happy = next(runs)
-    assert happy.result == PEOPLE
+    assert happy.return_value == PEOPLE
 
-    def failed(case: Case[dict[str, str]]) -> str:
-        assert case.failed_call is not None and case.failure is not None
-        return str(case.failed_call.kwargs["user"])
+    def failed(result: Result[dict[str, str]]) -> list[str]:
+        return [str(call.kwargs["user"]) for call in result.failed_calls()]
 
-    def asked(case: Case[dict[str, str]]) -> list[str]:
-        return [str(call.kwargs["user"]) for call in case.calls]
+    def asked(result: Result[dict[str, str]]) -> list[str]:
+        return [str(call.kwargs["user"]) for call in result.calls()]
 
-    def the_lookup_gives_the_names_that_were_found(case: Case[dict[str, str]]):
-        found = {uid: PEOPLE[uid] for uid in asked(case) if uid != failed(case)}
-        assert case.result == found
+    def the_lookup_gives_the_names_that_were_found(result: Result[dict[str, str]]):
+        found = {uid: PEOPLE[uid] for uid in asked(result) if uid not in failed(result)}
+        assert result.return_value == found
 
-    def without_the_scope_nothing_is_asked_any_more(case: Case[dict[str, str]]):
-        only_when(case.failure is NO_SCOPE)
-        assert asked(case)[-1] == failed(case)
-        assert names.to_look_up(list(PEOPLE)) == []
+    def without_the_scope_nothing_is_asked_any_more(result: Result[dict[str, str]]):
+        if NO_SCOPE in result.failures():
+            assert asked(result)[-1:] == failed(result)
+            assert names.to_look_up(list(PEOPLE)) == []
 
-    def any_other_failure_leaves_the_rest_asked(case: Case[dict[str, str]]):
-        only_when(case.failure is not NO_SCOPE)
-        assert asked(case) == list(PEOPLE)
+    def any_other_failure_leaves_the_rest_asked(result: Result[dict[str, str]]):
+        if NO_SCOPE not in result.failures():
+            assert asked(result) == list(PEOPLE)
 
-    def an_id_that_names_nobody_is_not_asked_again(case: Case[dict[str, str]]):
-        only_when(case.failure is NOBODY)
-        assert names.to_look_up(list(PEOPLE)) == []
+    def an_id_that_names_nobody_is_not_asked_again(result: Result[dict[str, str]]):
+        if NOBODY in result.failures():
+            assert names.to_look_up(list(PEOPLE)) == []
 
-    def a_passing_failure_is_asked_again(case: Case[dict[str, str]]):
-        only_when(case.failure is not NO_SCOPE and case.failure is not NOBODY)
-        assert names.to_look_up(list(PEOPLE)) == [failed(case)]
+    def a_passing_failure_is_asked_again(result: Result[dict[str, str]]):
+        if NO_SCOPE not in result.failures() and NOBODY not in result.failures():
+            assert names.to_look_up(list(PEOPLE)) == failed(result)
 
     checked = check(
         runs,
@@ -87,4 +86,5 @@ def test_a_failed_lookup_gives_the_names_found_and_remembers_only_what_lasts():
         an_id_that_names_nobody_is_not_asked_again,
         a_passing_failure_is_asked_again,
     )
-    assert checked == len(happy.calls) * 5
+    # Each lookup in each way, and all of them at once.
+    assert checked == len(happy.calls()) * 5 + 1

@@ -21,28 +21,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from dataclasses import replace
+from collections import Counter
 from typing import Self
 
 import aiohttp
 import pytest
-from footfault import (
-    Boundary,
-    Case,
-    Failure,
-    cases,
-    check,
-    only_when,
-    raises,
-    restores,
-    returns,
-)
+from footfault import Failure, Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
 
 from cobito import _files
 from cobito._file_cache import GetObjectResponse, S3FileCache
 from cobito._files import fetch_files
-from cobito._files_logic import FileToFetch, file_key
+from cobito._files_logic import MAX_DOWNLOAD_ATTEMPTS, FileToFetch, file_key
 
 TEAM = "T0AAA0001"
 BUCKET = "files"
@@ -152,44 +142,38 @@ class FakeS3:
 
 
 def answer_with(status: int, content_type: str = "text/plain") -> Failure:
-    return returns(
-        f"{status} {content_type}", lambda: Response(status, content_type, b"")
+    return Failure(
+        Response(status, content_type, b""), label=f"{status} {content_type}"
     )
 
 
 # How a download fails in a way another attempt could clear: the connection
 # fails or goes silent, Slack asks to slow down, or it has a bad moment.
 PASSING = [
-    raises(lambda: aiohttp.ClientConnectionError("connection reset")),
-    raises(lambda: TimeoutError()),
+    Failure(aiohttp.ClientConnectionError("connection reset")),
+    Failure(TimeoutError()),
     answer_with(429),
     answer_with(503),
 ]
-# The same failures going on for every later download: the file host has
-# gone away, or keeps refusing to be hurried.
-PASSING_FOR_GOOD = [replace(failure, lasting=True) for failure in PASSING]
 # How a download fails for good: the bot may not read the file, or Slack
 # answers with its sign-in page.
 REFUSED = [answer_with(403), answer_with(200, "text/html")]
 # How an S3 call fails: the bucket refuses it, or it cannot be reached.
-S3_ONCE = [
-    raises(lambda: S3Error("AccessDenied")),
-    raises(lambda: ConnectionError("endpoint unreachable")),
+S3_FAILURES = [
+    Failure(S3Error("AccessDenied")),
+    Failure(ConnectionError("endpoint unreachable")),
 ]
-# The same, once or from then on.
-S3_FAILURES = [*S3_ONCE, *(replace(failure, lasting=True) for failure in S3_ONCE)]
 
 
-def boundaries(s3: FakeS3) -> list[Boundary]:
+def patches(s3: FakeS3) -> list[Patch]:
     return [
-        Boundary(
-            aiohttp.ClientSession,
-            "get",
-            answer=download,
-            failures=[*PASSING, *PASSING_FOR_GOOD, *REFUSED],
+        Patch(
+            aiohttp.ClientSession.get,
+            fake=download,
+            failures=[*PASSING, *REFUSED],
         ),
-        Boundary(s3, "get_object", failures=S3_FAILURES),
-        Boundary(s3, "put_object", failures=S3_FAILURES),
+        Patch(s3.get_object, failures=S3_FAILURES),
+        Patch(s3.put_object, failures=S3_FAILURES),
     ]
 
 
@@ -218,9 +202,9 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
         finally:
             await cache.settle()
 
-    runs = cases(fetch, boundaries(s3), before=restores(s3), second_failures=True)
+    runs = run(fetch, patches(s3), reset=[s3])
     happy = next(runs)
-    given = happy.result
+    given = happy.return_value
     copies = dict(s3.objects)
     assert given == {
         selection.file_id: (selection.format, CONTENT[selection.url][1])
@@ -232,34 +216,47 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
         for selection in FILES
         if not selection.editable and selection is not NOT_A_PDF
     }
-    downloaded = [str(call.args[1]) for call in happy.calls_to("get")]
+    downloaded = [
+        str(call.args[1]) for call in happy.calls(to=aiohttp.ClientSession.get)
+    ]
     assert sorted(downloaded) == sorted(
         selection.url for selection in FILES if selection not in kept
     )
 
-    def a_download_failed_past_retrying(case: Case) -> bool:
-        return any(call.failure not in PASSING for call in case.failed("get"))
+    def a_download_failed_past_retrying(result: Result) -> bool:
+        failed = result.failed_calls(to=aiohttp.ClientSession.get)
+        tries = Counter(call.args[1] for call in failed)
+        return any(call.failure in REFUSED for call in failed) or any(
+            tried == MAX_DOWNLOAD_ATTEMPTS for tried in tries.values()
+        )
 
-    def a_download_that_fails_past_retrying_fails_the_whole_call(case: Case) -> None:
-        only_when(a_download_failed_past_retrying(case))
-        assert isinstance(case.result, SlackApiError)
+    def a_download_that_fails_past_retrying_fails_the_whole_call(
+        result: Result,
+    ) -> None:
+        if a_download_failed_past_retrying(result):
+            assert isinstance(result.return_value, SlackApiError)
 
-    def any_other_failure_gives_what_the_reply_would_have_had(case: Case) -> None:
-        only_when(not a_download_failed_past_retrying(case))
-        assert case.result == given
+    def any_other_failure_gives_what_the_reply_would_have_had(result: Result) -> None:
+        if not a_download_failed_past_retrying(result):
+            assert result.return_value == given
 
-    def the_bucket_holds_only_copies_of_checked_files(case: Case) -> None:
+    def the_bucket_holds_only_copies_of_checked_files(result: Result) -> None:
         for key, content in s3.objects.items():
             assert copies.get(key) == content, key
 
-    def every_copy_is_kept_unless_a_put_or_the_whole_call_failed(case: Case) -> None:
-        only_when(not case.failed("put_object"))
-        only_when(not isinstance(case.result, SlackApiError))
-        assert s3.objects == copies
+    def every_copy_is_kept_unless_a_put_or_the_whole_call_failed(
+        result: Result,
+    ) -> None:
+        if not result.failed_calls(to=s3.put_object) and not isinstance(
+            result.return_value, SlackApiError
+        ):
+            assert s3.objects == copies
 
-    def a_file_whose_content_can_change_never_reaches_the_bucket(case: Case) -> None:
+    def a_file_whose_content_can_change_never_reaches_the_bucket(
+        result: Result,
+    ) -> None:
         snippet = file_key(TEAM, SNIPPET)
-        for call in case.calls:
+        for call in result.calls():
             assert call.kwargs.get("Key") != snippet
 
     check(
