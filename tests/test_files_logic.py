@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from itertools import permutations, product
+from itertools import pairwise, permutations, product
 
 import pytest
 
 from cobito._files_logic import (
     CONVERSE_FORMATS,
+    FILE_KEY_PREFIX,
     MAX_BYTES_BY_MODALITY,
     MAX_SLOTS_BY_MODALITY,
     FileToFetch,
     expected_content_types,
+    file_content_type,
     file_key,
     is_retryable_status,
     parse_file_input_modalities,
@@ -50,67 +52,60 @@ def _file(
 # --- parse_file_input_modalities ----------------------------------------------
 
 
-def test_parse_file_input_modalities_splits_and_normalizes():
-    assert parse_file_input_modalities("image, DOCUMENT ,video,,image") == (
-        "image",
-        "document",
-        "video",
-    )
+def test_the_modalities_are_those_named_once_each_in_order():
+    tokens = {
+        "image": "image",
+        " IMAGE ": "image",
+        "Document": "document",
+        "video": "video",
+        "": None,
+        "  ": None,
+    }
+    for count in range(1, 5):
+        for named in product(tokens, repeat=count):
+            meant = [tokens[token] for token in named if tokens[token]]
+
+            assert parse_file_input_modalities(",".join(named)) == tuple(
+                dict.fromkeys(meant)
+            ), named
 
 
-def test_parse_file_input_modalities_empty_means_disabled():
-    assert parse_file_input_modalities("") == ()
-    assert parse_file_input_modalities(" , ") == ()
+def test_a_value_naming_anything_else_is_refused_saying_what():
+    for unknown, before, after in product(
+        ("png", "images", "image document"), ("", "image,"), ("", ",video", ",")
+    ):
+        with pytest.raises(ValueError, match=f"unsupported modality '{unknown}'"):
+            parse_file_input_modalities(before + unknown + after)
 
 
-def test_parse_file_input_modalities_rejects_unknown_modality():
-    with pytest.raises(ValueError, match="unsupported modality 'png'"):
-        parse_file_input_modalities("image,png")
+# --- expected_content_types / file_content_type -------------------------------
 
 
-# --- expected_content_types --------------------------------------------------
+def test_a_download_may_come_as_its_formats_types_and_only_a_pdf_as_plain_bytes():
+    for name, (_, mime_types) in CONVERSE_FORMATS.items():
+        expected = expected_content_types(name)
+
+        assert expected[: len(mime_types)] == list(mime_types)
+        assert expected[len(mime_types) :] == (
+            ["binary/octet-stream"] if name == "pdf" else []
+        )
+        assert file_content_type(_kept(file_format=name)) in mime_types
 
 
-def test_expected_content_types_are_the_mapped_mime_types():
-    assert expected_content_types("png") == ["image/png"]
-    assert expected_content_types("mp4") == ["video/mp4"]
+# --- is_retryable_status / retry_delay_seconds --------------------------------
 
 
-def test_expected_content_types_for_pdf_allow_generic_binary():
-    assert expected_content_types("pdf") == ["application/pdf", "binary/octet-stream"]
+def test_only_slowing_down_and_server_failures_are_worth_another_attempt():
+    retryable = [status for status in range(100, 1000) if is_retryable_status(status)]
+
+    assert retryable == [429, *range(500, 600)]
 
 
-# --- is_retryable_status -----------------------------------------------------
+def test_the_delay_starts_at_half_a_second_and_doubles_per_attempt():
+    delays = [retry_delay_seconds(attempt) for attempt in range(1, 20)]
 
-
-def test_rate_limiting_is_worth_another_attempt():
-    assert is_retryable_status(429) is True
-
-
-def test_server_side_failures_are_worth_another_attempt():
-    assert is_retryable_status(500) is True
-    assert is_retryable_status(503) is True
-    assert is_retryable_status(599) is True
-
-
-def test_a_refusal_stays_a_refusal():
-    assert is_retryable_status(401) is False
-    assert is_retryable_status(403) is False
-    assert is_retryable_status(404) is False
-
-
-def test_statuses_outside_the_server_range_are_not_retried():
-    assert is_retryable_status(302) is False
-    assert is_retryable_status(600) is False
-
-
-# --- retry_delay_seconds -----------------------------------------------------
-
-
-def test_the_delay_doubles_per_attempt():
-    assert retry_delay_seconds(1) == 0.5
-    assert retry_delay_seconds(2) == 1.0
-    assert retry_delay_seconds(3) == 2.0
+    assert delays[0] == 0.5
+    assert all(b == 2 * a for a, b in pairwise(delays))
 
 
 # --- select_files_to_fetch ---------------------------------------------------
@@ -289,80 +284,58 @@ def test_each_modality_takes_the_newest_files_its_slots_hold():
 # --- select_files ---------------------------------------------------------------
 
 
-def test_select_files_is_off_with_no_modalities():
-    replies = [{"user": "U1", "files": [_file("F1", "image/png")]}]
-
-    assert (
-        select_files(
-            replies,
-            bot_user_id="U_BOT",
-            bot_scopes=["files:read"],
-            allowed_modalities=(),
-        )
-        == []
-    )
-
-
-def test_select_files_needs_the_files_read_scope():
-    replies = [{"user": "U1", "files": [_file("F1", "image/png")]}]
-
-    for scopes in (None, [], ["chat:write"]):
-        assert (
-            select_files(
+def test_files_are_selected_within_the_limits_once_the_bot_may_read_them():
+    for shapes in product(_REPLY_SHAPES, repeat=2):
+        replies = list(shapes)
+        for scopes, allowed in product(
+            (None, [], ["chat:write"], ["files:read"], ["chat:write", "files:read"]),
+            ((), ("image",), ALL_MODALITIES),
+        ):
+            selected = select_files(
                 replies,
                 bot_user_id="U_BOT",
                 bot_scopes=scopes,
-                allowed_modalities=ALL_MODALITIES,
+                allowed_modalities=allowed,
             )
-            == []
-        )
 
-
-def test_select_files_selects_within_the_limits():
-    replies = [
-        {"user": "U_BOT", "files": [_file("F_BOT", "image/png")]},
-        {"user": "U1", "files": [_file("F1", "image/png"), _file("F2", "video/mp4")]},
-    ]
-
-    selected = select_files(
-        replies,
-        bot_user_id="U_BOT",
-        bot_scopes=["chat:write", "files:read"],
-        allowed_modalities=("image",),
-    )
-
-    assert [s.file_id for s in selected] == ["F1"]
+            readable = scopes is not None and "files:read" in scopes
+            assert selected == (
+                _select(replies, allowed_modalities=allowed) if readable else []
+            ), (replies, scopes, allowed)
 
 
 # --- file_key / s3_error_code ------------------------------------------------
 
 
-def _kept(name: str | None = "chart.png", file_id: str = "F1") -> FileToFetch:
+def _kept(
+    name: str | None = "chart.png", file_id: str = "F1", file_format: str = "png"
+) -> FileToFetch:
     return FileToFetch(
         file_id=file_id,
         url=f"https://files.slack.com/files-pri/T1-{file_id}/chart.png",
         modality="image",
-        format="png",
+        format=file_format,
         name=name,
         editable=False,
     )
 
 
-@pytest.mark.parametrize(
-    ("name", "expected"),
-    [
-        # The name comes last, so whoever is handed the object can tell its
-        # type from it.
-        ("chart.png", "slack-files/T1/F1/chart.png"),
-        # A name with a space or a non-ASCII letter is kept as Slack gives it.
-        ("月次 レポート.png", "slack-files/T1/F1/月次 レポート.png"),
+def test_every_file_is_kept_apart_under_its_workspace_and_ends_with_its_name():
+    keys: set[str] = set()
+    files = list(
+        product(("T1", "T2"), ("F1", "F2"), ("chart.png", "月次 レポート.png", None))
+    )
+    for team_id, file_id, name in files:
+        key = file_key(team_id, _kept(name, file_id))
+
+        assert key.startswith(f"{FILE_KEY_PREFIX}{team_id}/")
         # A file without a name is named by its ID.
-        (None, "slack-files/T1/F1/F1"),
-        ("", "slack-files/T1/F1/F1"),
-    ],
-)
-def test_a_file_is_kept_under_its_workspace_and_id(name, expected):
-    assert file_key("T1", _kept(name)) == expected
+        assert key.endswith("/" + (name or file_id))
+        assert file_key(team_id, _kept("", file_id)) == file_key(
+            team_id, _kept(None, file_id)
+        )
+        keys.add(key)
+    assert len(keys) == len(files)
 
 
 class _AwsError(Exception):
@@ -371,20 +344,14 @@ class _AwsError(Exception):
         self.response = response
 
 
-@pytest.mark.parametrize(
-    ("error", "expected"),
-    [
-        # What botocore's ClientError carries for a key not kept yet.
-        (_AwsError({"Error": {"Code": "NoSuchKey"}}), "NoSuchKey"),
-        # And for one read without s3:ListBucket.
-        (_AwsError({"Error": {"Code": "AccessDenied"}}), "AccessDenied"),
-        # Errors that carry no code: a connection failure, and shapes
-        # botocore does not make.
-        (TimeoutError(), None),
-        (_AwsError(None), None),
-        (_AwsError({}), None),
-        (_AwsError({"Error": "NoSuchKey"}), None),
-    ],
-)
-def test_the_aws_error_code_is_read_from_the_error(error, expected):
-    assert s3_error_code(error) == expected
+def test_the_aws_error_code_is_read_wherever_there_is_one():
+    # AccessDenied is what a key not kept answers without s3:ListBucket.
+    for code, more in product(("NoSuchKey", "AccessDenied"), ({}, {"Message": "x"})):
+        error = _AwsError({"Error": {"Code": code, **more}, "ResponseMetadata": {}})
+        assert s3_error_code(error) == code
+    # A connection failure, and shapes botocore does not make.
+    for error in (
+        TimeoutError(),
+        *(_AwsError(r) for r in (None, {}, "x", {"Error": "NoSuchKey"}, {"Error": {}})),
+    ):
+        assert s3_error_code(error) is None

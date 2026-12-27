@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from itertools import product
 
 import pytest
 
@@ -15,112 +16,74 @@ from cobito._requests_logic import (
 from cobito._thread_logic import OPENING_METADATA
 
 BOT = "UBOT00001"
+_MISSING = object()
+
+# What a field can be sent as, JSON's other kinds of value among them.
+VALUES = ("", "hi", "二行\n目", _MISSING, None, 1796208575.627849, True, ["hi"], {})
 
 
-def test_a_full_request_is_read_whole():
-    body = json.dumps(
-        {
-            "channel": "C1",
-            "prompt": "Summarize yesterday's issues.",
-            "slack_message": "Yesterday's issues",
-            "thread_ts": "1796208575.627849",
+def test_a_body_is_read_whole_exactly_when_its_fields_are_strings():
+    for channel, prompt, slack_message, thread_ts in product(VALUES, repeat=4):
+        fields = {
+            "channel": channel,
+            "prompt": prompt,
+            "slack_message": slack_message,
+            "thread_ts": thread_ts,
+            # A user included: a request is nobody's, whoever it names.
+            "user": "U1",
+            "priority": 3,
         }
-    )
-
-    assert parse_queued_request(body) == QueuedRequest(
-        channel="C1",
-        prompt="Summarize yesterday's issues.",
-        slack_message="Yesterday's issues",
-        thread_ts="1796208575.627849",
-    )
-
-
-def test_a_request_needs_only_a_channel_and_a_prompt():
-    body = json.dumps({"channel": "C1", "prompt": "hi"})
-
-    assert parse_queued_request(body) == QueuedRequest(channel="C1", prompt="hi")
-
-
-def test_optional_fields_sent_as_null_are_absent():
-    body = json.dumps(
-        {"channel": "C1", "prompt": "hi", "slack_message": None, "thread_ts": None}
-    )
-
-    assert parse_queued_request(body) == QueuedRequest(channel="C1", prompt="hi")
+        body = json.dumps({k: v for k, v in fields.items() if v is not _MISSING})
+        required = [channel, prompt]
+        optional = [
+            None if value is _MISSING else value for value in (slack_message, thread_ts)
+        ]
+        if all(isinstance(v, str) for v in required) and all(
+            v is None or isinstance(v, str) for v in optional
+        ):
+            request = parse_queued_request(body)
+            assert [request.channel, request.prompt] == required
+            assert [request.slack_message, request.thread_ts] == optional
+        else:
+            with pytest.raises(NotARequestError):
+                parse_queued_request(body)
 
 
-def test_keys_a_request_does_not_have_are_left_alone():
-    # A user included: a request is nobody's, whoever it names.
-    body = json.dumps({"channel": "C1", "prompt": "hi", "priority": 3, "user": "U1"})
-
-    assert parse_queued_request(body) == QueuedRequest(channel="C1", prompt="hi")
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "not json",
-        json.dumps(["C1", "hi"]),
-        json.dumps("hi"),
-        json.dumps({"prompt": "hi"}),
-        json.dumps({"channel": "C1"}),
-        # The body requests had before they told the prompt from the post.
-        json.dumps({"channel": "C1", "text": "hi", "title": "Hi"}),
-        json.dumps({"channel": 1, "prompt": "hi"}),
-        json.dumps({"channel": "C1", "prompt": ["hi"]}),
-        json.dumps({"channel": "C1", "prompt": "hi", "slack_message": 1}),
-        json.dumps({"channel": "C1", "prompt": "hi", "thread_ts": 1796208575.627849}),
-    ],
-)
-def test_a_body_that_is_not_a_request_is_refused(body):
-    with pytest.raises(NotARequestError):
-        parse_queued_request(body)
+def test_a_body_that_is_not_an_object_is_refused():
+    for body in ("", "not json", "{", "null", "1", '"hi"', '["C1", "hi"]', "[]"):
+        with pytest.raises(NotARequestError):
+            parse_queued_request(body)
 
 
-@pytest.mark.parametrize(
-    "slack_message, expected",
-    [
-        ("**Issues**, as *asked*", "**Issues**, as *asked*"),
-        # Without one, the prompt as it came, lines and all.
-        (None, "Line one\n\nLine two"),
-        ("", "Line one\n\nLine two"),
-    ],
-)
-def test_the_opening_post_reads_the_slack_message_or_else_the_prompt(
-    slack_message, expected
-):
-    request = QueuedRequest("C1", "Line one\n\nLine two", slack_message)
-
-    assert opening_text(request) == expected
+def test_the_opening_post_reads_the_slack_message_or_else_the_prompt():
+    for prompt, slack_message in product(
+        ("hi", "Line one\n\nLine two"), (None, "", "**Issues**, as *asked*")
+    ):
+        request = QueuedRequest("C1", prompt, slack_message)
+        assert opening_text(request) == (slack_message if slack_message else prompt)
 
 
-PERSONS = {"user": "U0AAA", "text": "hello", "ts": "1.0"}
-OPENING = {"user": BOT, "text": "posted", "ts": "2.0", "metadata": OPENING_METADATA}
+def test_a_request_ends_the_conversation_and_its_posted_prompt_gives_way():
+    person = {"user": "U0AAA", "text": "hello"}
+    answer = {"user": BOT, "text": "answer"}
+    opening = {"user": BOT, "text": "posted", "metadata": OPENING_METADATA}
+    for count in range(1, 6):
+        for kinds in product((person, answer, opening), repeat=count):
+            for slack_message in ("posted", "", None):
+                replies = [{**kind, "ts": f"{n}.0"} for n, kind in enumerate(kinds)]
+                before = deepcopy(replies)
 
+                *kept, asked = add_request(
+                    replies,
+                    QueuedRequest("C1", "Do it.", slack_message),
+                    bot_user_id=BOT,
+                )
 
-@pytest.mark.parametrize(
-    "replies, slack_message, expected",
-    [
-        # The message the thread shows, and then what the agent is asked.
-        ([OPENING], "posted", ["posted", "Do it."]),
-        ([PERSONS, OPENING], "posted", ["hello", "posted", "Do it."]),
-        # A posted prompt gives way to the prompt itself.
-        ([OPENING], None, ["Do it."]),
-        ([PERSONS, OPENING], None, ["hello", "Do it."]),
-        # An earlier request's opening stays.
-        ([OPENING, PERSONS, OPENING], "", ["posted", "hello", "Do it."]),
-        # Someone wrote before the thread was read.
-        ([OPENING, PERSONS], None, ["hello", "Do it."]),
-        ([OPENING, PERSONS], "posted", ["posted", "hello", "Do it."]),
-    ],
-)
-def test_a_request_ends_the_conversation(replies, slack_message, expected):
-    before = deepcopy(replies)
-
-    result = add_request(
-        replies, QueuedRequest("C1", "Do it.", slack_message), bot_user_id=BOT
-    )
-
-    assert [reply["text"] for reply in result] == expected
-    assert result[-1] == {"text": "Do it.", "ts": replies[-1]["ts"]}
-    assert replies == before
+                assert replies == before
+                assert asked == {"text": "Do it.", "ts": replies[-1]["ts"]}
+                gone = [reply for reply in replies if reply not in kept]
+                openings = [r for r in replies if r.get("metadata")]
+                # An opening that says something else than the prompt stays,
+                # and so do those of earlier requests.
+                assert gone == ([] if slack_message else openings[-1:])
+                assert kept == [reply for reply in replies if reply not in gone]

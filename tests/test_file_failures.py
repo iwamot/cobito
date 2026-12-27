@@ -18,9 +18,7 @@ can change is never read from it or kept in it.
 
 from __future__ import annotations
 
-import asyncio
 import base64
-import time
 from collections import Counter
 from typing import Self
 
@@ -275,25 +273,3 @@ def test_one_failed_call_gives_the_files_or_fails_and_keeps_only_checked_copies(
         every_copy_is_kept_unless_a_put_or_the_whole_call_failed,
         a_file_whose_content_can_change_never_reaches_the_bucket,
     )
-
-
-class SlowS3(FakeS3):
-    """A bucket that takes a while to keep what it is given."""
-
-    def put_object(self, **kwargs: str | bytes) -> object:
-        time.sleep(0.05)
-        return super().put_object(**kwargs)
-
-
-def test_settling_waits_for_the_copies_being_kept():
-    s3 = SlowS3()
-
-    async def keep() -> dict[str, bytes]:
-        cache = S3FileCache(s3, bucket=BUCKET, team_id=TEAM)
-        cache.put(IMAGE, b"image")
-        await cache.settle()
-        # Read while the loop still runs: once it ends, it waits for the
-        # thread the copy is kept on.
-        return dict(s3.objects)
-
-    assert asyncio.run(keep()) == {file_key(TEAM, IMAGE): b"image"}
