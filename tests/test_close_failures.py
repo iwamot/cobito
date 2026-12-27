@@ -21,7 +21,7 @@ from test_reply_failures import (
     slack_error,
 )
 
-from cobito._stream import (
+from cobito._stream_service import (
     _close_even_if_refused,
     _close_making_sure,
     _close_unanswered_start,

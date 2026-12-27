@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from itertools import product
 
-from cobito._resend import (
+from cobito._resend_logic import (
     apply_history_cut,
     drop_older_replies,
     history_cut_metadata,

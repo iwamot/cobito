@@ -19,15 +19,15 @@ import pytest
 from footfault import Failure, Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
 
-from cobito import _files
-from cobito._file_cache import GetObjectResponse
-from cobito._files import (
+from cobito import _files_service
+from cobito._file_cache_service import GetObjectResponse
+from cobito._files_logic import MAX_DOWNLOAD_ATTEMPTS, FileToFetch
+from cobito._files_service import (
     _download_slack_file,
     _read_slack_file,
     _TransientDownloadError,
     fetch_files,
 )
-from cobito._files_logic import MAX_DOWNLOAD_ATTEMPTS, FileToFetch
 
 TEAM = "T0AAA0001"
 BUCKET = "files"
@@ -198,7 +198,7 @@ def failed_for_good(result: Result) -> bool:
 def test_fetching_gives_the_files_or_raises_and_keeps_only_checked_copies(
     kept: list[FileToFetch], monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
+    monkeypatch.setattr(_files_service, "retry_delay_seconds", lambda _: 0)
     cache = Copies(kept)
     runs = run(
         fetch_files,
@@ -281,7 +281,7 @@ def asked(session: aiohttp.ClientSession) -> dict[str, object]:
 def test_a_download_is_tried_again_only_while_that_could_help(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
+    monkeypatch.setattr(_files_service, "retry_delay_seconds", lambda _: 0)
     get = Patch(aiohttp.ClientSession.get, fake=download, failures=[*PASSING, *REFUSED])
     runs = run(_download_slack_file, [get], kwargs=asked(asyncio.run(closed_session())))
     content = next(runs).return_value

@@ -10,7 +10,7 @@ from cobito._render_logic import (
     plan_event,
     plan_finish,
 )
-from cobito._tools import Thinking, ToolUse
+from cobito._tools_logic import Thinking, ToolUse
 
 EVENTS = [
     Thinking(thinking_id="r1"),

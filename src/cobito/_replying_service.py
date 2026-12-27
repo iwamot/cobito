@@ -1,7 +1,7 @@
 """Sending a conversation, and sending it again smaller when it fails.
 
 The pure part — which turns to drop, and where the cut is recorded — is
-`cobito._resend`. This runs the tries: the app hands over how to send a
+`cobito._resend_logic`. This runs the tries: the app hands over how to send a
 conversation once, and which failures are not worth another try.
 """
 
@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 
-from cobito._resend import drop_older_replies, history_cut_metadata
+from cobito._resend_logic import drop_older_replies, history_cut_metadata
 
 logger = logging.getLogger(__name__)
 

@@ -36,7 +36,7 @@ from cobito._render_logic import (
 )
 from cobito._stream_logic import (
     SOFT_MESSAGE_LENGTH,
-    PendingAppends,
+    PendingAppend,
     is_message_too_long,
     is_no_longer_streaming,
     note_after_reply,
@@ -80,7 +80,9 @@ class RotatingChatStream:
         self._recipient_user_id = recipient_user_id
         self._buffer_size = buffer_size
         self._streamer: AsyncChatStream | None = None
-        self._pending = PendingAppends()
+        # The appends handed to the current stream that no call has confirmed
+        # reached Slack, oldest first: what a rollover replays.
+        self._pending: tuple[PendingAppend, ...] = ()
         # The markdown handed to the current message, delivered or not.
         self._text = ""
         self._abandoned = False
@@ -212,7 +214,7 @@ class RotatingChatStream:
         # A close tried again adds nothing, and what the reply ends with has to
         # stay the last to replay.
         if markdown_text or chunks:
-            self._pending.record(markdown_text=markdown_text, chunks=chunks)
+            self._pending += (PendingAppend(markdown_text, chunks),)
         self._end_dropped = False
         if self._streamer is None:
             self._streamer = await self._new_streamer()
@@ -228,7 +230,7 @@ class RotatingChatStream:
                     await self._rotate()
                     await self._close(metadata=metadata)
                 else:
-                    self._pending.clear()
+                    self._pending = ()
         except (aiohttp.ClientError, TimeoutError):
             self._maybe_closed = True
             self._start_unanswered |= self.ts is None
@@ -318,7 +320,7 @@ class RotatingChatStream:
             self._channel,
             self._thread_ts,
         )
-        replay = self._pending.drain()
+        replay, self._pending = self._pending, ()
         undelivered = "".join(item.markdown_text or "" for item in replay)
         # Slack closes the code block a finalized message ends inside, so the
         # one the cut fell in is opened again for the rest of it.
@@ -370,7 +372,7 @@ class RotatingChatStream:
             # It may have closed the message, and without a note.
             self._maybe_closed = True
             raise
-        self._pending.clear()
+        self._pending = ()
         self._text = ""
         self._streamer = await self._new_streamer()
         if fence is not None:
@@ -385,7 +387,7 @@ class RotatingChatStream:
         API; a buffered call returns None, leaving the append in the tail
         for a rollover to replay.
         """
-        self._pending.record(markdown_text=markdown_text, chunks=chunks)
+        self._pending += (PendingAppend(markdown_text, chunks),)
         self._text += markdown_text or ""
         try:
             response = await self._require_streamer().append(
@@ -395,7 +397,7 @@ class RotatingChatStream:
             self._start_unanswered |= self.ts is None
             raise
         if response is not None:
-            self._pending.clear()
+            self._pending = ()
 
     async def _new_streamer(self) -> AsyncChatStream:
         return await self._client.chat_stream(

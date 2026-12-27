@@ -21,7 +21,7 @@ from test_reply_failures import (
 )
 
 from cobito import SHUTDOWN_TEXT, RotatingChatStream, close_open_streams
-from cobito._stream import _open_streams
+from cobito._stream_service import _open_streams
 
 REPLIES = 3
 

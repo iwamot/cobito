@@ -8,8 +8,7 @@ from cobito._events_logic import (
     is_post_from_bot,
     is_retried_request,
 )
-from cobito._file_cache import S3Client, S3FileCache
-from cobito._files import FileCache, fetch_files
+from cobito._file_cache_service import S3Client, S3FileCache
 from cobito._files_logic import (
     CONVERSE_FORMATS,
     FILE_KEY_PREFIX,
@@ -20,6 +19,7 @@ from cobito._files_logic import (
     parse_file_input_modalities,
     select_files,
 )
+from cobito._files_service import FileCache, fetch_files
 from cobito._form_logic import (
     MAX_FORM_CHOICES,
     Form,
@@ -35,20 +35,19 @@ from cobito._form_logic import (
     show_form_problems,
 )
 from cobito._metadata_logic import METADATA_MAX_BYTES, metadata_bytes
-from cobito._names import DisplayNames
-from cobito._paused_runs import PAUSED_RUN_KEY_PREFIX, S3PausedRuns
+from cobito._names_service import DisplayNames
+from cobito._paused_runs_service import PAUSED_RUN_KEY_PREFIX, S3PausedRuns
 from cobito._payload_logic import (
     MAX_PAYLOAD_BYTES,
     compact_to_payload_budget,
     file_payload_bytes,
     reply_payload_bytes,
 )
-from cobito._queue import QueueClient, answer_queued_message, poll_queue
 from cobito._queue_logic import queue_region, scopes_from_header
-from cobito._reaction import WAITING_REACTION, WaitingReaction
+from cobito._queue_service import QueueClient, answer_queued_message, poll_queue
+from cobito._reaction_service import WAITING_REACTION, WaitingReaction
 from cobito._render_logic import FileOutput, ReplyEvent, TextDelta, ToolResult
-from cobito._replying import Arrival, send_with_resend
-from cobito._requests import post_opening
+from cobito._replying_service import Arrival, send_with_resend
 from cobito._requests_logic import (
     NotARequestError,
     QueuedRequest,
@@ -56,14 +55,19 @@ from cobito._requests_logic import (
     opening_text,
     parse_queued_request,
 )
-from cobito._resend import apply_history_cut, drop_older_replies, history_cut_metadata
-from cobito._stream import (
+from cobito._requests_service import post_opening
+from cobito._resend_logic import (
+    apply_history_cut,
+    drop_older_replies,
+    history_cut_metadata,
+)
+from cobito._stream_logic import note_after_reply
+from cobito._stream_service import (
     ReplyRenderer,
     RotatingChatStream,
     close_open_streams,
     report_reply_failure,
 )
-from cobito._stream_logic import note_after_reply
 from cobito._texts import REPLY_FAILURE_TEXT, SHUTDOWN_TEXT, TIMEOUT_TEXT
 from cobito._thread_logic import (
     build_reply_text,
@@ -71,8 +75,8 @@ from cobito._thread_logic import (
     is_bot_reply,
     pick_display_name,
 )
-from cobito._threads import ParentMentions, get_replies, is_addressed_to_bot
-from cobito._tools import PLAN_TITLE, Thinking, ToolUse, tool_chunks
+from cobito._threads_service import ParentMentions, get_replies, is_addressed_to_bot
+from cobito._tools_logic import PLAN_TITLE, Thinking, ToolUse, tool_chunks
 
 try:
     from cobito._version import __version__

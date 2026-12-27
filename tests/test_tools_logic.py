@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from itertools import product
 
-from cobito._tools import Thinking, ToolUse, tool_chunks
+from cobito._tools_logic import Thinking, ToolUse, tool_chunks
 
 # Tasks, with the ID and the title each shows under.
 TASKS: list[tuple[ToolUse | Thinking | None, str, str]] = [
