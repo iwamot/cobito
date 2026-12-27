@@ -8,7 +8,7 @@ from cobito._events_logic import (
     is_post_from_bot,
     is_retried_request,
 )
-from cobito._file_cache_service import S3Client, S3FileCache
+from cobito._file_cache_service import GetObjectResponse, S3Client, S3FileCache
 from cobito._files_logic import (
     CONVERSE_FORMATS,
     FILE_KEY_PREFIX,
@@ -107,6 +107,7 @@ __all__ = [
     "FormChoice",
     "FormField",
     "FormValue",
+    "GetObjectResponse",
     "Modality",
     "NotARequestError",
     "ParentMentions",
