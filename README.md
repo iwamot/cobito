@@ -352,7 +352,7 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `select_files(replies, bot_user_id=, bot_scopes=, allowed_modalities=)` | Pick the files to download from a thread |
 | `fetch_files(selections, bot_token=, build=, cache=None)` | Download the picked files and shape each one |
 | `FileCache` | Copies of files that `fetch_files` looks in before downloading |
-| `S3FileCache(s3, bucket=, team_id=)`, `S3Client`, `FILE_KEY_PREFIX` | Copies kept in an S3 bucket |
+| `S3FileCache(s3, bucket=, team_id=)`, `S3Client`, `GetObjectResponse`, `FILE_KEY_PREFIX` | Copies kept in an S3 bucket |
 | `parse_file_input_modalities(value)` | Read a comma-separated list of modalities |
 | `FileToFetch`, `Modality`, `CONVERSE_FORMATS`, `MAX_SLOTS_BY_MODALITY`, `MAX_BYTES_BY_MODALITY` | The selection and its limits |
 | `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=, max_slots_by_modality=)` | Cut a thread down to one request |
