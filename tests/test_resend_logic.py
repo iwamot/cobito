@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal
 from itertools import product
 
 from cobito._resend_logic import (
+    _is_ts,
+    _latest_cut,
+    _ts_key,
     apply_history_cut,
     drop_older_replies,
     history_cut_metadata,
@@ -203,3 +207,58 @@ def test_among_people_the_tries_drop_the_fibonacci_numbers_in_all():
         expected = [min(older, total) for total in SPEC_TOTALS]
         # The tries go on until every older reply is gone, and no further.
         assert dropped == (expected[: expected.index(older) + 1] if older else [])
+
+
+# --- the parts of reading a cut, each on its own ----------------------------------
+
+
+def test_only_digits_around_one_dot_are_a_timestamp():
+    for seconds, fraction in product(("0", "9", "1796208575"), ("0", "5", "627849")):
+        assert _is_ts(seconds)
+        assert _is_ts(f"{seconds}.{fraction}")
+        for text in (
+            f"{seconds}.",
+            f".{fraction}",
+            f"{seconds}.{fraction}.1",
+            f"-{seconds}.{fraction}",
+            f"{seconds}. {fraction}",
+            f"p{seconds}{fraction}",
+        ):
+            assert not _is_ts(text)
+    assert not _is_ts("")
+
+
+def test_timestamps_are_in_the_order_of_the_moments_they_name():
+    texts = [
+        "0",
+        "8.5",
+        "8.500000",
+        "8.500001",
+        "9",
+        "9.000000",
+        "9.05",
+        "10.5",
+        "1796208575.627849",
+    ]
+    for one, other in product(texts, repeat=2):
+        assert (_ts_key(one) < _ts_key(other)) is (Decimal(one) < Decimal(other))
+        assert (_ts_key(one) == _ts_key(other)) is (Decimal(one) == Decimal(other))
+
+
+def test_the_latest_cut_is_that_of_the_bots_newest_reply_with_one():
+    def said(user: str, metadata: object) -> dict:
+        return _reply("1.0", user, metadata=metadata)
+
+    cuts = {at: history_cut_metadata(f"{at}.000000", event_type=EVENT) for at in (3, 7)}
+    posts = [
+        *((said(BOT, cut), at) for at, cut in cuts.items()),
+        (said(PERSON, cuts[3]), None),
+        *((said(BOT, metadata), None) for metadata in NOT_CUTS),
+    ]
+    for count in range(4):
+        for thread in product(posts, repeat=count):
+            replies = [reply for reply, _ in thread]
+            found = [at for _, at in thread if at is not None]
+            latest = _latest_cut(replies, BOT, EVENT)
+            assert latest == ((found[-1], 0) if found else None)
+            assert _latest_cut(replies, None, EVENT) is None

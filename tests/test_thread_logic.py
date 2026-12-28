@@ -6,6 +6,11 @@ from itertools import product
 
 from cobito._thread_logic import (
     OPENING_METADATA,
+    _behind_speaker,
+    _file_lines,
+    _named,
+    _said,
+    _with_file_names,
     build_reply_text,
     collect_user_ids,
     is_bot_reply,
@@ -219,3 +224,62 @@ def test_what_is_not_a_user_has_no_name():
 
 def _present(**fields: object) -> dict:
     return {key: value for key, value in fields.items() if value is not ABSENT}
+
+
+# --- the parts of what a reply says, each on its own ------------------------------
+
+
+def test_files_are_named_in_order_and_those_without_a_name_left_out():
+    for count in range(4):
+        for files in product(FILES, repeat=count):
+            lines = _file_lines({"files": [file for file, _ in files]})
+            assert lines == [line for _, line in files if line is not None]
+    for reply in ({}, {"files": None}, {"files": "x"}):
+        assert _file_lines(reply) == []
+
+
+def test_the_words_come_first_and_the_files_in_a_paragraph_under_them():
+    for (file, line), spoken in product(FILES, ("", "hello", "two\nlines")):
+        said = _with_file_names({"files": [file]}, spoken)
+        assert said.split("\n\n") == ([p for p in (spoken, line) if p] or [""])
+        assert _with_file_names({}, spoken) == spoken
+
+
+def test_a_speaker_is_mentioned_by_id_or_named_and_nobody_is_neither():
+    for text in ("", "hello", "<@U0BBB> hi"):
+        for speaker in ("U0AAA", "W0CCC", BOT):
+            for reply in ({"user": speaker}, {"user": speaker, "username": "x"}):
+                assert _behind_speaker(reply, text) == f"<@{speaker}>: {text}"
+        for name in ("some-webhook", "U", "u0aaa", "U0AAA B"):
+            assert _behind_speaker({"username": name}, text) == f"@{name}: {text}"
+        for reply in ({}, {"user": None}, {"username": 1}):
+            assert _behind_speaker(reply, text) == text
+
+
+def test_every_mention_is_named_and_none_is_left_to_notify():
+    pieces = ["hi ", "<@U0AAA>", "<@W0CCC>", "<!here>", "@U0AAA ", "<@U0BBB|handle>"]
+    read = {"<@U0AAA>": "@iwamot", "<@W0CCC>": "@W0CCC"}
+    for count in range(4):
+        for parts in product(pieces, repeat=count):
+            said = "".join(parts)
+            assert _named(said, NAMES) == "".join(read.get(p, p) for p in parts)
+            # Named once, there is nothing more to name.
+            assert _named(_named(said, NAMES), {}) == _named(said, NAMES)
+
+
+def test_what_is_said_keeps_its_mentions_until_they_are_named():
+    for reply, speaker, said, mentions in _replies():
+        whole = _said(reply, BOT, None)
+
+        assert _named(whole, NAMES) == speaker + said
+        for user_id in mentions:
+            assert f"<@{user_id}>" in whole
+        given: list[str] = []
+
+        def masked(text: str, given: list[str] = given) -> str:
+            given.append(text)
+            return "masked"
+
+        assert _said(reply, BOT, masked).endswith("masked")
+        # It is given the words alone, without who said them.
+        assert whole.endswith(given[0])

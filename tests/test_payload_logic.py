@@ -3,11 +3,18 @@ from __future__ import annotations
 from base64 import b64encode
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
 from itertools import permutations, product
 
 from cobito._files_logic import FileToFetch, Modality
 from cobito._payload_logic import (
     MAX_PAYLOAD_BYTES,
+    _attached_bytes,
+    _file_ids_of,
+    _file_sizes_by_id,
+    _modalities_past_slots,
+    _without_last_file_of,
+    _without_oldest_file_in,
     compact_to_payload_budget,
     file_payload_bytes,
     reply_payload_bytes,
@@ -407,3 +414,108 @@ def test_files_go_until_each_modality_fits_its_slots_and_no_message_does():
                     if gone:
                         restored = [*kept_files, gone[-1]]
                         assert _blocks(shapes, restored, modality) > limit, case
+
+
+# --- the parts of the cut, each on its own ----------------------------------------
+
+MODALITY: dict[str, Modality] = {"A": "image", "B": "image", "C": "video"}
+KEPT = [replace(_selection(name), modality=MODALITY[name]) for name in "ABC"]
+SIZES = {"A": 1, "B": 10, "C": 100}
+
+
+def _listings(most: int) -> list[tuple[str, ...]]:
+    """What the files of so many replies can be."""
+    each = ["", "A", "AB", "BA", "C", "AC", "ZA"]
+    return [names for count in range(most + 1) for names in product(each, repeat=count)]
+
+
+def _listing(names: str) -> dict:
+    return _reply("U1", files=[(name, SIZES.get(name, 7)) for name in names])
+
+
+def test_only_what_slack_names_as_a_file_is_one():
+    others: list[object] = ["A", None, {}, {"id": 1, "size": 1}, {"size": 1}]
+    for names in ("", "A", "BA", "ABC"):
+        reply = _listing(names)
+        for files in ([*others, *reply["files"]], [*reply["files"], *others]):
+            assert _file_ids_of({"files": files}) == list(names)
+            assert _file_sizes_by_id([{"files": files}]) == {
+                name: SIZES[name] for name in names
+            }
+    for reply in ({}, {"files": None}):
+        assert _file_ids_of(reply) == []
+        assert _file_sizes_by_id([reply]) == {}
+    assert _file_sizes_by_id([{"files": [{"id": "A", "size": "1"}]}]) == {}
+
+
+def test_files_cost_their_bytes_once_for_every_reply_listing_them():
+    for names in _listings(3):
+        replies = [_listing(each) for each in names]
+        for kept in (KEPT, KEPT[:1], []):
+            ids = [selection.file_id for selection in kept]
+            cost = _attached_bytes(replies, kept, SIZES, OVERHEAD)
+            assert cost == sum(
+                "".join(names).count(name) * _file_bytes(SIZES[name]) for name in ids
+            )
+
+
+def test_a_modality_is_past_its_slots_when_its_listings_are():
+    for names in _listings(3):
+        replies = [_listing(each) for each in names]
+        listed = "".join(names)
+        images = listed.count("A") + listed.count("B")
+        for image, video in product(range(4), repeat=2):
+            past = _modalities_past_slots(
+                replies, KEPT, {"image": image, "video": video}
+            )
+            assert ("image" in past) is (images > image)
+            assert ("video" in past) is (listed.count("C") > video)
+        # A modality with no slots named has none.
+        assert _modalities_past_slots(replies, KEPT, {}) == {
+            MODALITY[name] for name in listed if name in MODALITY
+        }
+        assert _modalities_past_slots(replies, [], {}) == set()
+
+
+def _dropped(before: list[FileToFetch], after: list[FileToFetch]) -> str | None:
+    """The one file that is gone, the rest being as they were."""
+    gone = [selection.file_id for selection in before if selection not in after]
+    assert [each for each in before if each.file_id not in gone] == after
+    assert len(gone) <= 1
+    return gone[0] if gone else None
+
+
+def test_the_last_file_of_a_reply_goes_unless_a_newer_one_lists_it():
+    for first, *newer in _listings(3)[1:]:
+        rest = [_listing(each) for each in newer]
+        for kept in (KEPT, KEPT[:1], []):
+            dropped = _dropped(kept, _without_last_file_of(_listing(first), rest, kept))
+
+            own = [
+                name
+                for name in first
+                if name in {selection.file_id for selection in kept}
+                and name not in "".join(newer)
+            ]
+            assert dropped == (own[-1] if own else None)
+
+
+def test_the_oldest_file_of_a_modality_goes_that_no_newer_reply_lists():
+    every: list[set[Modality]] = [{"image"}, {"video"}, {"image", "video"}]
+    for names in _listings(3):
+        replies = [_listing(each) for each in names]
+        listed = "".join(names)
+        for modalities in every:
+            ours = [name for name in listed if MODALITY.get(name) in modalities]
+            if not ours:
+                continue
+            dropped = _dropped(KEPT, _without_oldest_file_in(replies, KEPT, modalities))
+
+            assert dropped in ours
+            # The newest listing of the one that goes is older than, or in the
+            # same reply as, that of every other.
+            newest = {
+                name: max(at for at, each in enumerate(names) if name in each)
+                for name in ours
+            }
+            assert newest[str(dropped)] == min(newest.values())

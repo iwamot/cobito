@@ -13,6 +13,8 @@ from cobito._stream_logic import (
     PendingAppend,
     StreamState,
     Unfound,
+    _known,
+    _reason,
     handed,
     is_message_too_long,
     is_no_longer_streaming,
@@ -286,3 +288,19 @@ def test_a_message_is_looked_for_only_when_one_may_be_open_unknown():
                 assert found is not Unfound.WITH_NOTE
             # The message has told its timestamp since.
             assert unfound_message(landed(after), note_given=note_given) is None
+
+
+def test_a_reason_is_what_slack_answered_if_it_answered():
+    for reason in ("msg_too_long", "", None, 42):
+        assert _reason(_stream_error({"ok": False, "error": reason})) == reason
+    for response in (None, {"error": "msg_too_long"}, "msg_too_long"):
+        assert _reason(SlackApiError("msg_too_long", response)) is None
+
+
+def test_a_timestamp_shows_a_message_was_opened_and_nothing_of_its_end():
+    unopened = (Message.NOT_OPENED, Message.MAYBE_OPENED)
+    for message in Message:
+        assert _known(message, opened=False) is message
+        known = _known(message, opened=True)
+        assert known not in unopened
+        assert known is (Message.OPENED if message in unopened else message)
