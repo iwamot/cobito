@@ -255,6 +255,69 @@ def moved_on(
     )
 
 
+class Unfound(Enum):
+    """A message that may be open with a timestamp nobody was told."""
+
+    WITH_NOTE = auto()
+    WITHOUT_NOTE = auto()
+
+
+def note_was_dropped(state: StreamState) -> bool:
+    """
+    Tell whether closing again has to give the note again.
+
+    Args:
+        state (StreamState): The state after a close with the note failed.
+
+    Returns:
+        bool: True when moving on to a new message failed before the note was
+            handed to it; False when the stream still holds the note.
+    """
+    return state.end is End.NOT_HANDED
+
+
+def note_is_left(before: StreamState, after: StreamState, *, closed: bool) -> bool:
+    """
+    Tell whether the message is sure to have been closed with the note.
+
+    Slack saying that the message is no longer streaming, after a close with
+    the note got no answer, means that the close went through, unless the
+    message may have been closed without the note before.
+
+    Args:
+        before (StreamState): The state before the closes with the note.
+        after (StreamState): The state after them.
+        closed (bool): True when one of them closed the message, False when
+            Slack said that it was closed already.
+
+    Returns:
+        bool: True when the note is there.
+    """
+    return closed or (
+        after.end is End.IN_UNANSWERED_CLOSE
+        and before.message is not Message.MAYBE_CLOSED
+    )
+
+
+def unfound_message(state: StreamState, *, note_given: bool) -> Unfound | None:
+    """
+    Tell whether to look in the thread for a message opened with no answer.
+
+    Args:
+        state (StreamState): The state the reply failed in.
+        note_given (bool): Whether the stream was given the note.
+
+    Returns:
+        Unfound | None: Whether that message was opened with the note, or None
+            when there is none to look for.
+    """
+    if state.message is not Message.MAYBE_OPENED:
+        return None
+    if note_given and state.end is End.IN_UNANSWERED_START:
+        return Unfound.WITH_NOTE
+    return Unfound.WITHOUT_NOTE
+
+
 def _known(message: Message, *, opened: bool) -> Message:
     """What is known of the message, given whether it has a timestamp."""
     if opened and message in (Message.NOT_OPENED, Message.MAYBE_OPENED):

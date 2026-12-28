@@ -12,14 +12,18 @@ from cobito._stream_logic import (
     Message,
     PendingAppend,
     StreamState,
+    Unfound,
     handed,
     is_message_too_long,
     is_no_longer_streaming,
     landed,
     moved_on,
     note_after_reply,
+    note_is_left,
+    note_was_dropped,
     refused,
     unanswered,
+    unfound_message,
     unheld_streaming_message,
 )
 
@@ -219,3 +223,66 @@ def test_a_new_message_starts_afresh_with_what_was_not_delivered_to_replay():
             after = handed(after, append, last=count == len(replay))
         assert after.end is End.HANDED
         assert after.pending == replay
+
+
+NOTE = PendingAppend("The note.", None)
+
+
+def test_the_note_is_given_again_only_when_the_new_message_never_got_it():
+    for _, state in _states():
+        given = handed(state, NOTE, last=True)
+        assert not note_was_dropped(given)
+
+        # Moving on fails with only so many of the appends replayed.
+        for replayed in range(len(given.pending) + 1):
+            after, replay, _ = moved_on(given)
+            for count, append in enumerate(replay[:replayed], start=1):
+                after = handed(after, append, last=count == len(replay))
+
+            assert note_was_dropped(after) == (NOTE not in after.pending)
+
+
+def test_the_note_is_left_only_when_it_is_there_whatever_an_unanswered_close_did():
+    for _, state in _states():
+        if state.message in UNOPENED:
+            continue
+        maybe_closed = state.message is Message.MAYBE_CLOSED
+        for call in (Call.CLOSE, Call.BARE_CLOSE):
+            # Whether the note is there, each time closing told the same.
+            there: dict[bool, set[bool]] = {}
+            for went_through, was_closed in product((False, True), repeat=2):
+                if was_closed and not maybe_closed:
+                    continue
+                is_open, noted = not was_closed, False
+                # The first close gets no answer, whether it went through or not.
+                if went_through and is_open:
+                    is_open, noted = False, call is Call.CLOSE
+                # The second closes the message with the note, or is told that it
+                # was closed already.
+                there.setdefault(is_open, set()).add(noted or is_open)
+
+            after = unanswered(handed(state, NOTE, last=True), call, opened=True)
+            for closed, notes in there.items():
+                told = (
+                    landed(after)
+                    if closed
+                    else refused(after, opened=True, no_longer_streaming=True)
+                )
+                assert note_is_left(state, told, closed=closed) == (notes == {True})
+
+
+def test_a_message_is_looked_for_only_when_one_may_be_open_unknown():
+    for (_, state), note_given in product(_states(), (False, True)):
+        started = handed(state, NOTE, last=True) if note_given else state
+        for call, opened in product(Call, (False, True)):
+            after = unanswered(started, call, opened=opened)
+            found = unfound_message(after, note_given=note_given)
+
+            assert (found is None) == opened
+            if note_given and not opened:
+                # Only the start an append makes carries what is pending.
+                assert (found is Unfound.WITH_NOTE) == (call is Call.APPEND)
+            else:
+                assert found is not Unfound.WITH_NOTE
+            # The message has told its timestamp since.
+            assert unfound_message(landed(after), note_given=note_given) is None

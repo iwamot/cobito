@@ -38,19 +38,21 @@ from cobito._render_logic import (
 from cobito._stream_logic import (
     SOFT_MESSAGE_LENGTH,
     Call,
-    End,
-    Message,
     PendingAppend,
     StreamState,
+    Unfound,
     handed,
     is_message_too_long,
     is_no_longer_streaming,
     landed,
     moved_on,
     note_after_reply,
+    note_is_left,
+    note_was_dropped,
     refused,
     split_point,
     unanswered,
+    unfound_message,
     unheld_streaming_message,
 )
 from cobito._texts import REPLY_FAILURE_TEXT, SHUTDOWN_TEXT
@@ -453,8 +455,8 @@ async def report_reply_failure(
     # even when its message never opened because opening it failed.
     if streamer is not None:
         _open_streams.discard(streamer)
-    note_in_start = False
-    if streamer is not None and streamer.ts is not None:
+    note_given = streamer is not None and streamer.ts is not None
+    if streamer is not None and note_given:
 
         async def close_with_note() -> None:
             await streamer.stop(markdown_text=note_after_reply(text))
@@ -463,27 +465,28 @@ async def report_reply_failure(
             # The message was full, and the next one failed to open.
             if streamer.ts is None:
                 raise RuntimeError("The stream has no message to close")
-            # The stream still holds the note the failed close was given,
-            # unless it failed to move on to a new message with it.
-            if streamer._state.end is End.NOT_HANDED:
+            if note_was_dropped(streamer._state):
                 await close_with_note()
             else:
                 await streamer.stop()
 
-        # Read before the close below, which can set it as well.
-        closed_before = streamer._state.message is Message.MAYBE_CLOSED
+        before = streamer._state
         try:
             closed = await _close_even_if_refused(close_with_note, close_again)
-            in_close = streamer._state.end is End.IN_UNANSWERED_CLOSE
-            if closed or (in_close and not closed_before):
+            if note_is_left(before, streamer._state, closed=closed):
                 return
         except Exception:
             logger.debug("Failed to stop the stream", exc_info=True)
-        note_in_start = streamer._state.end is End.IN_UNANSWERED_START
-    if streamer is not None and streamer._state.message is Message.MAYBE_OPENED:
+    unfound = (
+        unfound_message(streamer._state, note_given=note_given) if streamer else None
+    )
+    if unfound is not None:
         try:
             if await _close_unanswered_start(
-                client, channel_id, thread_ts, None if note_in_start else text
+                client,
+                channel_id,
+                thread_ts,
+                None if unfound is Unfound.WITH_NOTE else text,
             ):
                 return
         except Exception:
