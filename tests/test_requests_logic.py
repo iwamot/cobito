@@ -9,6 +9,8 @@ import pytest
 from cobito._requests_logic import (
     NotARequestError,
     QueuedRequest,
+    _optional_string,
+    _string,
     add_request,
     opening_text,
     parse_queued_request,
@@ -87,3 +89,17 @@ def test_a_request_ends_the_conversation_and_its_posted_prompt_gives_way():
                 # and so do those of earlier requests.
                 assert gone == ([] if slack_message else openings[-1:])
                 assert kept == [reply for reply in replies if reply not in gone]
+
+
+def test_a_field_is_the_string_it_is_sent_as_or_is_refused_by_name():
+    for key, value in product(("channel", "prompt"), VALUES):
+        data = {} if value is _MISSING else {key: value}
+        data["other"] = "elsewhere"
+        for read, may_be_absent in ((_string, False), (_optional_string, True)):
+            if isinstance(value, str):
+                assert read(data, key) is value
+            elif may_be_absent and value in (_MISSING, None):
+                assert read(data, key) is None
+            else:
+                with pytest.raises(NotARequestError, match=f"`{key}`"):
+                    read(data, key)

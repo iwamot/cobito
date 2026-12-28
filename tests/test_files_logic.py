@@ -11,6 +11,9 @@ from cobito._files_logic import (
     MAX_BYTES_BY_MODALITY,
     MAX_SLOTS_BY_MODALITY,
     FileToFetch,
+    Modality,
+    _resolve_format,
+    _select_file,
     expected_content_types,
     file_content_type,
     file_key,
@@ -22,7 +25,7 @@ from cobito._files_logic import (
     select_files_to_fetch,
 )
 
-ALL_MODALITIES = ("image", "document", "video")
+ALL_MODALITIES: tuple[Modality, ...] = ("image", "document", "video")
 
 
 def _select(replies: list[dict], **overrides: object) -> list[FileToFetch]:
@@ -355,3 +358,50 @@ def test_the_aws_error_code_is_read_wherever_there_is_one():
         *(_AwsError(r) for r in (None, {}, "x", {"Error": "NoSuchKey"}, {"Error": {}})),
     ):
         assert s3_error_code(error) is None
+
+
+def test_a_format_is_one_of_its_type_among_the_modalities_allowed():
+    for mime_type, allowed in product(_MIME_TYPES, _MODALITY_SETS):
+        resolved = _resolve_format(mime_type, allowed)
+        taken = {
+            name
+            for name, (modality, mimes) in CONVERSE_FORMATS.items()
+            if modality in allowed and mime_type in mimes
+        }
+        if resolved is None:
+            assert not taken
+            continue
+        name, modality = resolved
+        assert name in taken
+        assert CONVERSE_FORMATS[name][0] == modality
+    assert _resolve_format("video/mpeg", ALL_MODALITIES) == ("mpeg", "video")
+
+
+def test_a_file_is_taken_as_slack_describes_it_or_not_at_all():
+    for mime_type, size, (file_id, url), name in product(
+        _MIME_TYPES, _SIZES, _IDENTITIES, _NAMES
+    ):
+        file = _entry(
+            id=file_id, url_private=url, mimetype=mime_type, size=size, name=name
+        )
+        for allowed in (ALL_MODALITIES, ("image",), ()):
+            assert _select_file(
+                file,
+                allowed_modalities=allowed,
+                max_bytes_by_modality=MAX_BYTES_BY_MODALITY,
+            ) == _expected(file, allowed)
+        assert (
+            _select_file(
+                file, allowed_modalities=ALL_MODALITIES, max_bytes_by_modality={}
+            )
+            is None
+        )
+    for value in (None, "F1", 1, [], {}):
+        assert (
+            _select_file(
+                value,
+                allowed_modalities=ALL_MODALITIES,
+                max_bytes_by_modality=MAX_BYTES_BY_MODALITY,
+            )
+            is None
+        )

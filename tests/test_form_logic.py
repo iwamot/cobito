@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+import re
 from copy import deepcopy
-from datetime import datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta, timezone
 from itertools import permutations, product
 from zoneinfo import ZoneInfo
+
+from slack_sdk.models.blocks import (
+    ButtonElement,
+    ContextBlock,
+    MarkdownTextObject,
+    Option,
+    PlainTextObject,
+)
 
 from cobito import (
     MAX_FORM_CHOICES,
@@ -16,6 +26,39 @@ from cobito import (
     read_form,
     replace_form_blocks,
     show_form_problems,
+)
+from cobito._form_logic import (
+    FieldKind,
+    FormChoice,
+    FormField,
+    _array_choices,
+    _button,
+    _check_count,
+    _check_length,
+    _check_number,
+    _checked_choices,
+    _choice_options,
+    _clip,
+    _context,
+    _count,
+    _element,
+    _field_block,
+    _is_date,
+    _number,
+    _number_text,
+    _option,
+    _parse_field,
+    _parse_string_field,
+    _plain_text,
+    _plural,
+    _Problem,
+    _range_text,
+    _read_field,
+    _rule,
+    _string_choices,
+    _timestamp,
+    _titled_choices,
+    _untitled_choices,
 )
 
 ABSENT = object()
@@ -45,7 +88,7 @@ def _blocks(form: Form) -> list[dict]:
     )
 
 
-def _element(form: Form, index: int = 0) -> dict:
+def _input(form: Form, index: int = 0) -> dict:
     return _blocks(form)[index]["element"]
 
 
@@ -133,7 +176,7 @@ def test_options_are_shown_all_or_refused_past_what_slack_holds():
             {"type": "array", "items": {"anyOf": constants}},
         ):
             if count <= 100:
-                options = _element(_form(_schema(field)))["options"]
+                options = _input(_form(_schema(field)))["options"]
                 assert [o["text"]["text"] for o in options] == values
             else:
                 assert parse_form(_schema(field)) == (
@@ -304,7 +347,7 @@ def test_options_show_their_titles_or_else_their_values():
             ({"type": "string", "enum": ["a", "b"], "enumNames": ["A"]}, ["a", "b"]),
             ({"type": "string", "enum": ["a", "b"], "enumNames": "AB"}, ["a", "b"]),
         ):
-            shown = _element(_form(_schema(field)))["options"]
+            shown = _input(_form(_schema(field)))["options"]
             for option, label in zip(shown, expected, strict=True):
                 text = option["text"]["text"]
                 if len(str(label)) <= 75:
@@ -316,14 +359,14 @@ def test_options_show_their_titles_or_else_their_values():
 def test_slack_is_given_the_limits_it_can_enforce():
     counts = (None, True, 2.5, 0, 1, 2, 3000, 3001)
     for low, high in product(counts, repeat=2):
-        text = _element(
+        text = _input(
             _form(
                 _schema(
                     _bounded({"type": "string"}, "minLength", low, "maxLength", high)
                 )
             )
         )
-        picks = _element(
+        picks = _input(
             _form(_schema(_bounded(OPTIONS, "minItems", low, "maxItems", high)))
         )
         whole = [n if type(n) is int else None for n in (low, high)]
@@ -526,7 +569,7 @@ def test_a_form_sent_as_shown_reads_back_its_default():
         given = deepcopy(field)
         form = _form(_schema(field, required=required))
         assert field == given
-        element = _element(form)
+        element = _input(form)
         # A started option is one of the select's own.
         for picked in [element.get("initial_option")] + element.get(
             "initial_options", []
@@ -565,7 +608,7 @@ def test_a_press_reads_the_picked_options_in_the_order_they_were_picked():
         if values is None:
             continue
         form = _form(_schema(spec))
-        options = _element(form)["options"]
+        options = _input(form)["options"]
         if spec["type"] == "string":
             for option, value in zip(options, values, strict=True):
                 state = _state({"type": "static_select", "selected_option": option})
@@ -586,7 +629,7 @@ def test_a_press_reads_the_picked_options_in_the_order_they_were_picked():
 
 def test_a_press_reads_yes_and_no_as_booleans():
     form = _form(_schema({"type": "boolean"}))
-    options = _element(form)["options"]
+    options = _input(form)["options"]
     assert [o["text"]["text"] for o in options] == ["Yes", "No"]
     for option, value in zip(options, (True, False), strict=True):
         state = _state({"type": "radio_buttons", "selected_option": option})
@@ -613,7 +656,7 @@ TYPED: dict[str, float | None] = {
 def test_a_typed_value_is_read_or_told_what_the_field_accepts():
     for spec, rule in _ruled():
         form = _form(_schema({"title": "Count", **spec}))
-        if _element(form)["type"] != "plain_text_input":
+        if _input(form)["type"] != "plain_text_input":
             continue
         if spec["type"] == "string":
             for length in (1, 2, 3, 4):
@@ -669,7 +712,7 @@ def test_a_field_nobody_filled_is_left_out_or_required():
     ]
     for (spec, _), required in product(_ruled(), (False, True)):
         form = _form(_schema(spec, required=required))
-        widget = _element(form)["type"]
+        widget = _input(form)["type"]
         states = [_state({"type": widget, **empty}) for empty in EMPTY[widget]]
         for state in [*states, *absent]:
             assert read_form(form, form_id=FORM_ID, state=state) == (
@@ -787,7 +830,7 @@ def _messages():
                 yield head, parts, foot
 
 
-def _context(block_id: str, text: str) -> dict:
+def _note(block_id: str, text: str) -> dict:
     return {
         "type": "context",
         "block_id": block_id,
@@ -809,7 +852,7 @@ def test_problems_show_right_under_their_form_in_place_of_earlier_ones():
                 (once, ":warning: a\n:warning: b"),
                 (twice, ":warning: c"),
             ):
-                told = _context(f"{form_id}.problems", text)
+                told = _note(f"{form_id}.problems", text)
                 expected = [
                     [*part, told] if m == n else part for m, part in enumerate(parts)
                 ]
@@ -822,7 +865,7 @@ def test_an_answered_form_becomes_a_receipt_and_the_rest_stays():
         for n, _ in enumerate(parts):
             form_id = "q" + "1" * (n + 1)
             told = show_form_problems(blocks, form_id=form_id, problems=["a"])
-            receipt = _context(f"{form_id}.receipt", "*a*: x")
+            receipt = _note(f"{form_id}.receipt", "*a*: x")
             expected = [[receipt] if m == n else part for m, part in enumerate(parts)]
             for shown in (blocks, told):
                 before = deepcopy(shown)
@@ -846,3 +889,347 @@ def test_a_receipt_or_problem_too_long_for_slack_is_clipped():
                 assert shown == whole
             else:
                 assert _clipped(shown, 3000)
+
+
+# --- the parts of a form, each on its own ------------------------------------------
+
+# A value of every kind that JSON has.
+JSON: list[object] = [None, True, False, 0, 1, -3, 2.5, "", "a", "1", [], ["a"], {}]
+# Limits, low and high.
+LIMITS = [(low, high) for low in (None, 0, 1, 3) for high in (None, 1, 3, 9)]
+
+
+def _field(kind: FieldKind, **given: object) -> FormField:
+    base = FormField(name="f", title="Field", kind=kind, required=False)
+    return replace(base, **given)
+
+
+def test_a_number_and_a_count_are_read_as_given_and_nothing_else_is_one():
+    for value in JSON:
+        assert _number(value) is (value if type(value) in (int, float) else None)
+        assert _count(value) is (value if type(value) is int else None)
+
+
+def test_a_date_is_a_day_of_the_calendar():
+    for year, month, day in product((1999, 2000, 2026), range(14), range(33)):
+        try:
+            date(year, month, day)
+        except ValueError:
+            there = False
+        else:
+            there = True
+        assert _is_date(f"{year}-{month:02}-{day:02}") is there
+    for value in (*JSON, "2026-01-01T00:00:00", "tomorrow"):
+        assert not _is_date(value)
+
+
+def test_a_moment_is_the_same_in_whatever_offset_it_is_written():
+    for moment in (0, 1, 951_782_400, 1_796_208_575):
+        for hours in (-11, 0, 9, 5.5):
+            zone = timezone(timedelta(hours=hours))
+            assert _timestamp(datetime.fromtimestamp(moment, zone).isoformat()) == (
+                moment
+            )
+        utc = datetime.fromtimestamp(moment, UTC).isoformat().removesuffix("+00:00")
+        assert _timestamp(utc) == _timestamp(f"{utc}Z") == moment
+        assert _timestamp(f"{utc}.999Z") == moment
+    for value in (*JSON, "2026-13-01T00:00:00Z", "tomorrow"):
+        assert _timestamp(value) is None
+
+
+def test_options_are_checked_by_how_many_there_are_alone():
+    for count in (0, 1, 2, 100, 101, 300):
+        choices = [FormChoice(value=str(n), label="same") for n in range(count)]
+        checked = _checked_choices(choices)
+        if 1 <= count <= MAX_FORM_CHOICES:
+            assert checked == tuple(choices)
+        else:
+            assert isinstance(checked, str)
+            assert count == 0 or str(count) in checked
+
+
+# Options as their value and title, and what cannot be one of them.
+TITLED = [("a", "A"), ("b", ABSENT), ("c", ""), ("d", 1), ("", "Empty")]
+NO_OPTIONS: list[object] = ["a", {}, {"title": "A"}, {"const": 1, "title": "One"}]
+
+
+def test_a_titled_option_shows_its_title_or_else_its_value():
+    for count in range(1, 4):
+        for pairs in product(TITLED, repeat=count):
+            options: list[object] = [
+                {"const": value} | ({} if title is ABSENT else {"title": title})
+                for value, title in pairs
+            ]
+            choices = _titled_choices(options)
+
+            assert isinstance(choices, tuple)
+            assert [choice.value for choice in choices] == [v for v, _ in pairs]
+            for choice, (value, title) in zip(choices, pairs, strict=True):
+                assert choice.label == (title if title in ("A", "Empty") else value)
+            for bad, at in product(NO_OPTIONS, range(count + 1)):
+                assert isinstance(
+                    _titled_choices([*options[:at], bad, *options[at:]]), str
+                )
+    for value in JSON:
+        assert isinstance(_titled_choices(value), str)
+
+
+def test_an_untitled_option_shows_its_name_only_when_every_option_has_one():
+    for count in range(1, 4):
+        values = ["a", "b", "c"][:count]
+        for size in range(4):
+            for names in product(["A", "B", "", 1], repeat=size):
+                choices = _untitled_choices(values, list(names))
+
+                assert isinstance(choices, tuple)
+                assert [choice.value for choice in choices] == values
+                whole = size == count and "" not in names and 1 not in names
+                assert [choice.label for choice in choices] == (
+                    list(names) if whole else values
+                )
+        assert _untitled_choices(values, None) == _untitled_choices(values, [])
+        for bad in (None, 1, ["a"]):
+            assert isinstance(_untitled_choices([*values, bad], None), str)
+
+
+def test_an_array_offers_the_options_that_a_string_does():
+    titled = [None, [], "a", [{"const": "a", "title": "A"}, {"const": "b"}], ["a"]]
+    untitled = [None, [], "a", ["a", "b"], ["a", 1]]
+    for options in titled:
+        one = _string_choices({"oneOf": options, "enum": ["z"]})
+        assert one == _titled_choices(options)
+        assert _array_choices({"anyOf": options, "enum": ["z"]}) == one
+    for values in untitled:
+        one = _string_choices({"enum": values})
+        assert one == _untitled_choices(values, None)
+        assert _array_choices({"enum": values}) == one
+        named = _string_choices({"enum": values, "enumNames": ["A", "B"]})
+        assert named == _untitled_choices(values, ["A", "B"])
+    # A string need not be a choice, and an array has nothing else to be.
+    assert _string_choices({"type": "string"}) is None
+    for items in (*JSON, {"type": "string"}):
+        assert isinstance(_array_choices(items), str)
+
+
+# A schema of each kind, with a default that it takes and how that is kept.
+KINDS: list[tuple[FieldKind, dict, object, object]] = [
+    ("boolean", {"type": "boolean"}, False, False),
+    ("choice", {"type": "string", "enum": ["a", "b"]}, "b", "b"),
+    ("choices", {"type": "array", "items": {"enum": ["a", "b"]}}, ["b"], ("b",)),
+    ("date", {"type": "string", "format": "date"}, "2026-01-02", "2026-01-02"),
+    (
+        "date_time",
+        {"type": "string", "format": "date-time"},
+        "2026-01-02T03:04:05Z",
+        "2026-01-02T03:04:05Z",
+    ),
+    ("text", {"type": "string"}, "a b", "a b"),
+    ("number", {"type": "number"}, 1.5, 1.5),
+    ("integer", {"type": "integer"}, 2, 2),
+]
+
+
+def test_a_field_is_of_its_kind_with_a_default_of_that_kind_or_none():
+    for (kind, spec, default, kept), title, about, required in product(
+        KINDS, ("Title", "", 1, None), ("About", 1, None), (False, True)
+    ):
+        told = {**spec, "title": title, "description": about}
+        read = _parse_field("f", {**told, "default": default}, required=required)
+
+        assert isinstance(read, FormField)
+        assert (read.name, read.kind, read.required) == ("f", kind, required)
+        assert read.title == ("Title" if title == "Title" else "f")
+        assert read.description == ("About" if about == "About" else None)
+        assert read.default == kept
+        for other in (None, {}, [1], ["z"]):
+            unread = _parse_field("f", {**told, "default": other}, required=required)
+            assert unread == replace(read, default=None)
+    for value in (*JSON, {"type": "object"}, {"type": None}):
+        assert isinstance(_parse_field("f", value, required=True), str)
+
+
+def test_a_string_is_a_choice_before_a_date_and_a_date_before_text():
+    base = _field("number", title="Kept", required=True, description="Kept too")
+    for choice, form in product((False, True), ("date", "date-time", "email", None)):
+        spec = {"format": form, "minLength": 1, "maxLength": 9}
+        if choice:
+            spec["enum"] = ["a"]
+        read = _parse_string_field(spec, base)
+
+        assert isinstance(read, FormField)
+        kinds = {"date": "date", "date-time": "date_time"}
+        assert read.kind == ("choice" if choice else kinds.get(str(form), "text"))
+        limits = (1, 9) if read.kind == "text" else (None, None)
+        assert (read.min_length, read.max_length) == limits
+        assert (read.title, read.required) == ("Kept", True)
+        assert read.description == "Kept too"
+    assert isinstance(_parse_string_field({"enum": [], "format": "date"}, base), str)
+
+
+def test_text_is_clipped_only_past_the_limit_and_then_says_so():
+    for length, limit in product(range(12), range(1, 9)):
+        text = "あいうえおかきくけこさし"[:length]
+        clipped = _clip(text, limit)
+
+        assert len(clipped) == min(length, limit)
+        if length <= limit:
+            assert clipped == text
+        else:
+            assert clipped.endswith("…")
+            assert text.startswith(clipped[:-1])
+
+
+def test_text_an_option_and_a_button_are_what_slacks_own_library_makes():
+    for label, value in product(("Send", "<&>", "表 *b*"), ("0", "accept")):
+        text = PlainTextObject(text=label)
+        assert _plain_text(label) == text.to_dict()
+        assert _option(label, value) == Option(value=value, text=text).to_dict()
+        for style in (None, "primary", "danger"):
+            button = FormButton(action_id="a", label=label, value=value, style=style)
+            made = ButtonElement(text=text, action_id="a", value=value, style=style)
+            assert _button(button) == made.to_dict()
+    long = _button(FormButton(action_id="a", label="x" * 76, value="v"))
+    assert len(long["text"]["text"]) == 75
+
+
+def test_a_context_block_holds_the_text_as_far_as_slack_takes_it():
+    for text in ("a", "*b*\nc", "x" * 3000, "x" * 3001):
+        block = _context("id", text)
+        made = ContextBlock(
+            block_id="id", elements=[MarkdownTextObject(text=_clip(text, 3000))]
+        )
+        assert block == made.to_dict()
+
+
+def test_an_options_value_leads_back_to_its_choice():
+    labels = ["A", "x" * 75, "x" * 76, "A"]
+    for count in range(1, 5):
+        choices = tuple(
+            FormChoice(value=str(n) * 200, label=label)
+            for n, label in enumerate(labels[:count])
+        )
+        options = _choice_options(_field("choice", choices=choices))
+
+        assert [choices[int(option["value"])] for option in options] == list(choices)
+        for option, choice in zip(options, choices, strict=True):
+            assert option["text"]["text"] == _clip(choice.label, 75)
+
+
+def test_only_one_of_a_thing_is_singular():
+    for noun, count in product(("option", "character"), range(120)):
+        assert _plural(noun, count) == (noun if count == 1 else f"{noun}s")
+
+
+def test_a_range_tells_each_limit_once_and_nothing_without_one():
+    for low, high in [*LIMITS, (0, 0), (9, 9)]:
+        said = _range_text(low, high, "Use", "character")
+        given = [limit for limit in (low, high) if limit is not None]
+        if not given:
+            assert said is None
+            continue
+        assert said is not None
+        assert said.startswith("Use ")
+        assert list(map(int, re.findall(r"\d+", said))) == list(dict.fromkeys(given))
+        assert said.endswith(f" {_plural('character', given[-1])}.")
+        assert ("at least" in said) is (high is None)
+        assert ("up to" in said) is (low is None)
+
+
+def test_a_number_is_written_as_short_as_it_reads_back():
+    for value in (0, 1, -3, 2.5, -0.25, 1e-7, 1e15, 10**20, 3.0, -7.0):
+        text = _number_text(value)
+        assert float(text) == value
+        assert ("." in text or "e" in text) is (value != int(value))
+
+
+def test_a_rule_tells_the_limits_of_the_fields_own_kind():
+    for low, high in LIMITS:
+        counts = _field("choices", min_items=low, max_items=high, max_length=77)
+        assert _rule(counts) == _range_text(low, high, "Choose", "option")
+        lengths = _field("text", min_length=low, max_length=high, max_items=77)
+        assert _rule(lengths) == _range_text(low, high, "Use", "character")
+        for kind, start in (("number", "A number"), ("integer", "A whole number")):
+            said = _rule(_field(kind, minimum=low, maximum=high))
+            assert said is not None
+            assert said.startswith(start)
+            given = [limit for limit in (low, high) if limit is not None]
+            assert list(map(int, re.findall(r"\d+", said))) == given
+    for kind in ("boolean", "choice", "date", "date_time"):
+        assert _rule(_field(kind, max_items=1, max_length=1, maximum=1)) is None
+
+
+def _of_kinds() -> list[FormField]:
+    """A field of each kind, with a default and without."""
+    fields = []
+    for _, spec, default, _ in KINDS:
+        for given in ({}, {"default": default}):
+            read = _parse_field("f", {**spec, **given}, required=False)
+            assert isinstance(read, FormField)
+            fields.append(read)
+    return fields
+
+
+def test_an_input_sent_untouched_answers_the_fields_default():
+    for form_field in _of_kinds():
+        shown = _untouched(_element(form_field))
+        read = _read_field(form_field, shown, zone=UTC)
+
+        default = form_field.default
+        assert read == (list(default) if isinstance(default, tuple) else default)
+        # Nothing answers for a field that is not there.
+        assert _read_field(form_field, {}, zone=UTC) is None
+
+
+def test_a_field_is_an_input_that_says_what_it_asks_for():
+    for form_field, required, about in product(
+        _of_kinds(), (False, True), (None, "About", "x" * 3000)
+    ):
+        asked = replace(form_field, required=required, description=about)
+        block = _field_block(asked, block_id="b", action_id="a")
+
+        assert (block["type"], block["block_id"]) == ("input", "b")
+        assert block["element"] == {"action_id": "a", **_element(form_field)}
+        assert block["label"]["text"].startswith("f")
+        assert ("required" in block["label"]["text"]) is required
+        hint = block.get("hint", {"text": ""})["text"]
+        rule = _rule(form_field)
+        assert len(hint) <= 2000
+        if about is not None:
+            assert hint[:5] == about[:5]
+        if rule is not None and len(about or "") < 2000:
+            assert hint.endswith(rule)
+        assert ("hint" in block) is (about is not None or rule is not None)
+
+
+def _checked(found: object, given: object, fits: bool, rule: str | None) -> None:
+    assert found == (given if fits else _Problem(str(rule)))
+
+
+def test_what_is_picked_or_typed_is_kept_within_the_limits_or_told_them():
+    for low, high in LIMITS:
+        for size in range(11):
+            fits = (low is None or size >= low) and (high is None or size <= high)
+            picks = _field("choices", min_items=low, max_items=high)
+            _checked(
+                _check_count(picks, ["a"] * size), ["a"] * size, fits, _rule(picks)
+            )
+            typed = _field("text", min_length=low, max_length=high)
+            _checked(_check_length(typed, "あ" * size), "あ" * size, fits, _rule(typed))
+            for kind in ("number", "integer"):
+                number = _field(kind, minimum=low, maximum=high)
+                _checked(_check_number(number, str(size)), size, fits, _rule(number))
+            half = _field("number", minimum=low, maximum=high)
+            above = (low is None or size + 0.5 >= low) and (
+                high is None or size + 0.5 <= high
+            )
+            _checked(_check_number(half, f"{size}.5"), size + 0.5, above, _rule(half))
+
+
+def test_what_is_no_number_of_the_kind_is_told_what_is():
+    for text in ("", "a", "1,000", "nan", "inf", "-inf", "1e999", "1 2"):
+        for kind in ("number", "integer"):
+            asked = _field(kind, minimum=1)
+            assert _check_number(asked, text) == _Problem(str(_rule(asked)))
+    for text in ("1.0", "2.5", "1e3"):
+        asked = _field("integer")
+        assert _check_number(asked, text) == _Problem("A whole number.")

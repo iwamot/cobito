@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from itertools import product
 
-from cobito._tools_logic import Thinking, ToolUse, tool_chunks
+from cobito._tools_logic import (
+    Thinking,
+    ToolUse,
+    _task_chunk,
+    build_tool_use_task_chunk,
+    tool_chunks,
+)
 
 # Tasks, with the ID and the title each shows under.
 TASKS: list[tuple[ToolUse | Thinking | None, str, str]] = [
@@ -34,3 +40,23 @@ def test_a_change_closes_what_completed_then_opens_what_started_under_the_plan()
         assert chunks[:1] == [{"type": "plan_update", "title": "Steps"}][: len(shown)]
         assert [[c["id"], c["title"], c["status"]] for c in chunks[1:]] == shown
         assert all(c["type"] == "task_update" for c in chunks[1:])
+
+
+def test_a_task_is_shown_the_same_in_every_status_but_for_that():
+    for (task, shown_id, title), status in product(
+        TASKS, ("in_progress", "complete", "error")
+    ):
+        if task is None:
+            continue
+        chunk = {
+            "type": "task_update",
+            "id": shown_id,
+            "title": title,
+            "status": status,
+        }
+        assert _task_chunk(task, status) == chunk
+        if isinstance(task, ToolUse):
+            made = build_tool_use_task_chunk(
+                tool_use_id=task.tool_use_id, tool_name=task.name, status=status
+            )
+            assert made == chunk

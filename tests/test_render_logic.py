@@ -7,6 +7,7 @@ from cobito._render_logic import (
     FileOutput,
     TextDelta,
     ToolResult,
+    _fills_in_name,
     plan_event,
     plan_finish,
 )
@@ -156,3 +157,23 @@ def _title(task: object) -> str:
     if isinstance(task, ToolUse):
         return f"Using {task.name or 'a tool'}"
     return "Thinking"
+
+
+def test_a_name_is_filled_in_once_and_only_for_a_call_known_by_its_id():
+    calls = [
+        ToolUse(name=name, tool_use_id=call)
+        for name, call in product((None, "", "search", "fetch"), (None, "t1", "t2"))
+    ]
+    filled = [
+        (active, event)
+        for active, event in product(calls, repeat=2)
+        if _fills_in_name(active=active, event=event)
+    ]
+
+    # Two IDs, two ways to have no name, and two names to take.
+    assert len(filled) == 8
+    for active, event in filled:
+        assert active.tool_use_id == event.tool_use_id is not None
+        assert not active.name
+        assert event.name
+        assert not _fills_in_name(active=event, event=event)
