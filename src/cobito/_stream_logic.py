@@ -1,17 +1,21 @@
-"""Pure logic for the streaming reply: its undelivered tail, and its notes.
+"""Pure logic for the streaming reply: its state, its breaks, and its notes.
 
 The SDK helper buffers markdown until its buffer size and only then calls
 the API, so an append that raised — and the buffered appends before it —
 never reached Slack. That tail is kept as `PendingAppend`s until a call
 reports having reached the API, and a rollover replays it into the fresh
-message with nothing lost. The stream I/O itself lives in
+message with nothing lost.
+
+Where a reply has come to is a `StreamState`, and what a call to Slack did to
+it is a function from one state to the next. The stream I/O itself lives in
 `cobito._stream_service`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Container
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import Enum, auto
 
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -75,6 +79,187 @@ class PendingAppend:
 
     markdown_text: str | None
     chunks: list[dict] | None
+
+
+class Message(Enum):
+    """What is known of the message the reply is being written to."""
+
+    NOT_OPENED = auto()
+    # The call that opens it got no answer, so it may be open, with a
+    # timestamp nobody was told.
+    MAYBE_OPENED = auto()
+    OPENED = auto()
+    # It may be closed without what the reply ends with: a close got no
+    # answer, or Slack said it was no longer streaming, having closed it
+    # itself.
+    MAYBE_CLOSED = auto()
+
+
+class End(Enum):
+    """Where the last append of the reply, such as a note, has got to."""
+
+    # Handed to the current message: Slack has it, or it is still pending.
+    HANDED = auto()
+    # Lost on the way to a new message, which failed before its turn came.
+    NOT_HANDED = auto()
+    # In a close that got no answer, so Slack saying later that the message is
+    # no longer streaming can mean that the close went through.
+    IN_UNANSWERED_CLOSE = auto()
+    # In the call that opened the message and got no answer, so the message
+    # has it if there is one.
+    IN_UNANSWERED_START = auto()
+
+
+class Call(Enum):
+    """What a call to Slack does, and what goes with it."""
+
+    # Appends, opening the message if need be, with all that is pending.
+    APPEND = auto()
+    # Closes the message with all that is pending. One not opened yet is opened
+    # by a call of its own first, which carries nothing.
+    CLOSE = auto()
+    # Closes the message as it stands.
+    BARE_CLOSE = auto()
+
+
+@dataclass(frozen=True)
+class StreamState:
+    """Where a streamed reply has come to."""
+
+    message: Message = Message.NOT_OPENED
+    # The markdown handed to the current message, delivered or not.
+    text: str = ""
+    # The appends handed to the current message that no call has confirmed
+    # reached Slack, oldest first: what a rollover replays.
+    pending: tuple[PendingAppend, ...] = ()
+    end: End = End.HANDED
+    # The reply was given up, and nothing is to be added to it.
+    abandoned: bool = False
+
+
+def handed(state: StreamState, append: PendingAppend, *, last: bool) -> StreamState:
+    """
+    Take an append as handed to the current message.
+
+    Args:
+        state (StreamState): The state before.
+        append (PendingAppend): The append.
+        last (bool): Whether the reply ends with it: it is given with the
+            close, or is the last to be replayed into a new message.
+
+    Returns:
+        StreamState: The state with the append pending.
+    """
+    return replace(
+        state,
+        text=state.text + (append.markdown_text or ""),
+        pending=(*state.pending, append),
+        end=End.HANDED if last else state.end,
+    )
+
+
+def landed(state: StreamState) -> StreamState:
+    """
+    Take all that was pending as having reached Slack.
+
+    Args:
+        state (StreamState): The state before.
+
+    Returns:
+        StreamState: The state with nothing pending and the message opened.
+    """
+    return replace(state, message=_known(state.message, opened=True), pending=())
+
+
+def unanswered(state: StreamState, call: Call, *, opened: bool) -> StreamState:
+    """
+    Take a call as having got no answer: it may have gone through or not.
+
+    Args:
+        state (StreamState): The state before.
+        call (Call): What the call does.
+        opened (bool): Whether the message has a timestamp. Without one, the
+            call that got no answer is the one that opens the message.
+
+    Returns:
+        StreamState: The state with what may have happened.
+    """
+    if not opened:
+        in_start = call is Call.APPEND and state.end is End.HANDED
+        return replace(
+            state,
+            message=Message.MAYBE_OPENED,
+            end=End.IN_UNANSWERED_START if in_start else state.end,
+        )
+    if call is Call.APPEND:
+        return replace(state, message=_known(state.message, opened=True))
+    in_close = call is Call.CLOSE and state.end is End.HANDED
+    return replace(
+        state,
+        message=Message.MAYBE_CLOSED,
+        end=End.IN_UNANSWERED_CLOSE if in_close else state.end,
+    )
+
+
+def refused(
+    state: StreamState, *, opened: bool, no_longer_streaming: bool
+) -> StreamState:
+    """
+    Take a call as refused by Slack, having changed nothing.
+
+    Args:
+        state (StreamState): The state before.
+        opened (bool): Whether the message has a timestamp.
+        no_longer_streaming (bool): Whether Slack said that the message is
+            closed already.
+
+    Returns:
+        StreamState: The state with what the refusal tells of the message.
+    """
+    if no_longer_streaming:
+        return replace(state, message=Message.MAYBE_CLOSED)
+    return replace(state, message=_known(state.message, opened=opened))
+
+
+def moved_on(
+    state: StreamState,
+) -> tuple[StreamState, tuple[PendingAppend, ...], str | None]:
+    """
+    Leave the current message for a new one.
+
+    Slack closes the code block a finalized message ends inside, so the one
+    that what was delivered ends in is opened again in the new message.
+
+    Args:
+        state (StreamState): The state before.
+
+    Returns:
+        tuple[StreamState, tuple[PendingAppend, ...], str | None]: The state
+            of the new message with nothing handed to it, the appends to
+            replay into it, and the fence line to open it with, or None.
+    """
+    undelivered = sum(len(item.markdown_text or "") for item in state.pending)
+    return (
+        replace(
+            state,
+            # One that may be open with no timestamp may be so still.
+            message=Message.MAYBE_OPENED
+            if state.message is Message.MAYBE_OPENED
+            else Message.NOT_OPENED,
+            text="",
+            pending=(),
+            end=End.NOT_HANDED if state.pending else End.HANDED,
+        ),
+        state.pending,
+        open_fence(state.text[: len(state.text) - undelivered]),
+    )
+
+
+def _known(message: Message, *, opened: bool) -> Message:
+    """What is known of the message, given whether it has a timestamp."""
+    if opened and message in (Message.NOT_OPENED, Message.MAYBE_OPENED):
+        return Message.OPENED
+    return message
 
 
 # How long a streamed message may grow before the reply moves on to the next
