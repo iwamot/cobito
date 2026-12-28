@@ -507,7 +507,7 @@ def _plural(noun: str, count: int) -> str:
 
 
 def _number_text(value: float) -> str:
-    return str(int(value)) if float(value).is_integer() else str(value)
+    return str(int(value)) if value.is_integer() else str(value)
 
 
 def read_form(
@@ -636,7 +636,8 @@ def _check_number(form_field: FormField, text: str) -> int | float | _Problem:
             number = float(text)
         except ValueError:
             return _Problem(str(rule))
-    if not math.isfinite(number):
+    # An int is finite however long, and may be too long to ask as a float.
+    if isinstance(number, float) and not math.isfinite(number):
         return _Problem(str(rule))
     low, high = form_field.minimum, form_field.maximum
     if (low is not None and number < low) or (high is not None and number > high):

@@ -602,6 +602,8 @@ TYPED: dict[str, float | None] = {
     "10.5": 10.5,
     "2.5": 2.5,
     "1e2": 100.0,
+    # Past what a float holds.
+    "9" * 400: 10**400 - 1,
     "aa": None,
     "1,000": None,
     "nan": None,
@@ -741,6 +743,7 @@ def test_an_answer_is_described_by_its_labels_a_line_a_field_in_form_order():
         "many": ({"type": "array", "items": {"anyOf": choices}}, ["b", "a"], "b, A"),
         "text": ({"type": "string"}, "hi", "hi"),
         "count": ({"type": "number"}, 3.0, "3"),
+        "long": ({"type": "integer"}, 10**400, f"1{'0' * 400}"),
         "no": ({"type": "boolean"}, False, "No"),
     }
     form = _form(
