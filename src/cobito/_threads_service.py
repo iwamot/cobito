@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from slack_sdk.web.async_client import AsyncWebClient
 
 from cobito._events_logic import (
@@ -11,6 +13,9 @@ from cobito._events_logic import (
     is_post_mentioned,
     parent_is_bots,
 )
+from cobito._thread_logic import awaits_file_info
+
+logger = logging.getLogger(__name__)
 
 
 class ParentMentions:
@@ -119,7 +124,9 @@ async def get_replies(
 
     One thread is one conversation: a post inside a thread brings the whole
     thread, and a post outside a thread (a channel mention or a new DM
-    message) starts a new conversation from that post alone.
+    message) starts a new conversation from that post alone. Slack's event
+    tells a file first shared in a Slack Connect channel by its ID alone, so
+    such a file of a post outside a thread is looked up.
 
     A thread comes back as its newest page — its parent and its most recent
     replies, up to `MAX_THREAD_REPLIES` — with message metadata, so that
@@ -137,7 +144,12 @@ async def get_replies(
     """
     thread_ts = payload.get("thread_ts")
     if not isinstance(thread_ts, str):
-        return [build_reply_from_post(payload, user_id)]
+        reply = build_reply_from_post(payload, user_id)
+        if reply["files"]:
+            reply["files"] = [
+                await _with_file_info(client, file) for file in reply["files"]
+            ]
+        return [reply]
     response = await client.conversations_replies(
         channel=channel_id,
         ts=thread_ts,
@@ -145,6 +157,22 @@ async def get_replies(
         include_all_metadata=True,
     )
     return response.get("messages", [])
+
+
+async def _with_file_info(client: AsyncWebClient, file: object) -> object:
+    """
+    Fill in a file that Slack's event tells by its ID alone.
+
+    One that cannot be looked up, such as without the `files:read` scope, is
+    left as it came: a file is worth a call, never a failed reply.
+    """
+    if not awaits_file_info(file):
+        return file
+    try:
+        return (await client.files_info(file=file["id"]))["file"]
+    except Exception:
+        logger.warning("Failed to look up %s", file["id"], exc_info=True)
+        return file
 
 
 async def _is_bots_thread(

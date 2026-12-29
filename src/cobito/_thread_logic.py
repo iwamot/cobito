@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
+from typing import TypeGuard
 
 from slack_as_markdown import message_as_markdown
 
@@ -206,6 +207,23 @@ def _behind_speaker(reply: dict, text: str) -> str:
     return f"@{speaker}: {text}"
 
 
+def awaits_file_info(file: object) -> TypeGuard[dict]:
+    """
+    Tell whether a file is known by its ID alone until it is looked up.
+
+    Slack sends an event about a file first shared in a Slack Connect channel
+    without saying anything of the file but its ID, and has the app ask
+    `files.info` for the rest. A thread read from Slack has it all.
+
+    Args:
+        file (object): An entry of a post's `files`.
+
+    Returns:
+        bool: True if `files.info` is to be asked about it.
+    """
+    return isinstance(file, dict) and file.get("file_access") == "check_file_info"
+
+
 def _with_file_names(reply: dict, spoken: str) -> str:
     """
     Name the files a reply shows, under what it said.
@@ -226,8 +244,10 @@ def _file_lines(reply: dict) -> list[str]:
 
     A file is shown under its title, which is its file name unless someone
     gave it one of its own; where the two differ, the thread shows the
-    title and the name is what the file downloads as, so both travel. A
-    file Slack names in neither field is left out.
+    title and the name is what the file downloads as, so both travel. One
+    that could not be looked up goes by its ID, as people do, so that the
+    conversation still says a file is there. Any other file Slack names in
+    neither field is left out.
     """
     files = reply.get("files")
     if not isinstance(files, list):
@@ -244,6 +264,8 @@ def _file_lines(reply: dict) -> list[str]:
             lines.append(f"[file: {title} ({name})]")
         elif title or name:
             lines.append(f"[file: {title or name}]")
+        elif awaits_file_info(file):
+            lines.append(f"[file: {file['id']}]")
     return lines
 
 

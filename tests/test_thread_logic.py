@@ -11,6 +11,7 @@ from cobito._thread_logic import (
     _named,
     _said,
     _with_file_names,
+    awaits_file_info,
     build_reply_text,
     collect_user_ids,
     is_bot_reply,
@@ -115,6 +116,15 @@ WORDS: list[tuple[str, str, set[str]]] = [
     ("see <!subteam^S0123>", "see <!subteam^S0123>", set()),
     ("see <#C0123>", "see <#C0123>", set()),
 ]
+# A file of a Slack Connect channel, as an event tells it.
+UNTOLD = {
+    "id": "F123ABC456",
+    "mode": "file_access",
+    "file_access": "check_file_info",
+    "created": 0,
+    "timestamp": 0,
+    "user": "",
+}
 # A file, and how it is named.
 FILES: list[tuple[object, str | None]] = [
     ({"id": "F1", "name": "a.png"}, "[file: a.png]"),
@@ -125,6 +135,10 @@ FILES: list[tuple[object, str | None]] = [
     # One an app keeps outside Slack, which is never downloaded.
     ({"title": "Spec", "mode": "external", "is_external": True}, "[file: Spec]"),
     ({"title": "", "name": 42}, None),
+    # One deleted since, which the thread shows nothing of.
+    ({"id": "F1", "mode": "tombstone"}, None),
+    # One an event tells by its ID alone, which could not be looked up.
+    (UNTOLD, "[file: F123ABC456]"),
     ("not a dict", None),
 ]
 
@@ -238,6 +252,13 @@ def test_files_are_named_in_order_and_those_without_a_name_left_out():
             assert lines == [line for _, line in files if line is not None]
     for reply in ({}, {"files": None}, {"files": "x"}):
         assert _file_lines(reply) == []
+
+
+def test_only_a_file_told_by_its_id_alone_awaits_its_info():
+    for file, _ in FILES:
+        assert awaits_file_info(file) == (file is UNTOLD), file
+    # Slack also says so of a file it lets the app see.
+    assert not awaits_file_info({**UNTOLD, "mode": "hosted", "file_access": "visible"})
 
 
 def test_the_words_come_first_and_the_files_in_a_paragraph_under_them():

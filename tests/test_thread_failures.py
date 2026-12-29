@@ -1,7 +1,8 @@
 """What is taken of a thread when reading it from Slack fails.
 
 A thread that cannot be read is an error: the post must not be answered as
-if it stood alone, nor passed over as if it were not for the bot.
+if it stood alone, nor passed over as if it were not for the bot. A file
+that cannot be looked up is none: the post is answered without it.
 """
 
 from __future__ import annotations
@@ -16,11 +17,14 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from test_reply_failures import ANY_CALL, CHANNEL, THREAD, response
 
 from cobito import ParentMentions, get_replies, is_addressed_to_bot
-from cobito._threads_service import _is_bots_thread
+from cobito._threads_service import _is_bots_thread, _with_file_info
 
 BOT = "UBOT00001"
 PERSON = "U0AAA0001"
 IN_THREAD = {"user": PERSON, "ts": "1700000009.000100", "thread_ts": THREAD}
+# A file of a Slack Connect channel, as an event tells it and as it is.
+UNTOLD = {"id": "F0AAA0001", "mode": "file_access", "file_access": "check_file_info"}
+FILE = {"id": "F0AAA0001", "mode": "hosted", "name": "plan.pdf"}
 
 
 class Threads(AsyncWebClient):
@@ -43,6 +47,10 @@ class Threads(AsyncWebClient):
         messages = [self.parent] if kwargs.get("inclusive") else []
         return response({"ok": True, "messages": messages})
 
+    async def files_info(self, **kwargs: object) -> AsyncSlackResponse:
+        assert kwargs["file"] == FILE["id"]
+        return response({"ok": True, "file": FILE})
+
 
 def test_getting_replies_gives_the_whole_thread_or_raises():
     parent = {"ts": THREAD, "user": PERSON, "text": "a question"}
@@ -61,6 +69,21 @@ def test_getting_replies_gives_the_whole_thread_or_raises():
         assert [result.raised] == [f.effect for f in result.failures()]
 
     check(runs, a_thread_not_read_raises_why)
+
+
+def test_a_file_told_by_its_id_is_looked_up_or_left_as_it_came():
+    slack = Threads({"ts": THREAD})
+    runs = run(
+        _with_file_info,
+        args=[slack, UNTOLD],
+        patches=[Patch(slack.files_info, failures=ANY_CALL)],
+    )
+    assert next(runs).return_value == FILE
+
+    def a_file_not_looked_up_is_left_as_it_came(result: Result[object]) -> None:
+        assert result.return_value == UNTOLD
+
+    check(runs, a_file_not_looked_up_is_left_as_it_came)
 
 
 @pytest.mark.parametrize("tell", [is_addressed_to_bot, _is_bots_thread])
