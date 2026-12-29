@@ -19,7 +19,8 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 
 from slack_sdk.errors import SlackApiError
-from slack_sdk.web.async_slack_response import AsyncSlackResponse
+
+from cobito._errors_logic import error_reason
 
 
 def is_message_too_long(error: SlackApiError) -> bool:
@@ -33,7 +34,7 @@ def is_message_too_long(error: SlackApiError) -> bool:
         bool: True if Slack answered `msg_too_long`; False for any other
             failure, including one that never carried a response.
     """
-    return _reason(error) == "msg_too_long"
+    return error_reason(error) == "msg_too_long"
 
 
 def is_no_longer_streaming(error: SlackApiError) -> bool:
@@ -48,13 +49,7 @@ def is_no_longer_streaming(error: SlackApiError) -> bool:
             for any other failure, including one that never carried a
             response.
     """
-    return _reason(error) == "message_not_in_streaming_state"
-
-
-def _reason(error: SlackApiError) -> object:
-    if not isinstance(error.response, AsyncSlackResponse):
-        return None
-    return error.response.get("error")
+    return error_reason(error) == "message_not_in_streaming_state"
 
 
 def note_after_reply(text: str) -> str:

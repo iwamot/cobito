@@ -14,6 +14,7 @@ from collections.abc import Collection
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
+from cobito._errors_logic import error_reason
 from cobito._thread_logic import pick_display_name
 
 logger = logging.getLogger(__name__)
@@ -123,10 +124,7 @@ class DisplayNames:
             try:
                 user = (await client.users_info(user=user_id))["user"]
             except SlackApiError as error:
-                reason = error.response.get("error")
-                self.remember_failure(
-                    user_id, reason if isinstance(reason, str) else None
-                )
+                self.remember_failure(user_id, error_reason(error))
                 logger.debug("Failed to look up %s", user_id, exc_info=True)
                 if not self._readable:
                     break

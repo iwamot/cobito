@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import aiohttp
 from footfault import Failure, Patch, Result, check, run
+from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from test_reply_failures import response, slack_error
@@ -22,7 +23,11 @@ PEOPLE = {"U1": "alice", "U2": "bob", "U3": "carol"}
 
 NO_SCOPE = Failure(slack_error("missing_scope"))
 NOBODY = Failure(slack_error("user_not_found"))
+# What a proxy in between may answer: slack_sdk keeps a text/plain body as it is.
+NOT_JSON = SlackApiError("The request to the Slack API failed.", response({}))
+NOT_JSON.response.data = "Bad gateway"
 PASSING = [
+    Failure(NOT_JSON),
     Failure(slack_error("ratelimited")),
     Failure(aiohttp.ServerDisconnectedError()),
     Failure(TimeoutError),
@@ -82,4 +87,4 @@ def test_a_failed_lookup_gives_the_names_found_and_remembers_only_what_lasts():
         a_passing_failure_is_asked_again,
     )
     # Each lookup in each way, and all of them at once.
-    assert checked == len(happy.calls()) * 5 + 1
+    assert checked == len(happy.calls()) * 6 + 1
