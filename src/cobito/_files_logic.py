@@ -83,8 +83,12 @@ MAX_BYTES_BY_MODALITY: dict[Modality, int] = {
     "video": 18_750_000,
 }
 
-# Slack sometimes serves PDFs as a generic binary stream.
-_EXTRA_CONTENT_TYPES: dict[str, tuple[str, ...]] = {"pdf": ("binary/octet-stream",)}
+# Slack sometimes serves PDFs as a generic binary stream. It lists an HTML
+# file as text/plain, and serves one it keeps as a snippet as a forced download.
+_EXTRA_CONTENT_TYPES: dict[str, tuple[str, ...]] = {
+    "pdf": ("binary/octet-stream",),
+    "txt": ("application/force-download",),
+}
 
 # How many times a single file download is attempted before the reply gives
 # up, and how long the first retry waits. A blip on the way to Slack's file

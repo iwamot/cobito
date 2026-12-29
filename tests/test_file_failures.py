@@ -68,12 +68,22 @@ SNIPPET = FileToFetch(
     name="notes.txt",
     editable=True,
 )
-FILES = [IMAGE, DOCUMENT, NOT_A_PDF, SNIPPET]
+# Slack lists an HTML snippet as text, and serves it as a forced download.
+PAGE = FileToFetch(
+    file_id="F0PAGES01",
+    url=f"{HOST}F0PAGES01/page.html",
+    modality="document",
+    format="txt",
+    name="page.html",
+    editable=True,
+)
+FILES = [IMAGE, DOCUMENT, NOT_A_PDF, SNIPPET, PAGE]
 CONTENT = {
     IMAGE.url: ("image/png", b"\x89PNG\r\n\x1a\n image"),
     DOCUMENT.url: ("application/pdf", b"%PDF-1.7 report"),
     NOT_A_PDF.url: ("binary/octet-stream", b"PK\x03\x04 not a pdf"),
     SNIPPET.url: ("text/plain; charset=utf-8", b"notes"),
+    PAGE.url: ("application/force-download", b"<p>page</p>"),
 }
 
 
@@ -251,7 +261,7 @@ def test_fetching_gives_the_files_or_raises_and_keeps_only_checked_copies(
         result: Result,
     ) -> None:
         for call in [*result.calls(to=cache.get), *result.calls(to=cache.put)]:
-            assert call.args[0] != SNIPPET
+            assert call.args[0] not in (SNIPPET, PAGE)
 
     check(
         runs,
