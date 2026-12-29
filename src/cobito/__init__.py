@@ -6,6 +6,8 @@ from cobito._events_logic import (
     build_reply_from_post,
     determine_thread_ts_to_reply,
     is_post_from_bot,
+    is_post_in_dm,
+    is_post_mentioned,
     is_retried_request,
 )
 from cobito._file_cache_service import GetObjectResponse, S3Client, S3FileCache
@@ -144,6 +146,8 @@ __all__ = [
     "is_addressed_to_bot",
     "is_bot_reply",
     "is_post_from_bot",
+    "is_post_in_dm",
+    "is_post_mentioned",
     "is_retried_request",
     "metadata_bytes",
     "note_after_reply",
