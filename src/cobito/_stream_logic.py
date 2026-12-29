@@ -197,6 +197,27 @@ def landed(state: StreamState) -> StreamState:
     return replace(state, message=_known(state.message, opened=True), pending=())
 
 
+def goes_on_in_a_new_message(state: StreamState, error: SlackApiError) -> bool:
+    """
+    Tell whether what Slack refused is to be sent in a new message.
+
+    It is when the message is full, and when Slack has closed the message
+    itself, as it does some 10 minutes after it opened. Where a close got no
+    answer before, the message being closed can mean that the close went
+    through, with what it carried, so that is not sent again.
+
+    Args:
+        state (StreamState): The state before the call that failed.
+        error (SlackApiError): The error the call raised.
+
+    Returns:
+        bool: True when the reply goes on in a new message.
+    """
+    return is_message_too_long(error) or (
+        is_no_longer_streaming(error) and state.message is not Message.MAYBE_CLOSED
+    )
+
+
 def unanswered(state: StreamState, call: Call, *, opened: bool) -> StreamState:
     """
     Take a call as having got no answer: it may have gone through or not.

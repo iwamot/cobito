@@ -163,9 +163,9 @@ def notes_left(slack: FakeSlack, result: Result) -> tuple[int, ...]:
             last == slack.close_itself
         ):
             return (0, 1)
-        # A note that moved on from a full message is in the new one from the start,
-        # and is posted as well when Slack will not close that.
-        case [*_, full, _] if full is FULL.effect:
+        # A note that moved on from a message that is over is in the new one from
+        # the start, and is posted as well when Slack will not close that.
+        case [*_, over, _] if over in (FULL.effect, slack.close_itself):
             return (1, 2)
     return (1,)
 

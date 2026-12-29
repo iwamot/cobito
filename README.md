@@ -336,7 +336,7 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `determine_thread_ts_to_reply(payload)` | Say which thread to reply in |
 | `get_replies(client, payload, channel_id=, user_id=)` | Read the conversation a post belongs to |
 | `build_reply_from_post(payload, user_id)` | Take a post outside a thread as the reply that opens a conversation |
-| `RotatingChatStream` | A streamed reply that continues in a new message when one fills up |
+| `RotatingChatStream` | A streamed reply that continues in a new message when one fills up or Slack closes it after 10 minutes |
 | `close_open_streams(markdown_text=SHUTDOWN_TEXT)` | Close every reply still streaming, for shutdown |
 | `note_after_reply(text)` | Set a note off from the reply it is appended to |
 | `ReplyRenderer`, `ReplyRenderer.handle(event)`, `ReplyRenderer.finish(metadata=)` | Stream a reply's text and tool events into a `RotatingChatStream` |

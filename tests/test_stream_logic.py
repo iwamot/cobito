@@ -16,6 +16,7 @@ from cobito._stream_logic import (
     _known,
     _reason,
     closing,
+    goes_on_in_a_new_message,
     handed,
     is_message_too_long,
     is_no_longer_streaming,
@@ -69,6 +70,19 @@ def test_a_stream_error_is_told_by_the_reason_slack_gives():
     for error in (_stream_error({"ok": False}), SlackApiError(full, None)):
         assert not is_message_too_long(error)
         assert not is_no_longer_streaming(error)
+
+
+def test_a_reply_goes_on_unless_the_message_may_hold_what_was_refused():
+    for message, reason in product(
+        Message, ("msg_too_long", "message_not_in_streaming_state", "ratelimited")
+    ):
+        error = _stream_error({"ok": False, "error": reason})
+        # Closed after a close with no answer, it may have been closed by that.
+        went_through = message is Message.MAYBE_CLOSED and reason != "msg_too_long"
+
+        assert goes_on_in_a_new_message(StreamState(message=message), error) == (
+            reason != "ratelimited" and not went_through
+        )
 
 
 def test_the_newest_message_streaming_that_no_stream_holds_is_found():
