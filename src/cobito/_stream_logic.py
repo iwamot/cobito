@@ -179,10 +179,8 @@ def closing(
     """
     if state.abandoned:
         return None
-    if not started and append.markdown_text is None and not append.chunks:
-        return None
     if not append.markdown_text and not append.chunks:
-        return state
+        return state if started else None
     return handed(state, append, last=True)
 
 
