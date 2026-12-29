@@ -24,8 +24,13 @@ from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from cobito import _queue_service
-from cobito._queue_logic import ReceiveMessageResponse
-from cobito._queue_service import _answer_and_settle, answer_queued_message, poll_queue
+from cobito._queue_logic import VISIBILITY_SECONDS, ReceiveMessageResponse
+from cobito._queue_service import (
+    _answer_and_settle,
+    _keep_hidden,
+    answer_queued_message,
+    poll_queue,
+)
 from cobito._requests_logic import QueuedRequest
 from cobito._requests_service import post_opening
 
@@ -70,6 +75,7 @@ class FakeQueue:
         self.visible = list(BODIES)
         self.received: list[str] = []
         self.deleted: list[str] = []
+        self.renewed: list[tuple[str, int]] = []
         self.most_hidden = 0
 
     def receive_message(self, **kwargs: str | int) -> ReceiveMessageResponse:
@@ -86,7 +92,9 @@ class FakeQueue:
             ]
         }
 
-    def change_message_visibility(self, **_: str | int) -> object:
+    def change_message_visibility(self, **kwargs: str | int) -> object:
+        receipt = str(kwargs["ReceiptHandle"])
+        self.renewed.append((receipt, int(kwargs["VisibilityTimeout"])))
         return {}
 
     def delete_message(self, **kwargs: str | int) -> object:
@@ -263,6 +271,35 @@ def test_a_message_settled_comes_off_the_queue_unless_it_is_to_come_again(
         nothing_is_raised,
         it_comes_off_just_when_it_was_opened_and_the_delete_went_through,
         it_is_not_kept_hidden_once_it_is_settled,
+    )
+
+
+def test_a_message_is_kept_hidden_whatever_renewal_fails_until_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    at_once(monkeypatch)
+    queue = FakeQueue()
+
+    async def keep() -> bool:
+        """Keep a message hidden for three renewals; whether it then stopped."""
+        keeping = asyncio.create_task(_keep_hidden(queue, QUEUE_URL, "r-1"))
+        while not keeping.done() and len(queue.renewed) < 3:
+            await asyncio.sleep(0)
+        keeping.cancel()
+        await asyncio.gather(keeping, return_exceptions=True)
+        return keeping.cancelled()
+
+    def it_goes_on_being_renewed_until_it_is_cancelled(result: Result[bool]) -> None:
+        assert queue.renewed == [("r-1", VISIBILITY_SECONDS)] * 3
+        assert result.return_value
+
+    check(
+        run(
+            keep,
+            [Patch(queue.change_message_visibility, failures=ANY_SQS_CALL)],
+            reset=[queue],
+        ),
+        it_goes_on_being_renewed_until_it_is_cancelled,
     )
 
 
