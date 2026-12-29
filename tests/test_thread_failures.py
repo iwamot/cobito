@@ -7,6 +7,7 @@ if it stood alone, nor passed over as if it were not for the bot.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 
 import pytest
 from footfault import Patch, Result, check, run
@@ -15,6 +16,7 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from test_reply_failures import ANY_CALL, CHANNEL, THREAD, response
 
 from cobito import ParentMentions, get_replies, is_addressed_to_bot
+from cobito._threads_service import _is_bots_thread
 
 BOT = "UBOT00001"
 PERSON = "U0AAA0001"
@@ -61,6 +63,7 @@ def test_getting_replies_gives_the_whole_thread_or_raises():
     check(runs, a_thread_not_read_raises_why)
 
 
+@pytest.mark.parametrize("tell", [is_addressed_to_bot, _is_bots_thread])
 @pytest.mark.parametrize(
     ("parent", "bots"),
     [
@@ -71,7 +74,7 @@ def test_getting_replies_gives_the_whole_thread_or_raises():
     ids=["mentions the bot", "made by the bot", "neither"],
 )
 def test_whether_a_post_is_for_the_bot_is_remembered_only_once_the_thread_was_read(
-    parent: dict, bots: bool
+    parent: dict, bots: bool, tell: Callable[..., Awaitable[bool]]
 ):
     slack = Threads({"ts": THREAD, **parent})
     mentions = ParentMentions()
@@ -82,7 +85,7 @@ def test_whether_a_post_is_for_the_bot_is_remembered_only_once_the_thread_was_re
         "parent_mentions": mentions,
     }
     runs = run(
-        is_addressed_to_bot,
+        tell,
         args=[slack, IN_THREAD],
         kwargs=asked,
         patches=[Patch(slack.conversations_history, failures=ANY_CALL)],

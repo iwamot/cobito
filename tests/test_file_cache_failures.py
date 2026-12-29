@@ -47,6 +47,43 @@ def test_getting_a_copy_gives_it_or_none():
     check(runs, a_copy_that_cannot_be_read_is_none)
 
 
+def test_reading_a_copy_gives_it_or_raises():
+    s3 = FakeS3()
+    s3.objects = dict(COPIES)
+    runs = run(
+        S3FileCache(s3, bucket=BUCKET, team_id=TEAM)._read,
+        args=[file_key(TEAM, DOCUMENT)],
+        patches=[
+            Patch(s3.get_object, failures=S3_FAILURES),
+            Patch(Body.read, failures=[Failure(ConnectionError("cut off"))]),
+        ],
+    )
+    assert next(runs).return_value == b"document"
+
+    def a_copy_that_cannot_be_read_raises_why(result: Result[bytes]) -> None:
+        assert [result.raised] == [f.effect for f in result.failures()]
+
+    check(runs, a_copy_that_cannot_be_read_raises_why)
+
+
+def test_keeping_a_copy_never_raises():
+    s3 = FakeS3()
+    runs = run(
+        S3FileCache(s3, bucket=BUCKET, team_id=TEAM)._keep,
+        args=[IMAGE, b"image"],
+        patches=[Patch(s3.put_object, failures=S3_FAILURES)],
+        reset=[s3],
+    )
+    next(runs)
+    assert s3.objects == {file_key(TEAM, IMAGE): b"image"}
+
+    def a_copy_s3_did_not_take_is_done_without(result: Result[None]) -> None:
+        assert result.raised is None
+        assert not s3.objects
+
+    check(runs, a_copy_s3_did_not_take_is_done_without)
+
+
 async def slowly[T](call: Callable[..., T], /, *args: object, **kwargs: object) -> T:
     """A call on a thread, which is over only after the loop has gone round."""
     for _ in range(5):
