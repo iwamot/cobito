@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlsplit
 
 Modality = Literal["image", "document", "video"]
 
@@ -96,6 +97,10 @@ _EXTRA_CONTENT_TYPES: dict[str, tuple[str, ...]] = {
 # fails the turn.
 MAX_DOWNLOAD_ATTEMPTS = 3
 _FIRST_RETRY_DELAY_SECONDS = 0.5
+
+# The host Slack serves the files it keeps from, and so the only one a
+# download may send the bot token to.
+_FILE_HOST = "files.slack.com"
 
 
 def parse_file_input_modalities(value: str) -> tuple[Modality, ...]:
@@ -257,11 +262,12 @@ def select_files_to_fetch(
 
     Only files posted by humans count (bot posts are excluded). Each modality
     (image / document / video) fills at most its slots, preferring the most
-    recent replies so old attachments fall off first. Files whose MIME type
-    maps to no allowed modality, whose size is missing, unreadable, zero, or
-    past the modality's ceiling, are skipped without consuming a slot. The
-    slots and ceilings are `MAX_SLOTS_BY_MODALITY` and
-    `MAX_BYTES_BY_MODALITY`, which say where each of them comes from.
+    recent replies so old attachments fall off first. Files kept outside
+    Slack, whose MIME type maps to no allowed modality, or whose size is
+    missing, unreadable, zero, or past the modality's ceiling, are skipped
+    without consuming a slot. The slots and ceilings are
+    `MAX_SLOTS_BY_MODALITY` and `MAX_BYTES_BY_MODALITY`, which say where each
+    of them comes from.
 
     A file that several replies carry takes a slot in each that has one
     left, since it is attached to each, and is listed once.
@@ -320,6 +326,8 @@ def _select_file(
     url = file.get("url_private")
     if not isinstance(file_id, str) or not isinstance(url, str):
         return None
+    if not _is_kept_by_slack(file, url):
+        return None
     resolved = _resolve_format(file.get("mimetype"), allowed_modalities)
     if resolved is None:
         return None
@@ -344,6 +352,20 @@ def _select_file(
         # Only a file Slack marks as not editable is taken as fixed.
         editable=file.get("editable") is not False,
     )
+
+
+def _is_kept_by_slack(file: Mapping, url: str) -> bool:
+    """
+    Tell whether a file's URL may be sent the bot token.
+
+    The URL of a file kept outside Slack is whatever the app that shared it
+    chose, so it is not looked at: one naming a file on Slack's own host
+    would have the bot fetch that file for whoever is in the thread.
+    """
+    if file.get("is_external") is True or file.get("mode") == "external":
+        return False
+    parts = urlsplit(url)
+    return parts.scheme == "https" and parts.hostname == _FILE_HOST
 
 
 def _resolve_format(

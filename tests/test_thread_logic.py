@@ -122,6 +122,8 @@ FILES: list[tuple[object, str | None]] = [
     ({"title": "plan.pdf", "name": "plan.pdf"}, "[file: plan.pdf]"),
     ({"title": "Plan"}, "[file: Plan]"),
     ({"title": 42, "name": "a.png"}, "[file: a.png]"),
+    # One an app keeps outside Slack, which is never downloaded.
+    ({"title": "Spec", "mode": "external", "is_external": True}, "[file: Spec]"),
     ({"title": "", "name": 42}, None),
     ("not a dict", None),
 ]

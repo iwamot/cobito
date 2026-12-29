@@ -12,6 +12,7 @@ from cobito._files_logic import (
     MAX_SLOTS_BY_MODALITY,
     FileToFetch,
     Modality,
+    _is_kept_by_slack,
     _resolve_format,
     _select_file,
     download_refusal,
@@ -181,7 +182,7 @@ _SIZES = [
     1,
     *(n for limit in MAX_BYTES_BY_MODALITY.values() for n in (limit, limit + 1)),
 ]
-_IDENTITIES = [("F1", "u"), (_MISSING, "u"), ("F1", _MISSING), (1, "u")]
+_IDENTITIES = [("F1", _URL), (_MISSING, _URL), ("F1", _MISSING), (1, _URL)]
 _NAMES = ["F1.jpg", "月次 レポート.pdf", _MISSING, 1]
 _EDITABLES = [False, True, _MISSING, "false", 0]
 _MODALITY_SETS = [
@@ -247,7 +248,7 @@ def test_a_selected_file_carries_its_name_and_whether_it_can_change():
     ):
         file = _entry(
             id="F1",
-            url_private="u",
+            url_private=_URL,
             mimetype=mime,
             size=1024,
             name=name,
@@ -257,6 +258,58 @@ def test_a_selected_file_carries_its_name_and_whether_it_can_change():
         assert _select([{"user": "U1", "files": [file]}]) == [
             _expected(file, ALL_MODALITIES)
         ]
+
+
+# How Slack marks a file it keeps, and one an app keeps elsewhere.
+_KEPT_BY_SLACK = [
+    _entry(mode=mode, is_external=external)
+    for mode, external in product(
+        ("hosted", "snippet", "post", _MISSING), (False, _MISSING)
+    )
+]
+_KEPT_ELSEWHERE = [
+    {"mode": "external", "is_external": True, "filetype": "remote"},
+    {"mode": "external"},
+    {"is_external": True},
+]
+_ON_SLACKS_HOST = [_URL, _URL.replace("files.slack.com", "FILES.Slack.com")]
+_ON_ANOTHER = [
+    _URL.replace("https:", "http:"),
+    "https://evil.example/files-pri/T1-F1/report",
+    "https://evil.example/files.slack.com/report",
+    "https://evil.example/?https://files.slack.com/report",
+    "https://evil.example/#@files.slack.com/report",
+    "https://files.slack.com.example.com/report",
+    "https://files.slack.com@evil.example/report",
+    "https://files.slack.com:443@evil.example/report",
+    "https://evil-files.slack.com/report",
+    "https://slack.com.evil.example/report",
+    "//files.slack.com/report",
+    "files.slack.com/report",
+]
+
+
+def test_only_a_file_slack_keeps_on_its_own_host_is_sent_the_bot_token():
+    for marks, url in product(
+        [*_KEPT_BY_SLACK, *_KEPT_ELSEWHERE], [*_ON_SLACKS_HOST, *_ON_ANOTHER]
+    ):
+        assert _is_kept_by_slack(marks, url) == (
+            marks in _KEPT_BY_SLACK and url in _ON_SLACKS_HOST
+        ), (marks, url)
+
+
+def test_a_file_kept_outside_slack_is_passed_over_and_takes_no_slot():
+    kept = _file("F1", "image/png")
+    for marks, url in product(_KEPT_ELSEWHERE, [*_ON_SLACKS_HOST, *_ON_ANOTHER]):
+        elsewhere = {**_file("F2", "image/png"), **marks, "url_private": url}
+        replies = [
+            {"user": "U1", "files": [kept]},
+            {"user": "U1", "files": [elsewhere]},
+        ]
+
+        selected = _select(replies, max_slots_by_modality={"image": 1})
+
+        assert [selection.file_id for selection in selected] == ["F1"], elsewhere
 
 
 # Files a thread may carry: two documents, one too large to send, an image,

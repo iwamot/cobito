@@ -132,7 +132,7 @@ text = build_reply_text(
 
 ### Reading files from the thread
 
-`select_files` picks the files people attached to the thread, newest first, within what Amazon Bedrock Converse takes in one request: 20 images, 5 documents, and 1 video, each under a size limit (`MAX_BYTES_BY_MODALITY`). Nothing is selected without the `files:read` scope. `fetch_files` downloads them, retrying what a retry can clear, and hands each one base64-encoded to a function that shapes it for your model.
+`select_files` picks the files people attached to the thread, newest first, within what Amazon Bedrock Converse takes in one request: 20 images, 5 documents, and 1 video, each under a size limit (`MAX_BYTES_BY_MODALITY`). Only files on Slack's own host (`https://files.slack.com`) are picked, since the bot token goes with each download; a file an app keeps outside Slack is still named in the conversation. Nothing is selected without the `files:read` scope. `fetch_files` downloads them, retrying what a retry can clear, and hands each one base64-encoded to a function that shapes it for your model.
 
 ```python
 from cobito import fetch_files, parse_file_input_modalities, select_files
