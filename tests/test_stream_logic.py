@@ -135,14 +135,14 @@ def test_an_append_handed_over_is_pending_after_the_others():
         assert (after.message, after.abandoned) == (state.message, state.abandoned)
 
 
+NOTHING = [PendingAppend(text, chunks) for text in (None, "") for chunks in (None, [])]
+
+
 def test_a_close_hands_over_the_end_of_a_reply_or_leaves_it_as_it_ended():
-    nothing = [
-        PendingAppend(text, chunks) for text in (None, "") for chunks in (None, [])
-    ]
     for _, state in _states():
         if state.abandoned:
             continue
-        for append in nothing:
+        for append in NOTHING:
             assert closing(state, append, started=True) == state
         for append, started in product(APPENDS, (False, True)):
             after = closing(state, append, started=started)
@@ -154,12 +154,11 @@ def test_a_close_hands_over_the_end_of_a_reply_or_leaves_it_as_it_ended():
 
 
 def test_a_reply_given_up_or_never_started_has_nothing_to_close():
-    nothing = [PendingAppend(None, chunks) for chunks in (None, [])]
     for _, state in _states():
-        for append in nothing:
+        for append in NOTHING:
             assert closing(state, append, started=False) is None
         if state.abandoned:
-            for append, started in product((*nothing, *APPENDS), (False, True)):
+            for append, started in product((*NOTHING, *APPENDS), (False, True)):
                 assert closing(state, append, started=started) is None
 
 
