@@ -50,17 +50,17 @@ jobs:
             tuf-repo-cdn.sigstore.dev:443
             upload.pypi.org:443
 
-      - uses: iwamot/actions/release-tag@d59dc05526e0ed61f0b9c7d6031339c4d482c42d # v2.21.0
+      - uses: iwamot/actions/release-tag@a593f5b32e3f5c27a0f9f8971b32e82439a5bef9 # v2.21.1
         id: release-tag
         with:
           tag: ${{ inputs.tag || '' }}
 
-      - uses: iwamot/actions/release-draft@d59dc05526e0ed61f0b9c7d6031339c4d482c42d # v2.21.0
+      - uses: iwamot/actions/release-draft@a593f5b32e3f5c27a0f9f8971b32e82439a5bef9 # v2.21.1
         with:
           tag: ${{ steps.release-tag.outputs.tag }}
-      - uses: iwamot/actions/uv-publish@d59dc05526e0ed61f0b9c7d6031339c4d482c42d # v2.21.0
+      - uses: iwamot/actions/uv-publish@a593f5b32e3f5c27a0f9f8971b32e82439a5bef9 # v2.21.1
         with:
           tag: ${{ steps.release-tag.outputs.tag }}
-      - uses: iwamot/actions/release-publish@d59dc05526e0ed61f0b9c7d6031339c4d482c42d # v2.21.0
+      - uses: iwamot/actions/release-publish@a593f5b32e3f5c27a0f9f8971b32e82439a5bef9 # v2.21.1
         with:
           tag: ${{ steps.release-tag.outputs.tag }}
