@@ -13,6 +13,7 @@ it is a function from one state to the next. The stream I/O itself lives in
 
 from __future__ import annotations
 
+import re
 from collections.abc import Container
 from dataclasses import dataclass, replace
 from enum import Enum, auto
@@ -379,7 +380,9 @@ def _known(message: Message, *, opened: bool) -> Message:
 # already under way when the mark is passed has left to finish in.
 SOFT_MESSAGE_LENGTH = 10_000
 
-_FENCE = "```"
+# A code fence as CommonMark has it, and what follows it on its line. A line
+# with more backticks after the first ones is inline code.
+_FENCE = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})(.*)")
 
 
 def open_fence(text: str) -> str | None:
@@ -387,9 +390,9 @@ def open_fence(text: str) -> str | None:
     Tell whether text ends inside a fenced code block.
 
     Only whole lines count: a last line without its line break may still be
-    on its way. A fence is a line of three or more backticks, indented by up
-    to three spaces. A block closes on a line of only backticks, at least as
-    many as it opened with.
+    on its way. A block opens on a line that starts with three or more
+    backticks or tildes, indented by up to three spaces, and closes on a line
+    of only the same character, at least as many as it opened with.
 
     Args:
         text (str): Markdown streamed so far.
@@ -399,16 +402,16 @@ def open_fence(text: str) -> str | None:
             indentation, or None outside one.
     """
     opener: str | None = None
-    width = 0
+    opened_with = ""
     for line in text.split("\n")[:-1]:
-        stripped = line.lstrip(" ")
-        if len(line) - len(stripped) > 3 or not stripped.startswith(_FENCE):
+        match = _FENCE.fullmatch(line)
+        if match is None:
             continue
-        ticks = len(stripped) - len(stripped.lstrip("`"))
+        fence, rest = match.groups()
         if opener is None:
-            opener, width = stripped, ticks
-        elif stripped.rstrip() == "`" * ticks and ticks >= width:
-            opener, width = None, 0
+            opener, opened_with = fence + rest, fence
+        elif fence.startswith(opened_with) and not rest.strip(" \t"):
+            opener = None
     return opener
 
 

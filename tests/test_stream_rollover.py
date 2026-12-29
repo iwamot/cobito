@@ -51,6 +51,34 @@ def test_open_fence_follows_every_document_of_up_to_four_lines():
     assert checked > 10_000
 
 
+def test_a_code_block_opens_and_closes_as_commonmark_has_it():
+    infos = ["", " ", "py", " py", "a`b", " `x` ```", "a~b", " ~~~"]
+    trails = ["", " ", " \t", "py", " x", " ~", " `"]
+    for char, width, indent, info in product("`~", range(2, 6), range(5), infos):
+        opener = char * width + info
+        opens = width >= 3 and indent <= 3 and not (char == "`" and "`" in info)
+        opened = f"{' ' * indent}{opener}\nx\n"
+        assert open_fence(opened) == (opener if opens else None), opened
+        if not opens:
+            continue
+        for other, length, inset, trail in product("`~", range(2, 7), range(5), trails):
+            closes = (
+                other == char
+                and length >= width
+                and inset <= 3
+                and not trail.strip(" \t")
+            )
+            text = f"{opened}{' ' * inset}{other * length}{trail}\n"
+            assert open_fence(text) == (None if closes else opener), text
+
+
+def test_a_line_of_inline_code_does_not_make_the_reply_reopen_a_block():
+    for code in ("```x``` is code", "```` a ``` b ````", "``` ```"):
+        sent = f"{code}\n"
+        # Outside a block, the message ends at a blank line and not before.
+        assert split_point(sent, "more\n\nrest", 1) == (len("more\n\n"), None)
+
+
 def reference_split_point(sent: str, incoming: str, limit: int):
     """The first end, by trying every one, that is long enough and ends a
     blank line outside a code block or any line inside one."""
