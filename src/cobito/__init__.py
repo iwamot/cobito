@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from cobito._errors_logic import may_have_gone_through
 from cobito._events_logic import (
     build_reply_from_post,
     determine_thread_ts_to_reply,
@@ -149,6 +150,7 @@ __all__ = [
     "is_post_in_dm",
     "is_post_mentioned",
     "is_retried_request",
+    "may_have_gone_through",
     "metadata_bytes",
     "note_after_reply",
     "opening_text",

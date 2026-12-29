@@ -377,6 +377,7 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `read_form(form, form_id=, state=, time_zone=)`, `FormValue` | Read a button press as the form's answer, or as the problems to fix |
 | `show_form_problems(blocks, form_id=, problems=)` | Show the problems under the form's buttons |
 | `describe_answer(form, answer)`, `replace_form_blocks(blocks, form_id=, receipt=)` | Put a receipt of the answer in the form's place |
+| `may_have_gone_through(error)` | Tell whether a failed call to Slack may have done what it was to do all the same, so that it is sent again only where repeating it does no harm |
 | `metadata_bytes(metadata)`, `METADATA_MAX_BYTES` | Measure message metadata against Slack's limit |
 | `S3PausedRuns(s3, bucket=)`, `S3PausedRuns.store(run)`, `S3PausedRuns.load(key)`, `PAUSED_RUN_KEY_PREFIX` | Keep paused runs that do not fit the metadata in an S3 bucket |
 
