@@ -7,9 +7,9 @@ from slack_sdk.web.async_client import AsyncWebClient
 from cobito._events_logic import (
     MAX_THREAD_REPLIES,
     build_reply_from_post,
-    is_own_post,
     is_post_in_dm,
     is_post_mentioned,
+    parent_is_bots,
 )
 
 
@@ -165,8 +165,6 @@ async def _is_bots_thread(
     response = await client.conversations_history(
         channel=channel_id, latest=thread_ts, limit=1, inclusive=True
     )
-    posts: list[dict] = response.get("messages", [])
-    parent = posts[0] if posts else None
-    bots = is_post_mentioned(bot_user_id, parent) or is_own_post(bot_user_id, parent)
+    bots = parent_is_bots(bot_user_id, response.get("messages", []))
     parent_mentions.remember(channel_id, thread_ts, bots)
     return bots

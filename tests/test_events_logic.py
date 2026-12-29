@@ -11,6 +11,7 @@ from cobito._events_logic import (
     is_post_in_dm,
     is_post_mentioned,
     is_retried_request,
+    parent_is_bots,
 )
 
 BOT = "U12345"
@@ -58,6 +59,20 @@ def test_no_post_is_nobodys_and_mentions_nobody():
         assert not is_own_post(bot_user_id, None)
         assert not is_post_mentioned(bot_user_id, None)
         assert not is_post_mentioned(bot_user_id, {})
+
+
+def test_a_thread_is_the_bots_by_its_parent_alone():
+    posts = [
+        ({**fields, "text": text}, author == "the bot" or mentions)
+        for (author, fields), (text, mentions) in product(
+            AUTHORS.items(), TEXTS.items()
+        )
+    ]
+    for (parent, bots), (other, _) in product(posts, repeat=2):
+        for read in ([parent], [parent, other]):
+            assert parent_is_bots(BOT, read) == bots, read
+            assert not parent_is_bots(None, read)
+    assert not parent_is_bots(BOT, [])
 
 
 def test_only_a_delivery_numbered_above_zero_is_a_retry():

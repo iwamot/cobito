@@ -1,16 +1,17 @@
 """Sending a conversation, and sending it again smaller when it fails.
 
-The pure part — which turns to drop, and where the cut is recorded — is
+The pure part — what each try sends, and where a cut is recorded — is
 `cobito._resend_logic`. This runs the tries: the app hands over how to send a
 conversation once, and which failures are not worth another try.
 """
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 
-from cobito._resend_logic import drop_older_replies, history_cut_metadata
+from cobito._resend_logic import next_try
 
 logger = logging.getLogger(__name__)
 
@@ -97,36 +98,25 @@ async def send_with_resend(
             failure came after something arrived, or it was not resendable.
     """
     sent = replies
-    resent_unchanged = False
-    dropping_tries = 0
-    while True:
+    metadata: dict | None = None
+    for failed in itertools.count(1):
         arrival = Arrival(counts)
-        metadata = (
-            history_cut_metadata(sent[0]["ts"], event_type=event_type)
-            if dropping_tries
-            else None
-        )
         try:
             await send(sent, metadata, arrival)
             return
         except Exception as error:
             if arrival.arrived or (resendable is not None and not resendable(error)):
                 raise
-            if resent_unchanged:
-                dropping_tries += 1
-                shorter = drop_older_replies(
-                    replies, bot_user_id=bot_user_id, attempt=dropping_tries
-                )
-                if shorter is None:
-                    raise
-            else:
-                shorter = sent
-                resent_unchanged = True
+            following = next_try(
+                replies, bot_user_id=bot_user_id, event_type=event_type, failed=failed
+            )
+            if following is None:
+                raise
+            sent, metadata = following
             logger.warning(
                 "The reply failed before anything arrived; resending %d of %d replies%s",
-                len(shorter),
+                len(sent),
                 len(replies),
                 log_suffix,
                 exc_info=True,
             )
-            sent = shorter

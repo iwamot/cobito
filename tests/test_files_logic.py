@@ -14,6 +14,7 @@ from cobito._files_logic import (
     Modality,
     _resolve_format,
     _select_file,
+    download_refusal,
     expected_content_types,
     file_content_type,
     file_key,
@@ -102,6 +103,55 @@ def test_only_slowing_down_and_server_failures_are_worth_another_attempt():
     retryable = [status for status in range(100, 1000) if is_retryable_status(status)]
 
     assert retryable == [429, *range(500, 600)]
+
+
+# --- download_refusal ---------------------------------------------------------
+
+_URL = "https://files.slack.com/files-pri/T1-F1/report"
+_PARAMETERS = ["", ";charset=utf-8", "; charset=utf-8", " ; a=b; c=d"]
+
+
+def test_a_download_answered_with_a_type_of_its_format_is_the_file():
+    for name, parameters in product(CONVERSE_FORMATS, _PARAMETERS):
+        expected = expected_content_types(name)
+        for mime_type in expected:
+            # An HTML page is never the file, even where one was asked for.
+            if mime_type != "text/html":
+                answered = mime_type + parameters
+                assert download_refusal(_URL, 200, answered, expected) is None
+
+
+def test_a_download_answered_with_anything_else_is_refused_for_good_saying_why():
+    others = ["", "application/zip", "image", "image/png2", "x-text/plain"]
+    for name, parameters in product(CONVERSE_FORMATS, _PARAMETERS):
+        expected = expected_content_types(name)
+
+        page = download_refusal(_URL, 200, "text/html" + parameters, expected)
+        assert page is not None
+        assert not page.passing
+        assert _URL in page.message
+        for other in others:
+            refusal = download_refusal(_URL, 200, other + parameters, expected)
+            assert refusal is not None
+            assert not refusal.passing
+            assert other + parameters in refusal.message
+            # Not being let in is told apart from being given something else.
+            assert "permission" in page.message
+            assert "permission" not in refusal.message
+
+
+def test_a_failed_download_is_refused_by_its_status_whatever_it_carries():
+    for status, content_type in product(
+        range(100, 600), ["", "text/html", "image/png"]
+    ):
+        if status == 200:
+            continue
+        refusal = download_refusal(_URL, status, content_type, ["image/png"])
+
+        assert refusal is not None
+        assert refusal.passing == is_retryable_status(status)
+        assert _URL in refusal.message
+        assert str(status) in refusal.message
 
 
 def test_the_delay_starts_at_half_a_second_and_doubles_per_attempt():

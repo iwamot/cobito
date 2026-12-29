@@ -98,6 +98,24 @@ def is_own_post(bot_user_id: str | None, post: dict | None) -> bool:
     )
 
 
+def parent_is_bots(bot_user_id: str | None, posts: Sequence[dict]) -> bool:
+    """
+    Tell whether a thread's parent post makes the thread the bot's.
+
+    It does when it mentions the bot or was made by the bot.
+
+    Args:
+        bot_user_id (str | None): The bot's own user ID.
+        posts (Sequence[dict]): What reading the parent gave: the parent
+            first, or nothing when there is none to read.
+
+    Returns:
+        bool: True if the thread is the bot's.
+    """
+    parent = posts[0] if posts else None
+    return is_post_mentioned(bot_user_id, parent) or is_own_post(bot_user_id, parent)
+
+
 def determine_thread_ts_to_reply(payload: dict) -> str:
     """
     Say which thread to reply in.
