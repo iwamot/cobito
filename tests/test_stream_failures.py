@@ -13,7 +13,6 @@ import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable
 
-import aiohttp
 import pytest
 from footfault import Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
@@ -24,6 +23,7 @@ from test_reply_failures import (
     FULL,
     THREAD,
     FakeSlack,
+    is_unanswered,
     patches,
     slack_error,
 )
@@ -170,7 +170,7 @@ def test_a_stop_closes_the_reply_whole_or_raises(
 
 def is_noted(streamer: RotatingChatStream, result: Result, *, closing: bool) -> bool:
     """Whether the reply knows what the call that failed may have done."""
-    lost = isinstance(result.raised, aiohttp.ClientError | TimeoutError)
+    lost = is_unanswered(result.raised)
     gone = "not_in_streaming_state" in str(result.raised)
     known = streamer._state.message
     if gone or (lost and closing and streamer.ts is not None):
@@ -244,7 +244,11 @@ def test_a_close_leaves_nothing_pending_or_raises(
         pending = [each.markdown_text for each in streamer._state.pending]
         # The SDK holds the first part only where it is short of the buffer.
         assert pending == ([before] if len(before) < buffer_size else [])
-        assert slack.text() == ("" if pending else before)
+        [failure] = result.failures()
+        if failure.effect == slack.stop_unanswered:
+            assert slack.text() == before + added
+        else:
+            assert slack.text() == ("" if pending else before)
 
     def it_is_noted_what_the_call_may_have_done(result: Result) -> None:
         assert is_noted(streamer, result, closing=True)
@@ -322,7 +326,7 @@ def test_a_full_message_is_left_for_one_that_takes_what_was_pending(
     def one_close_with_no_answer_does_not_fail_it(result: Result) -> None:
         failed = result.failed_calls()
         lost = [
-            isinstance(call.failure.effect, aiohttp.ClientError | TimeoutError)
+            is_unanswered(call.failure.effect)
             for call in failed
             if call.failure and call.function == slack.chat_stopStream
         ]
