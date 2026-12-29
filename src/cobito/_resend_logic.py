@@ -146,3 +146,33 @@ def drop_older_replies(
         while total <= start:
             total, following = following, total + following
     return replies[start:]
+
+
+def next_try(
+    replies: list[dict], *, bot_user_id: str | None, event_type: str, failed: int
+) -> tuple[list[dict], dict | None] | None:
+    """
+    Say what to send of a conversation after so many tries of it failed.
+
+    The conversation is sent whole twice, so that a passing failure costs
+    nothing, and then with its oldest replies dropped (`drop_older_replies`),
+    until there is nothing more to drop.
+
+    Args:
+        replies (list[dict]): The conversation, as Slack replies in
+            chronological order.
+        bot_user_id (str | None): The bot's own user ID.
+        event_type (str): The app's metadata event type for cuts.
+        failed (int): How many tries have failed so far.
+
+    Returns:
+        tuple[list[dict], dict | None] | None: The replies to send, and the
+            metadata recording where they were cut, which is None for the
+            whole conversation; or None when there is nothing left to try.
+    """
+    if failed < 2:
+        return replies, None
+    shorter = drop_older_replies(replies, bot_user_id=bot_user_id, attempt=failed - 1)
+    if shorter is None:
+        return None
+    return shorter, history_cut_metadata(shorter[0]["ts"], event_type=event_type)

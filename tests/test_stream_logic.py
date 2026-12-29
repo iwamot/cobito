@@ -15,6 +15,7 @@ from cobito._stream_logic import (
     Unfound,
     _known,
     _reason,
+    closing,
     handed,
     is_message_too_long,
     is_no_longer_streaming,
@@ -132,6 +133,34 @@ def test_an_append_handed_over_is_pending_after_the_others():
         assert after.text == state.text + (append.markdown_text or "")
         assert after.end is (End.HANDED if last else state.end)
         assert (after.message, after.abandoned) == (state.message, state.abandoned)
+
+
+def test_a_close_hands_over_the_end_of_a_reply_or_leaves_it_as_it_ended():
+    nothing = [
+        PendingAppend(text, chunks) for text in (None, "") for chunks in (None, [])
+    ]
+    for _, state in _states():
+        if state.abandoned:
+            continue
+        for append in nothing:
+            assert closing(state, append, started=True) == state
+        for append, started in product(APPENDS, (False, True)):
+            after = closing(state, append, started=started)
+
+            assert after is not None
+            assert after.pending == (*state.pending, append)
+            assert after.end is End.HANDED
+            assert after.message is state.message
+
+
+def test_a_reply_given_up_or_never_started_has_nothing_to_close():
+    nothing = [PendingAppend(None, chunks) for chunks in (None, [])]
+    for _, state in _states():
+        for append in nothing:
+            assert closing(state, append, started=False) is None
+        if state.abandoned:
+            for append, started in product((*nothing, *APPENDS), (False, True)):
+                assert closing(state, append, started=started) is None
 
 
 def test_what_landed_is_no_longer_pending_and_shows_the_message_was_opened():

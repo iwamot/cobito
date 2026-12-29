@@ -158,6 +158,34 @@ def handed(state: StreamState, append: PendingAppend, *, last: bool) -> StreamSt
     )
 
 
+def closing(
+    state: StreamState, append: PendingAppend, *, started: bool
+) -> StreamState | None:
+    """
+    Take the reply as about to be closed, with what it ends with if anything.
+
+    A close with nothing to add leaves the state as it is, so that when a close
+    is tried again, what the reply ends with stays the last to replay.
+
+    Args:
+        state (StreamState): The state before.
+        append (PendingAppend): What the close was given to end the reply with.
+        started (bool): Whether the reply has a stream to close.
+
+    Returns:
+        StreamState | None: The state to close in, or None when there is
+            nothing to close: the reply was given up, or it never started and
+            is given nothing to end with.
+    """
+    if state.abandoned:
+        return None
+    if not started and append.markdown_text is None and not append.chunks:
+        return None
+    if not append.markdown_text and not append.chunks:
+        return state
+    return handed(state, append, last=True)
+
+
 def landed(state: StreamState) -> StreamState:
     """
     Take all that was pending as having reached Slack.

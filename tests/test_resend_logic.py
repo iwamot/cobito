@@ -11,6 +11,7 @@ from cobito._resend_logic import (
     apply_history_cut,
     drop_older_replies,
     history_cut_metadata,
+    next_try,
 )
 from cobito._thread_logic import OPENING_METADATA
 
@@ -207,6 +208,40 @@ def test_among_people_the_tries_drop_the_fibonacci_numbers_in_all():
         expected = [min(older, total) for total in SPEC_TOTALS]
         # The tries go on until every older reply is gone, and no further.
         assert dropped == (expected[: expected.index(older) + 1] if older else [])
+
+
+# --- next_try -----------------------------------------------------------------
+
+
+def _sent(replies: list[dict]) -> list[tuple[list[dict], dict | None]]:
+    """What each try sends when all of them fail."""
+    results = []
+    before = deepcopy(replies)
+    for failed in range(50):
+        result = next_try(replies, bot_user_id=BOT, event_type=EVENT, failed=failed)
+        assert replies == before
+        if result is None:
+            return results
+        results.append(result)
+    raise AssertionError("the tries never ended")
+
+
+def test_a_conversation_is_sent_whole_twice_and_then_by_every_dropping_try():
+    for replies, kinds in _threads():
+        sent = _sent(replies)
+
+        assert sent[:2] == [(replies, None)] * 2
+        assert [kept for kept, _ in sent[2:]] == _tries(replies), kinds
+
+
+def test_the_next_turn_starts_from_what_a_shortened_try_sent():
+    for replies, kinds in _threads():
+        for kept, metadata in _sent(replies)[2:]:
+            answer = _reply("20.0", BOT, metadata=metadata)
+            following = apply_history_cut(
+                [*replies, answer], bot_user_id=BOT, event_type=EVENT
+            )
+            assert following == [*kept, answer], kinds
 
 
 # --- the parts of reading a cut, each on its own ----------------------------------

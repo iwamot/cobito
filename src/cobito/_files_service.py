@@ -20,8 +20,8 @@ from slack_sdk.errors import SlackApiError
 from cobito._files_logic import (
     MAX_DOWNLOAD_ATTEMPTS,
     FileToFetch,
+    download_refusal,
     expected_content_types,
-    is_retryable_status,
     retry_delay_seconds,
 )
 
@@ -221,24 +221,15 @@ async def _read_slack_file(
             headers={"Authorization": f"Bearer {bot_token}"},
             timeout=_DOWNLOAD_TIMEOUT,
         ) as response:
-            if response.status != 200:
-                message = f"Request to {url} failed with status code {response.status}"
-                if is_retryable_status(response.status):
-                    raise _TransientDownloadError(message, response)
-                raise SlackApiError(message, response)
-            content_type = response.headers.get("Content-Type", "")
-            if content_type.startswith("text/html"):
-                raise SlackApiError(
-                    f"You don't have the permission to download this file: {url}",
-                    response,
-                )
-            # Slack may append parameters (e.g. "; charset=utf-8") to text types.
-            mime_type = content_type.split(";")[0].strip()
-            if mime_type not in expected_content_types:
-                raise SlackApiError(
-                    f"The responded content-type is not expected: {content_type}",
-                    response,
-                )
+            refusal = download_refusal(
+                url,
+                response.status,
+                response.headers.get("Content-Type", ""),
+                expected_content_types,
+            )
+            if refusal is not None:
+                failure = _TransientDownloadError if refusal.passing else SlackApiError
+                raise failure(refusal.message, response)
             return await response.read()
     except (aiohttp.ClientError, TimeoutError) as error:
         # The connection never carried a response to judge, which is the

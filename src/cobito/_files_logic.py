@@ -162,6 +162,55 @@ def is_retryable_status(status: int) -> bool:
     return status == 429 or 500 <= status < 600
 
 
+@dataclass(frozen=True)
+class Refusal:
+    """Why what a download was answered with is not the file."""
+
+    message: str
+    # Whether another attempt could still get the file.
+    passing: bool
+
+
+def download_refusal(
+    url: str, status: int, content_type: str, expected: Collection[str]
+) -> Refusal | None:
+    """
+    Judge whether a download was answered with something else than the file.
+
+    An HTML page is Slack's sign-in page, whatever was expected: it is what
+    a bot that may not read the file is sent.
+
+    Args:
+        url (str): The file's private download URL.
+        status (int): The response's status.
+        content_type (str): The response's Content-Type header, empty when
+            it has none.
+        expected (Collection[str]): The Content-Type values the file's
+            format may arrive as (see `expected_content_types`).
+
+    Returns:
+        Refusal | None: Why the response is not the file, or None when it is.
+    """
+    if status != 200:
+        return Refusal(
+            f"Request to {url} failed with status code {status}",
+            passing=is_retryable_status(status),
+        )
+    if content_type.startswith("text/html"):
+        return Refusal(
+            f"You don't have the permission to download this file: {url}",
+            passing=False,
+        )
+    # Slack may append parameters (e.g. "; charset=utf-8") to text types.
+    mime_type = content_type.split(";")[0].strip()
+    if mime_type not in expected:
+        return Refusal(
+            f"The responded content-type is not expected: {content_type}",
+            passing=False,
+        )
+    return None
+
+
 def retry_delay_seconds(attempt: int) -> float:
     """
     Say how long to wait after a failed attempt before making the next one.

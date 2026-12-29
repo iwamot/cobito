@@ -41,6 +41,7 @@ from cobito._stream_logic import (
     PendingAppend,
     StreamState,
     Unfound,
+    closing,
     handed,
     is_message_too_long,
     is_no_longer_streaming,
@@ -193,19 +194,17 @@ class RotatingChatStream:
         Returns:
             None
         """
-        if self._state.abandoned or (
-            self._streamer is None and markdown_text is None and not chunks
-        ):
+        state = closing(
+            self._state,
+            PendingAppend(markdown_text, chunks),
+            started=self._streamer is not None,
+        )
+        if state is None:
             return
         # Left here rather than after the close so a shutdown sweep does not
         # close a stream its own caller is already closing.
         _open_streams.discard(self)
-        # A close tried again adds nothing, and what the reply ends with has to
-        # stay the last to replay.
-        if markdown_text or chunks:
-            self._state = handed(
-                self._state, PendingAppend(markdown_text, chunks), last=True
-            )
+        self._state = state
         if self._streamer is None:
             self._streamer = await self._new_streamer()
         try:
