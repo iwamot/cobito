@@ -84,14 +84,14 @@ def test_a_value_naming_anything_else_is_refused_saying_what():
 # --- expected_content_types / file_content_type -------------------------------
 
 
-def test_a_download_may_come_as_its_formats_types_and_only_a_pdf_as_plain_bytes():
+def test_a_download_may_come_as_its_formats_types_or_as_slack_serves_some():
+    # A PDF as plain bytes, and an HTML snippet, which is listed as text.
+    served = {"pdf": ["binary/octet-stream"], "txt": ["application/force-download"]}
     for name, (_, mime_types) in CONVERSE_FORMATS.items():
         expected = expected_content_types(name)
 
         assert expected[: len(mime_types)] == list(mime_types)
-        assert expected[len(mime_types) :] == (
-            ["binary/octet-stream"] if name == "pdf" else []
-        )
+        assert expected[len(mime_types) :] == served.get(name, [])
         assert file_content_type(_kept(file_format=name)) in mime_types
 
 
