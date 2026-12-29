@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
@@ -483,6 +484,23 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _escape(text: str) -> str:
+    """Write text so that mrkdwn shows it as it is, rather than reading markup."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+# What a cut can leave the front half of: an escaped character, which would
+# show as its code, or a mention or link, which would show as its ID or URL.
+_HALF_WRITTEN = re.compile(r"(?:&[a-z]*|<[^<>]*)\Z")
+
+
+def _clip_mrkdwn(text: str, limit: int) -> str:
+    """Clip mrkdwn as `_clip` does, never inside what is written as one thing."""
+    if len(text) <= limit:
+        return text
+    return _HALF_WRITTEN.sub("", text[: limit - 1]) + "…"
+
+
 def _rule(form_field: FormField) -> str | None:
     """Say what a field accepts, beyond what its input shows."""
     match form_field.kind:
@@ -666,6 +684,10 @@ def describe_answer(form: Form, answer: Mapping[str, FormValue]) -> str:
     """
     Write a form's answer as lines of mrkdwn, for the receipt.
 
+    Titles, labels and values are escaped, so that one holding `<!channel>`
+    shows as typed. For a typed `@channel` to notify nobody either, show the
+    lines with `verbatim` set, as `replace_form_blocks` does.
+
     Args:
         form (Form): The form.
         answer (Mapping[str, FormValue]): What `read_form` read.
@@ -687,7 +709,7 @@ def describe_answer(form: Form, answer: Mapping[str, FormValue]) -> str:
             shown = labels.get(value, value)
         else:
             shown = _number_text(value)
-        lines.append(f"*{form_field.title}*: {shown}")
+        lines.append(f"*{_escape(form_field.title)}*: {_escape(shown)}")
     return "\n".join(lines)
 
 
@@ -700,7 +722,8 @@ def replace_form_blocks(
     Args:
         blocks (Sequence[dict]): The message's blocks.
         form_id (str): The form_id the form was built with.
-        receipt (str): The receipt, as mrkdwn.
+        receipt (str): The receipt, as mrkdwn. Text in it that is to show as
+            it is must be escaped already, as `describe_answer`'s is.
 
     Returns:
         list[dict]: The blocks, the form's own replaced by one context block
@@ -729,7 +752,8 @@ def show_form_problems(
     Args:
         blocks (Sequence[dict]): The message's blocks.
         form_id (str): The form_id the form was built with.
-        problems (Sequence[str]): What `read_form` found.
+        problems (Sequence[str]): What `read_form` found, as plain text; it
+            is escaped here.
 
     Returns:
         list[dict]: The blocks, the earlier problems replaced by these after
@@ -743,13 +767,12 @@ def show_form_problems(
         for index, block in enumerate(kept)
         if str(block.get("block_id", "")).startswith(prefix)
     )
-    text = "\n".join(f":warning: {problem}" for problem in problems)
+    text = "\n".join(f":warning: {_escape(problem)}" for problem in problems)
     return [*kept[: last + 1], _context(problems_id, text), *kept[last + 1 :]]
 
 
 def _context(block_id: str, text: str) -> dict:
-    return {
-        "type": "context",
-        "block_id": block_id,
-        "elements": [{"type": "mrkdwn", "text": _clip(text, 3000)}],
-    }
+    # Unless told to take the text verbatim, Slack makes a mention of a typed
+    # "@here" too, which no escaping stops.
+    element = {"type": "mrkdwn", "text": _clip_mrkdwn(text, 3000), "verbatim": True}
+    return {"type": "context", "block_id": block_id, "elements": [element]}

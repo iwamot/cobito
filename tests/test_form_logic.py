@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import re
 from copy import deepcopy
 from dataclasses import replace
@@ -39,9 +40,11 @@ from cobito._form_logic import (
     _checked_choices,
     _choice_options,
     _clip,
+    _clip_mrkdwn,
     _context,
     _count,
     _element,
+    _escape,
     _field_block,
     _is_date,
     _is_legible,
@@ -811,6 +814,64 @@ def test_an_answer_is_described_by_its_labels_a_line_a_field_in_form_order():
             ]
 
 
+# Text that mrkdwn would read as something else than what was typed, and text
+# it would not.
+MARKUP = [
+    "R&D",
+    "a < b > c",
+    "<!channel>",
+    "<@U123>",
+    "<https://a.example|b>",
+    "&amp;",
+    "&lt;!here&gt;",
+    'it\'s "10%"',
+    "表",
+]
+
+
+def _shown(mrkdwn: str) -> str:
+    """What Slack shows of mrkdwn that is to hold no markup of its own."""
+    assert not re.search("[<>]", mrkdwn), mrkdwn
+    assert not re.search("&(?!(amp|lt|gt);)", mrkdwn), mrkdwn
+    return html.unescape(mrkdwn)
+
+
+def test_an_answer_shows_as_typed_whatever_markup_it_holds():
+    for title, label, value in product(MARKUP, repeat=3):
+        choices = [{"const": "a", "title": label}, {"const": value}]
+        fields: dict[str, dict] = {
+            "text": {"type": "string"},
+            "one": {"type": "string", "oneOf": choices},
+            "many": {"type": "array", "items": {"anyOf": choices}},
+        }
+        form = _form(
+            {
+                "type": "object",
+                "properties": {n: {**f, "title": title} for n, f in fields.items()},
+            }
+        )
+        answer: dict[str, FormValue] = {"text": value, "one": "a", "many": ["a", value]}
+
+        assert _shown(describe_answer(form, answer)).splitlines() == [
+            f"*{title}*: {value}",
+            f"*{title}*: {label}",
+            f"*{title}*: {label}, {value}",
+        ]
+
+
+def test_a_problem_shows_the_title_as_the_schema_has_it():
+    for title in MARKUP:
+        form = _form(_schema({"type": "string", "title": title}, required=True))
+        problems = read_form(form, form_id=FORM_ID, state={}, time_zone=None)
+        assert isinstance(problems, list)
+
+        shown = show_form_problems(_blocks(form), form_id=FORM_ID, problems=problems)
+
+        text = shown[-1]["elements"][0]["text"]
+        assert title in problems[0]
+        assert _shown(text) == f":warning: {problems[0]}"
+
+
 def _messages():
     """Messages with one to three forms, each with a number of fields, some
     with buttons of their own, among other blocks."""
@@ -839,7 +900,7 @@ def _note(block_id: str, text: str) -> dict:
     return {
         "type": "context",
         "block_id": block_id,
-        "elements": [{"type": "mrkdwn", "text": text}],
+        "elements": [{"type": "mrkdwn", "text": text, "verbatim": True}],
     }
 
 
@@ -1151,6 +1212,28 @@ def test_text_is_clipped_only_past_the_limit_and_then_says_so():
             assert text.startswith(clipped[:-1])
 
 
+def test_escaped_text_holds_no_markup_and_reads_as_typed():
+    for parts in product([*MARKUP, ""], repeat=2):
+        assert _shown(_escape("".join(parts))) == "".join(parts)
+
+
+def test_mrkdwn_is_clipped_only_past_the_limit_and_never_inside_a_unit():
+    # What shows as one thing, so that half of it would show as something else.
+    units = ["a", "&amp;", "&lt;", "<@U1>", "<!here>", "<https://a.b|c d>"]
+    for parts in product(units, repeat=4):
+        text = "".join(parts)
+        wholes = ["".join(parts[:count]) for count in range(5)]
+        for limit in range(1, len(text) + 2):
+            clipped = _clip_mrkdwn(text, limit)
+
+            if len(text) <= limit:
+                assert clipped == text
+            else:
+                # As many units as fit beside the mark that says it was cut.
+                fitting = [whole for whole in wholes if len(whole) < limit]
+                assert clipped == fitting[-1] + "…", (text, limit)
+
+
 def test_text_an_option_and_a_button_are_what_slacks_own_library_makes():
     for label, value in product(("Send", "<&>", "表 *b*"), ("0", "accept")):
         text = PlainTextObject(text=label)
@@ -1168,7 +1251,8 @@ def test_a_context_block_holds_the_text_as_far_as_slack_takes_it():
     for text in ("a", "*b*\nc", "x" * 3000, "x" * 3001):
         block = _context("id", text)
         made = ContextBlock(
-            block_id="id", elements=[MarkdownTextObject(text=_clip(text, 3000))]
+            block_id="id",
+            elements=[MarkdownTextObject(text=_clip_mrkdwn(text, 3000), verbatim=True)],
         )
         assert block == made.to_dict()
 
