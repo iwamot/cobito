@@ -19,7 +19,7 @@ cobito is asynchronous and works with slack-sdk's `AsyncWebClient`, as Bolt's `A
 
 ### Deciding whether to answer, and reading the conversation
 
-`is_addressed_to_bot` tells whether a post is meant for the bot: it mentions the bot, it is in a DM with the bot, or it is in a thread whose parent post mentions the bot or was made by the bot, so that people can carry on a thread the bot started without mentioning it. `get_replies` reads the conversation the post belongs to: the whole thread (its newest 1000 replies, with message metadata), or the post alone when it is outside a thread. Replies go in the thread `determine_thread_ts_to_reply` gives. A `ParentMentions` remembers which threads' parent posts make them the bot's, so a busy thread is not looked up on every reply; make one per bot and keep it.
+`is_addressed_to_bot` tells whether a post is meant for the bot: it mentions the bot, it is in a DM with the bot, or it is in a thread whose parent post mentions the bot or was made by the bot, so that people can carry on a thread the bot started without mentioning it. `get_replies` reads the conversation the post belongs to: the whole thread (its newest 1000 replies, with message metadata), or the post alone when it is outside a thread. Slack tells a file first shared in a Slack Connect channel by its ID alone when it sends the post, so `get_replies` looks such a file up with `files.info`, which needs the `files:read` scope; one that cannot be looked up is named by its ID. Replies go in the thread `determine_thread_ts_to_reply` gives. A `ParentMentions` remembers which threads' parent posts make them the bot's, so a busy thread is not looked up on every reply; make one per bot and keep it.
 
 ```python
 from cobito import (
