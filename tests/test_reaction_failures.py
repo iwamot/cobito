@@ -9,7 +9,14 @@ from __future__ import annotations
 import asyncio
 
 from footfault import Failure, Patch, Result, check, run
-from test_reply_failures import ANY_CALL, CHANNEL, SLACK_ERROR, THREAD, FakeSlack
+from test_reply_failures import (
+    ANY_CALL,
+    CHANNEL,
+    SLACK_ERROR,
+    THREAD,
+    FakeSlack,
+    slack_error,
+)
 
 from cobito import WaitingReaction
 
@@ -22,9 +29,13 @@ def test_adding_the_reaction_never_fails_the_reply():
         slack.reacted = True
         raise TimeoutError
 
+    # The SDK sends the call again after losing the connection, and the
+    # first may have put it on.
+    already_on = Failure(slack_error("already_reacted"))
+    failures = [*ANY_CALL, Failure(put_on_unanswered), already_on]
     runs = run(
         reaction.add,
-        [Patch(slack.reactions_add, failures=[*ANY_CALL, Failure(put_on_unanswered)])],
+        [Patch(slack.reactions_add, failures=failures)],
         reset=[slack, reaction],
     )
     next(runs)

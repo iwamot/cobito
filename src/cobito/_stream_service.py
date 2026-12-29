@@ -27,12 +27,12 @@ from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 
-import aiohttp
 from slack_sdk.errors import SlackApiError
 from slack_sdk.models.messages.chunk import MarkdownTextChunk
 from slack_sdk.web.async_chat_stream import AsyncChatStream
 from slack_sdk.web.async_client import AsyncWebClient
 
+from cobito._errors_logic import may_have_gone_through
 from cobito._events_logic import MAX_THREAD_REPLIES
 from cobito._render_logic import (
     FileOutput,
@@ -278,15 +278,15 @@ class RotatingChatStream:
         """Put on the state what a call that fails may have done."""
         try:
             yield
-        except (aiohttp.ClientError, TimeoutError):
-            self._state = unanswered(self._state, call, opened=self.ts is not None)
-            raise
-        except SlackApiError as error:
-            self._state = refused(
-                self._state,
-                opened=self.ts is not None,
-                no_longer_streaming=is_no_longer_streaming(error),
-            )
+        except Exception as error:
+            if may_have_gone_through(error):
+                self._state = unanswered(self._state, call, opened=self.ts is not None)
+            elif isinstance(error, SlackApiError):
+                self._state = refused(
+                    self._state,
+                    opened=self.ts is not None,
+                    no_longer_streaming=is_no_longer_streaming(error),
+                )
             raise
 
     async def _rotate(self) -> None:
@@ -566,7 +566,8 @@ async def _close_even_if_refused(
     Close a streamed message, closing it again when Slack refuses, too.
 
     A close that Slack refuses may go through next time, unless what it
-    says is that the message is no longer streaming.
+    says is that the message is no longer streaming. One that may have gone
+    through has been tried again already.
 
     Args:
         close (Callable[[], Awaitable[object]]): Closes the message.
@@ -581,7 +582,7 @@ async def _close_even_if_refused(
     try:
         return await _close_making_sure(close, again)
     except SlackApiError as error:
-        if is_no_longer_streaming(error):
+        if is_no_longer_streaming(error) or may_have_gone_through(error):
             raise
         logger.debug("Slack refused to stop the stream", exc_info=True)
         return await _close_making_sure(again, again)
@@ -593,10 +594,11 @@ async def _close_making_sure(
     """
     Close a streamed message, closing it again when the close gets no answer.
 
-    A close that loses its connection or times out may have gone through
-    all the same. Closing again tells: Slack saying the message is no
-    longer streaming means it was closed already, by the first close or
-    by an earlier one.
+    A close that loses its connection, times out, or is answered by a page
+    in Slack's place may have gone through all the same
+    (`may_have_gone_through`). Closing again tells: Slack saying the message
+    is no longer streaming means it was closed already, by the first close
+    or by an earlier one.
 
     Args:
         close (Callable[[], Awaitable[object]]): Closes the message.
@@ -612,7 +614,9 @@ async def _close_making_sure(
     """
     try:
         await close()
-    except (aiohttp.ClientError, TimeoutError):
+    except Exception as error:
+        if not may_have_gone_through(error):
+            raise
         logger.debug("No answer to closing a message", exc_info=True)
         try:
             await again()

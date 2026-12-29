@@ -1,9 +1,14 @@
-"""Pure logic for reading why Slack refused a call."""
+"""Pure logic for reading what a failed call to Slack tells."""
 
 from __future__ import annotations
 
+import aiohttp
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
+
+# Slack's own errors that, as its documentation says, may come after some
+# aspect of the operation succeeded.
+_UNSURE_REASONS = frozenset({"internal_error", "fatal_error"})
 
 
 def error_reason(error: SlackApiError) -> str | None:
@@ -26,3 +31,26 @@ def error_reason(error: SlackApiError) -> str | None:
     data = error.response.data
     reason = data.get("error") if isinstance(data, dict) else None
     return reason if isinstance(reason, str) else None
+
+
+def may_have_gone_through(error: Exception) -> bool:
+    """
+    Tell whether a call that failed may have done what it was to do.
+
+    It may when Slack's answer never came: the connection was lost, the call
+    timed out, or something in between answered in Slack's place. It may as
+    well when Slack answers that it failed on the way.
+
+    Args:
+        error (Exception): What the SDK's call raised.
+
+    Returns:
+        bool: True when the call may have gone through or not, False when Slack
+            refused it, or it was never sent.
+    """
+    if isinstance(error, SlackApiError):
+        reason = error_reason(error)
+        return reason is None or reason in _UNSURE_REASONS
+    # The SDK raises AttributeError when a plain-text page comes with status
+    # 200: it reads the page's text as if it were a JSON object.
+    return isinstance(error, aiohttp.ClientError | TimeoutError | AttributeError)
