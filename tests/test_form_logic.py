@@ -44,6 +44,8 @@ from cobito._form_logic import (
     _element,
     _field_block,
     _is_date,
+    _is_legible,
+    _legible,
     _number,
     _number_text,
     _option,
@@ -952,7 +954,16 @@ def test_options_are_checked_by_how_many_there_are_alone():
 
 
 # Options as their value and title, and what cannot be one of them.
-TITLED = [("a", "A"), ("b", ABSENT), ("c", ""), ("d", 1), ("", "Empty")]
+TITLED = [
+    ("a", "A"),
+    ("b", ABSENT),
+    ("c", ""),
+    ("d", 1),
+    ("e", " "),
+    ("", "Empty"),
+    ("", ABSENT),
+    (" ", ""),
+]
 NO_OPTIONS: list[object] = ["a", {}, {"title": "A"}, {"const": 1, "title": "One"}]
 
 
@@ -968,7 +979,8 @@ def test_a_titled_option_shows_its_title_or_else_its_value():
             assert isinstance(choices, tuple)
             assert [choice.value for choice in choices] == [v for v, _ in pairs]
             for choice, (value, title) in zip(choices, pairs, strict=True):
-                assert choice.label == (title if title in ("A", "Empty") else value)
+                named = title in ("A", "Empty")
+                assert choice.label == (title if named else _legible(value))
             for bad, at in product(NO_OPTIONS, range(count + 1)):
                 assert isinstance(
                     _titled_choices([*options[:at], bad, *options[at:]]), str
@@ -977,16 +989,73 @@ def test_a_titled_option_shows_its_title_or_else_its_value():
         assert isinstance(_titled_choices(value), str)
 
 
+# Text with nothing in it to read, and how it is written to be told apart.
+BLANK = {"": '""', " ": '" "', "\n": '"\\n"', "\u3000": '"\u3000"'}
+
+
+def test_text_is_legible_when_there_is_anything_in_it_to_read():
+    for blank, text in product(BLANK, ("a", '"', "表", "0")):
+        assert not _is_legible(blank)
+        assert _legible(blank) == BLANK[blank]
+        for legible in (text, blank + text, text + blank):
+            assert _is_legible(legible)
+            assert _legible(legible) == legible
+    for value in (None, True, 1, ["a"], {}):
+        assert not _is_legible(value)
+
+
+def test_every_label_has_something_to_read_and_every_option_can_be_picked():
+    # Slack's labels hold at least one character.
+    for name, title, values in product(
+        ("f", *BLANK), (ABSENT, "", " ", "T"), permutations([*BLANK, "b"], 2)
+    ):
+        constants = [{"const": value, "title": ""} for value in values]
+        fields: list[dict] = [
+            {"type": "string", "enum": list(values)},
+            {"type": "string", "enum": list(values), "enumNames": ["", "B"]},
+            {"type": "string", "oneOf": constants},
+            {"type": "array", "items": {"enum": list(values)}},
+            {"type": "array", "items": {"anyOf": constants}},
+        ]
+        for field in fields:
+            spec = field | ({} if title is ABSENT else {"title": title})
+            form = _form({"type": "object", "properties": {name: spec}})
+            [block] = build_form_blocks(
+                form, form_id=FORM_ID, field_action_id="value", buttons=()
+            )
+            options = block["element"]["options"]
+
+            assert block["label"]["text"] == (
+                "T" if title == "T" else BLANK.get(name, name)
+            )
+            assert [option["text"]["text"] for option in options] == [
+                BLANK.get(value, value) for value in values
+            ]
+            for option, value in zip(options, values, strict=True):
+                one = field["type"] == "string"
+                picked = {"selected_option": option, "selected_options": [option]}
+                answer = {name: value if one else [value]}
+                assert (
+                    read_form(
+                        form, form_id=FORM_ID, state=_state(picked), time_zone=None
+                    )
+                    == answer
+                )
+                assert describe_answer(form, answer) == (
+                    f"*{block['label']['text']}*: {option['text']['text']}"
+                )
+
+
 def test_an_untitled_option_shows_its_name_only_when_every_option_has_one():
     for count in range(1, 4):
         values = ["a", "b", "c"][:count]
         for size in range(4):
-            for names in product(["A", "B", "", 1], repeat=size):
+            for names in product(["A", "B", "", " ", 1], repeat=size):
                 choices = _untitled_choices(values, list(names))
 
                 assert isinstance(choices, tuple)
                 assert [choice.value for choice in choices] == values
-                whole = size == count and "" not in names and 1 not in names
+                whole = size == count and not {"", " ", 1} & set(names)
                 assert [choice.label for choice in choices] == (
                     list(names) if whole else values
                 )

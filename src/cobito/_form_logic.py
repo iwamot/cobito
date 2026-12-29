@@ -15,11 +15,12 @@ reason, rather than asked in part.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
-from typing import Literal
+from typing import Literal, TypeGuard
 from zoneinfo import ZoneInfo
 
 FieldKind = Literal[
@@ -126,7 +127,7 @@ def _parse_field(name: str, spec: object, *, required: bool) -> FormField | str:
     # The parts every kind shares; each kind replaces the rest.
     base = FormField(
         name=name,
-        title=title if isinstance(title, str) and title else name,
+        title=title if _is_legible(title) else _legible(name),
         kind="text",
         required=required,
         description=description if isinstance(description, str) else None,
@@ -240,8 +241,9 @@ def _titled_choices(options: object) -> tuple[FormChoice, ...] | str:
         if not isinstance(option, Mapping) or not isinstance(option.get("const"), str):
             return "an option has no string value"
         title = option.get("title")
-        label = title if isinstance(title, str) and title else option["const"]
-        choices.append(FormChoice(value=option["const"], label=label))
+        value = option["const"]
+        label = title if _is_legible(title) else _legible(value)
+        choices.append(FormChoice(value=value, label=label))
     return _checked_choices(choices)
 
 
@@ -255,8 +257,8 @@ def _untitled_choices(
         names
         if names is not None
         and len(names) == len(values)
-        and all(isinstance(name, str) and name for name in names)
-        else values
+        and all(_is_legible(name) for name in names)
+        else [_legible(value) for value in values]
     )
     return _checked_choices(
         [
@@ -264,6 +266,21 @@ def _untitled_choices(
             for value, label in zip(values, labels, strict=True)
         ]
     )
+
+
+def _is_legible(text: object) -> TypeGuard[str]:
+    """Tell whether text gives a person something to read."""
+    return isinstance(text, str) and bool(text.strip())
+
+
+def _legible(text: str) -> str:
+    """
+    Write a value or name as a label to tell it by.
+
+    Slack's labels hold at least one character, and one of spaces alone shows
+    as nothing, so text with nothing to read is quoted as JSON.
+    """
+    return text if _is_legible(text) else json.dumps(text, ensure_ascii=False)
 
 
 def _checked_choices(choices: list[FormChoice]) -> tuple[FormChoice, ...] | str:
