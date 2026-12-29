@@ -46,6 +46,12 @@ def stream(slack: FakeSlack, buffer_size: int = 1) -> RotatingChatStream:
     )
 
 
+def is_one_over(slack: FakeSlack, result: Result) -> bool:
+    """Whether all that failed is one message being full or closed by Slack."""
+    effects = [failure.effect for failure in result.failures()]
+    return effects in ([FULL.effect], [slack.close_itself])
+
+
 # What is in the thread before the step, what the step adds, how much the SDK
 # holds back, and how many messages the reply then takes.
 STEPS = [
@@ -101,9 +107,8 @@ def test_an_append_arrives_whole_or_raises_with_what_arrived_in_order(
         assert slack.text() == whole or (raised and whole.startswith(slack.text()))
 
     # The reply goes on in a new message instead.
-    def one_full_message_does_not_fail_it(result: Result) -> None:
-        full = [failure.effect for failure in result.failures()] == [FULL.effect]
-        assert not full or result.raised is None
+    def one_message_that_is_over_does_not_fail_it(result: Result) -> None:
+        assert not is_one_over(slack, result) or result.raised is None
 
     # So that a shutdown closes it.
     def the_reply_is_on_the_list_of_those_open(result: Result) -> None:
@@ -112,7 +117,7 @@ def test_an_append_arrives_whole_or_raises_with_what_arrived_in_order(
     check(
         runs,
         it_arrives_whole_unless_it_raises,
-        one_full_message_does_not_fail_it,
+        one_message_that_is_over_does_not_fail_it,
         the_reply_is_on_the_list_of_those_open,
     )
 
@@ -148,9 +153,8 @@ def test_a_stop_closes_the_reply_whole_or_raises(
         assert closed_whole or (raised and whole.startswith(slack.text()))
 
     # The reply goes on in a new message instead.
-    def one_full_message_does_not_fail_it(result: Result) -> None:
-        full = [failure.effect for failure in result.failures()] == [FULL.effect]
-        assert not full or result.raised is None
+    def one_message_that_is_over_does_not_fail_it(result: Result) -> None:
+        assert not is_one_over(slack, result) or result.raised is None
 
     # The caller is closing it, so a shutdown does not.
     def the_reply_is_off_the_list_of_those_open(result: Result) -> None:
@@ -158,7 +162,7 @@ def test_a_stop_closes_the_reply_whole_or_raises(
 
     check(
         runs,
-        one_full_message_does_not_fail_it,
+        one_message_that_is_over_does_not_fail_it,
         it_is_closed_whole_unless_it_raises,
         the_reply_is_off_the_list_of_those_open,
     )
@@ -356,11 +360,10 @@ def test_a_message_ends_at_a_break_with_all_of_it_and_a_new_one_follows(
     assert opening == (FENCE if sent == CODE else "")
 
     # What was pending goes on in the new message instead.
-    def one_full_message_does_not_fail_it(result: Result) -> None:
-        full = [failure.effect for failure in result.failures()] == [FULL.effect]
-        assert not full or result.raised is None
+    def one_message_that_is_over_does_not_fail_it(result: Result) -> None:
+        assert not is_one_over(slack, result) or result.raised is None
 
-    check(runs, *checks, one_full_message_does_not_fail_it)
+    check(runs, *checks, one_message_that_is_over_does_not_fail_it)
 
 
 def test_an_upload_gives_the_file_or_raises():

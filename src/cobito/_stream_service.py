@@ -1,4 +1,4 @@
-"""Slack chat streaming with rollover past the message length limit.
+"""Slack chat streaming with rollover past what one message takes.
 
 Slack caps one streamed message at an undocumented total length (about
 12,000 characters, measured 2026-11-27): once the accumulated text would
@@ -12,6 +12,12 @@ block or table is cut in two. A paragraph that reaches Slack's limit first
 is cut where Slack refuses it: the full message is finalized as it stands,
 the text the SDK helper had not yet delivered is replayed into the fresh
 one, and a code block the cut fell inside is opened again there.
+
+Slack also closes a streamed message itself 10 minutes after it opened, however
+much it is appended to, and later calls fail with
+`message_not_in_streaming_state`. The reply goes on in a fresh message then
+too, from the first text Slack did not take. A task still in progress shows as
+failed in the message Slack closed, and its next update shows in the fresh one.
 """
 
 from __future__ import annotations
@@ -42,8 +48,8 @@ from cobito._stream_logic import (
     StreamState,
     Unfound,
     closing,
+    goes_on_in_a_new_message,
     handed,
-    is_message_too_long,
     is_no_longer_streaming,
     landed,
     moved_on,
@@ -62,12 +68,13 @@ logger = logging.getLogger(__name__)
 
 
 class RotatingChatStream:
-    """A streaming reply that rolls over to a new message when one fills up.
+    """A streaming reply that rolls over to a new message when one ends.
 
     Wraps the SDK's `AsyncChatStream` with the same append/stop surface. On
     `msg_too_long` the current message is finalized as-is (a normal stop, no
     error shown), a new stream opens in the same thread, and the undelivered
-    tail continues there.
+    tail continues there. So it does when Slack has closed the message itself,
+    10 minutes after it opened.
 
     The stream opens lazily, on the first append: a run that delivers
     nothing to render (a failure before the first token) leaves no message
@@ -108,7 +115,7 @@ class RotatingChatStream:
         chunks: list[dict] | None = None,
     ) -> None:
         """
-        Append to the reply, rolling over to a new message if it is full.
+        Append to the reply, rolling over to a new message if this one is over.
 
         Args:
             markdown_text (str | None): Markdown to append to the reply.
@@ -212,7 +219,7 @@ class RotatingChatStream:
                 markdown_text=markdown_text, chunks=chunks, metadata=metadata
             )
         except SlackApiError as error:
-            if not is_message_too_long(error):
+            if not goes_on_in_a_new_message(state, error):
                 raise
             await self._rotate()
             await self._close(metadata=metadata)
@@ -283,7 +290,7 @@ class RotatingChatStream:
             raise
 
     async def _rotate(self) -> None:
-        """Finalize the full message and continue in a fresh one.
+        """Finalize the message, unless Slack has, and continue in a fresh one.
 
         Replays the undelivered appends into the new stream directly on the
         SDK helper: if even the replay overflows (a single oversized delta),
@@ -298,9 +305,13 @@ class RotatingChatStream:
                 with self._noting_failure(Call.BARE_CLOSE):
                     await self._client.chat_stopStream(channel=self._channel, ts=ts)
 
-            await _close_making_sure(close, close)
+            try:
+                await _close_making_sure(close, close)
+            except SlackApiError as error:
+                if not is_no_longer_streaming(error):
+                    raise
         logger.debug(
-            "Streamed message hit the length limit; continuing in a new message "
+            "Streamed message is full or closed; continuing in a new message "
             "(channel: %s, thread: %s)",
             self._channel,
             self._thread_ts,
@@ -316,10 +327,11 @@ class RotatingChatStream:
         self, *, markdown_text: str | None, chunks: list[dict] | None = None
     ) -> None:
         """Append to the current message, rolling over where Slack refuses."""
+        before = self._state
         try:
             await self._append_to_streamer(PendingAppend(markdown_text, chunks))
         except SlackApiError as error:
-            if not is_message_too_long(error):
+            if not goes_on_in_a_new_message(before, error):
                 raise
             await self._rotate()
 
@@ -327,14 +339,15 @@ class RotatingChatStream:
         """Finalize the current message at a break and open the next one.
 
         The SDK helper delivers what it still holds as it stops. Should that
-        overflow after all, the usual rollover takes the message from there,
+        overflow after all, or Slack have closed the message, the usual rollover takes the message from there,
         and the reply already continues in a fresh one. A break inside a code
         block opens the next message with the block's fence.
         """
+        before = self._state
         try:
             await self._close()
         except SlackApiError as error:
-            if not is_message_too_long(error):
+            if not goes_on_in_a_new_message(before, error):
                 raise
             await self._rotate()
             return
@@ -434,9 +447,8 @@ async def report_reply_failure(
     before that the message was no longer streaming. Opening the message
     can get no answer too, leaving it open with no timestamp to close it
     by: the thread is read for it, and it is closed with the note. The
-    message can be full as well, and the note then goes in a new one, or is
-    posted when no new one opens. The note is posted too when Slack says the
-    message is no longer streaming and no close with the note went unanswered.
+    message can be full as well, or closed by Slack itself, and the note then
+    goes in a new one, or is posted when no new one opens.
 
     Args:
         client (AsyncWebClient): The Slack Web API client.
