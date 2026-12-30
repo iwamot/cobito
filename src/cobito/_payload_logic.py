@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 
+from cobito._fields_logic import files_of, text_in
 from cobito._files_logic import MAX_SLOTS_BY_MODALITY, FileToFetch, Modality
-from cobito._replies_logic import build_reply_text, start_on_a_person
+from cobito._replies_logic import Masks, build_reply_text, start_on_a_person
 
 # How large one request payload may grow. Bedrock Converse refuses a request
 # whose whole body passes 32,000,000 bytes (measured 2026-08-26, the same
@@ -54,7 +55,7 @@ def reply_payload_bytes(
     *,
     bot_user_id: str | None,
     display_names: Mapping[str, str],
-    rewrite: Callable[[str], str] | None = None,
+    masks: Masks = (),
 ) -> int:
     """
     Say what a reply's text costs the payload.
@@ -73,14 +74,14 @@ def reply_payload_bytes(
         display_names (Mapping[str, str]): Names by Slack ID, so that what
             is counted is the text as it will be sent — a name is rarely
             the length of the ID it stands in for.
-        rewrite (Callable[[str], str] | None): The same as given to
+        masks (Masks): The same as given to
             `build_reply_text`.
 
     Returns:
         int: The bytes the reply's message adds to the payload.
     """
     text = build_reply_text(
-        reply, bot_user_id=bot_user_id, display_names=display_names, rewrite=rewrite
+        reply, bot_user_id=bot_user_id, display_names=display_names, masks=masks
     )
     return len(json.dumps(text)) + _MESSAGE_OVERHEAD
 
@@ -92,7 +93,7 @@ def compact_to_payload_budget(
     bot_user_id: str | None,
     display_names: Mapping[str, str],
     file_overhead_bytes: int,
-    rewrite: Callable[[str], str] | None = None,
+    masks: Masks = (),
     max_payload_bytes: int = MAX_PAYLOAD_BYTES,
     max_slots_by_modality: Mapping[Modality, int] = MAX_SLOTS_BY_MODALITY,
 ) -> tuple[list[dict], list[FileToFetch]]:
@@ -136,7 +137,7 @@ def compact_to_payload_budget(
         display_names (Mapping[str, str]): Names by Slack ID.
         file_overhead_bytes (int): What the JSON around one file's content
             adds, at most, in the caller's request shape.
-        rewrite (Callable[[str], str] | None): The same as given to
+        masks (Masks): The same as given to
             `build_reply_text`.
         max_payload_bytes (int): The ceiling for the whole payload.
         max_slots_by_modality (Mapping[Modality, int]): Per-modality block
@@ -154,7 +155,7 @@ def compact_to_payload_budget(
                 reply,
                 bot_user_id=bot_user_id,
                 display_names=display_names,
-                rewrite=rewrite,
+                masks=masks,
             )
             for reply in replies
         ],
@@ -192,7 +193,8 @@ def _within_bytes(
     """
     sizes = _file_sizes_by_id(replies)
     while (
-        sum(text_bytes[-len(replies) :])
+        replies
+        and sum(text_bytes[-len(replies) :])
         + _attached_bytes(replies, files, sizes, file_overhead_bytes)
         > max_payload_bytes
     ):
@@ -227,7 +229,7 @@ def _attached_bytes(
     """
     kept_ids = {selection.file_id for selection in kept_files}
     return sum(
-        file_payload_bytes(sizes[file_id], overhead_bytes=overhead_bytes)
+        file_payload_bytes(sizes.get(file_id, 0), overhead_bytes=overhead_bytes)
         for reply in replies
         for file_id in _file_ids_of(reply)
         if file_id in kept_ids
@@ -266,11 +268,16 @@ def _without_oldest_file_in(
     """
     modality_of = {selection.file_id: selection.modality for selection in kept_files}
     dropped = next(
-        file_id
-        for index, reply in enumerate(replies)
-        for file_id in reversed(_file_ids_of(reply))
-        if modality_of.get(file_id) in modalities
-        and not any(file_id in _file_ids_of(newer) for newer in replies[index + 1 :])
+        (
+            file_id
+            for index, reply in enumerate(replies)
+            for file_id in reversed(_file_ids_of(reply))
+            if modality_of.get(file_id) in modalities
+            and not any(
+                file_id in _file_ids_of(newer) for newer in replies[index + 1 :]
+            )
+        ),
+        None,
     )
     return [s for s in kept_files if s.file_id != dropped]
 
@@ -299,14 +306,16 @@ def _without_last_file_of(
 
 
 def _file_ids_of(reply: dict) -> list[str]:
-    return [file["id"] for file in reply.get("files") or []]
+    ids = (text_in(file, "id") for file in files_of(reply))
+    return [file_id for file_id in ids if file_id is not None]
 
 
 def _file_sizes_by_id(replies: list[dict]) -> dict[str, int]:
     """Read each file's size, where Slack names one; a selected file has one."""
     return {
-        file["id"]: file["size"]
+        file_id: size
         for reply in replies
-        for file in reply.get("files") or []
-        if "size" in file
+        for file in files_of(reply)
+        if (file_id := text_in(file, "id")) is not None
+        and isinstance(size := file.get("size"), int)
     }

@@ -7,7 +7,7 @@ that differs by how the model is called.
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from cobito._files_logic import CONVERSE_FORMATS, FileToFetch
@@ -34,9 +34,10 @@ def expected_content_types(file_format: str) -> list[str]:
         file_format (str): A Converse format from `CONVERSE_FORMATS`.
 
     Returns:
-        list[str]: The acceptable Content-Type values.
+        list[str]: The acceptable Content-Type values; none for a format that
+            is not one of those.
     """
-    _, mime_types = CONVERSE_FORMATS[file_format]
+    _, mime_types = CONVERSE_FORMATS.get(file_format, (None, ()))
     return [*mime_types, *_EXTRA_CONTENT_TYPES.get(file_format, ())]
 
 
@@ -65,8 +66,21 @@ class Refusal:
     passing: bool
 
 
+def download_headers(bot_token: str) -> dict[str, str]:
+    """
+    Build the headers Slack wants on a file's download.
+
+    Args:
+        bot_token (str): The bot token authorizing it.
+
+    Returns:
+        dict[str, str]: The headers.
+    """
+    return {"Authorization": f"Bearer {bot_token}"}
+
+
 def download_refusal(
-    url: str, status: int, content_type: str, expected: Collection[str]
+    url: str, status: int, content_type: str | None, expected: Collection[str]
 ) -> Refusal | None:
     """
     Judge whether a download was answered with something else than the file.
@@ -77,8 +91,8 @@ def download_refusal(
     Args:
         url (str): The file's private download URL.
         status (int): The response's status.
-        content_type (str): The response's Content-Type header, empty when
-            it has none.
+        content_type (str | None): The response's Content-Type header; None
+            when it has none.
         expected (Collection[str]): The Content-Type values the file's
             format may arrive as (see `expected_content_types`).
 
@@ -90,6 +104,8 @@ def download_refusal(
             f"Request to {url} failed with status code {status}",
             passing=is_retryable_status(status),
         )
+    if content_type is None:
+        return Refusal("The response has no content-type", passing=False)
     if content_type.startswith("text/html"):
         return Refusal(
             f"You don't have the permission to download this file: {url}",
@@ -160,26 +176,37 @@ def is_broken(selection: FileToFetch, content: bytes) -> bool:
     return selection.format == "pdf" and not content.startswith(PDF_MAGIC_PREFIX)
 
 
-def shape_files[T](
-    selections: Sequence[FileToFetch],
-    contents: Sequence[bytes | None],
-    build: Callable[[FileToFetch, str], T],
-) -> dict[str, T]:
+def files_as_base64(
+    downloads: Iterable[tuple[FileToFetch, bytes | None]],
+) -> list[tuple[FileToFetch, str]]:
     """
-    Shape each file for the model.
+    Write what files hold as base64.
 
     Args:
-        selections (Sequence[FileToFetch]): The files.
-        contents (Sequence[bytes | None]): What each holds, or None for one to
-            be left out.
-        build (Callable[[FileToFetch, str], T]): Shapes a file, given as
-            base64, into what the model is sent.
+        downloads (Iterable[tuple[FileToFetch, bytes | None]]): The files with
+            what each holds, or None for one to be left out.
 
     Returns:
-        dict[str, T]: What `build` made of each, by Slack file ID.
+        list[tuple[FileToFetch, str]]: The files with what each holds.
     """
-    return {
-        selection.file_id: build(selection, base64.b64encode(content).decode("ascii"))
-        for selection, content in zip(selections, contents, strict=True)
+    return [
+        (selection, base64.b64encode(content).decode("ascii"))
+        for selection, content in downloads
         if content is not None
-    }
+    ]
+
+
+def first_failure(failures: ExceptionGroup) -> Exception:
+    """
+    Pick what a reply is told to have failed with when its downloads failed.
+
+    Args:
+        failures (ExceptionGroup): What they failed with, in order.
+
+    Returns:
+        Exception: The first of them, however deep it is wrapped.
+    """
+    failure = failures.exceptions[0]
+    while isinstance(failure, ExceptionGroup):
+        failure = failure.exceptions[0]
+    return failure

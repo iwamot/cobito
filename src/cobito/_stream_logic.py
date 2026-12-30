@@ -16,8 +16,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from enum import Enum, auto
+from typing import Never
 
 from cobito._errors_logic import error_reason, may_have_gone_through
+from cobito._fields_logic import NoTimestampError, text_in
 from cobito._markdown_logic import (
     SOFT_MESSAGE_LENGTH,
     note_after_reply,
@@ -43,7 +45,8 @@ class Outcome(Enum):
     # Slack closed it itself, as it does some 10 minutes after it opened.
     CLOSED = auto()
     REFUSED = auto()
-    # No answer came, so it may have gone through or not.
+    # No answer came, so it may have gone through or not; or one that does not
+    # say which message it made.
     UNANSWERED = auto()
 
 
@@ -57,7 +60,7 @@ def read_outcome(error: Exception) -> Outcome:
     Returns:
         Outcome: What came of it; never `TAKEN`.
     """
-    if may_have_gone_through(error):
+    if isinstance(error, NoTimestampError) or may_have_gone_through(error):
         return Outcome.UNANSWERED
     reason = error_reason(error)
     if reason == "msg_too_long":
@@ -314,6 +317,17 @@ def next_step(state: StreamState, buffer_size: int) -> Step | None:
             return _step_to_tell(state, note)
         case Told():
             return None
+        case unknown:
+            return _step_to_nowhere(unknown)
+
+
+def _step_to_nowhere(goal: Never) -> None:
+    """
+    No step, for a goal that is none of those there are.
+
+    Taking `Never` has the type checker say when a goal is left out above.
+    """
+    return
 
 
 def _step_to_write(state: StreamState, buffer_size: int) -> Step | None:
@@ -381,6 +395,18 @@ def after(
         case Post():
             # The note is the last that can be done.
             return replace(state, goal=Told(), failed=outcome is not Outcome.TAKEN)
+        case unknown:
+            return _after_unknown(state, unknown)
+
+
+def _after_unknown(state: StreamState, unknown: Never) -> StreamState:
+    """
+    Fail the reply on a step or an outcome that is none of those there are.
+
+    Whether anything was shown cannot be told, so what was held is not sent
+    again. Taking `Never` has the type checker say when one is left out.
+    """
+    return _failed(state, ())
 
 
 def _after_start(
@@ -409,6 +435,8 @@ def _after_add(state: StreamState, step: Add, outcome: Outcome) -> StreamState:
         case Outcome.UNANSWERED:
             # It may be there already, so it is not sent again.
             return _failed(state, ())
+        case unknown:
+            return _after_unknown(state, unknown)
 
 
 def _after_close(state: StreamState, step: Close, outcome: Outcome) -> StreamState:
@@ -511,21 +539,21 @@ def _until_break(state: StreamState) -> tuple[Chunks, Chunks]:
     Nothing is left for the next message when it does not end yet, also when
     the break comes last: no new message is needed until there is more.
     """
-    if not state.held or state.held[0]["type"] != "markdown_text":
+    text = _markdown_in(state.held[0]) if state.held else None
+    if text is None:
         return state.held, ()
-    first, *others = state.held
     sent = state.opening if state.message is None else state.message.text
-    at = split_point(sent, first["text"], SOFT_MESSAGE_LENGTH)
+    at = split_point(sent, text, SOFT_MESSAGE_LENGTH)
     if at is None:
         return state.held, ()
-    return _markdown(first["text"][:at]), (*_markdown(first["text"][at:]), *others)
+    return _markdown(text[:at]), (*_markdown(text[at:]), *state.held[1:])
 
 
 def _is_due(held: Chunks, buffer_size: int) -> bool:
     """Whether what is held is sent now: a task update is, and enough Markdown."""
     return bool(held) and (
         len(_text_of(held)) >= buffer_size
-        or any(chunk["type"] != "markdown_text" for chunk in held)
+        or any(_markdown_in(chunk) is None for chunk in held)
     )
 
 
@@ -534,19 +562,28 @@ def _markdown(text: str) -> Chunks:
     return ({"type": "markdown_text", "text": text},) if text else ()
 
 
+def _markdown_in(chunk: dict) -> str | None:
+    """
+    The Markdown a chunk carries, or None for a chunk of any other kind.
+
+    One that holds no text to read is of another kind too: it goes to Slack as
+    it is, and Slack answers for it.
+    """
+    return text_in(chunk, "text") if chunk.get("type") == "markdown_text" else None
+
+
 def _text_of(chunks: Chunks) -> str:
     """The Markdown that chunks carry."""
-    return "".join(
-        chunk["text"] for chunk in chunks if chunk["type"] == "markdown_text"
-    )
+    return "".join(_markdown_in(chunk) or "" for chunk in chunks)
 
 
 def _joined(chunks: Chunks, more: Chunks) -> Chunks:
     """Chunks with more after them, Markdown that meets being made one."""
-    if chunks and more and {chunks[-1]["type"], more[0]["type"]} == {"markdown_text"}:
-        met = _markdown(chunks[-1]["text"] + more[0]["text"])
-        return (*chunks[:-1], *met, *more[1:])
-    return (*chunks, *more)
+    last = _markdown_in(chunks[-1]) if chunks else None
+    first = _markdown_in(more[0]) if more else None
+    if last is None or first is None:
+        return (*chunks, *more)
+    return (*chunks[:-1], *_markdown(last + first), *more[1:])
 
 
 def unheld_streaming_message(
@@ -564,7 +601,8 @@ def unheld_streaming_message(
     """
     held = {state.message.ts for state in states if state.message is not None}
     for message in reversed(messages):
+        ts = text_in(message, "ts")
         is_streaming = message.get("streaming_state") == "in_progress"
-        if is_streaming and message["ts"] not in held:
-            return message["ts"]
+        if is_streaming and ts is not None and ts not in held:
+            return ts
     return None

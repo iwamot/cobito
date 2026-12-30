@@ -149,6 +149,9 @@ def test_a_name_is_filled_in_once_and_only_for_a_call_known_by_its_id():
         active = ToolUse(name=showing, tool_use_id=call)
         event = ToolUse(name=comes, tool_use_id=call)
         assert _fills_in_name(active=active, event=event) == fills, (active, event)
+        # Another call's name is not this one's.
+        other = ToolUse(name=comes, tool_use_id="t2")
+        assert not _fills_in_name(active=active, event=other)
 
 
 def test_the_task_still_showing_is_complete_when_the_reply_ends():

@@ -12,8 +12,9 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Never
 
+from cobito._fields_logic import text_in
 from cobito._form_schema_logic import Form, FormField, unix_time
 
 # Slack's caps on the text of an input block's label and hint, an option's
@@ -148,11 +149,22 @@ def _element(form_field: FormField) -> dict:
             ):
                 element["min_length"] = form_field.min_length
             return element
-        case _:  # "number" | "integer"
+        case "number" | "integer":
             element = {"type": "plain_text_input"}
             if isinstance(default, int | float):
                 element["initial_value"] = number_text(default)
             return element
+        case unknown:
+            return _plain_input(unknown)
+
+
+def _plain_input(kind: Never) -> dict:
+    """
+    A bare text input, for a field of none of the kinds there are.
+
+    Taking `Never` has the type checker say when a kind is left out above.
+    """
+    return {"type": "plain_text_input"}
 
 
 def _choice_options(form_field: FormField) -> list[dict]:
@@ -252,7 +264,7 @@ def number_text(value: float) -> str:
 
 def _is_of_form(block: dict, form_id: str) -> bool:
     """Whether a block of a message is one of a form's, or put in its place."""
-    return block.get("block_id", "").startswith(f"{form_id}.")
+    return (text_in(block, "block_id") or "").startswith(f"{form_id}.")
 
 
 def replace_form_blocks(
@@ -289,6 +301,8 @@ def show_form_problems(
     """
     Show why a form's answer was not sent, under the form.
 
+    Where the message has nothing of the form, it goes at the end.
+
     Args:
         blocks (Sequence[dict]): The message's blocks, the form's among them.
         form_id (str): The form_id the form was built with.
@@ -301,7 +315,10 @@ def show_form_problems(
     """
     problems_id = f"{form_id}.problems"
     kept = [block for block in blocks if block.get("block_id") != problems_id]
-    last = max(index for index, block in enumerate(kept) if _is_of_form(block, form_id))
+    last = max(
+        (index for index, block in enumerate(kept) if _is_of_form(block, form_id)),
+        default=len(kept) - 1,
+    )
     text = "\n".join(f":warning: {escape(problem)}" for problem in problems)
     return [*kept[: last + 1], _context(problems_id, text), *kept[last + 1 :]]
 

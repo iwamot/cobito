@@ -11,8 +11,9 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
-from zoneinfo import ZoneInfo
+from typing import Never
 
+from cobito._fields_logic import fields_in, text_in
 from cobito._form_blocks_logic import (
     NO,
     YES,
@@ -27,7 +28,7 @@ FormValue = bool | int | float | str | list[str]
 
 
 def read_form(
-    form: Form, *, form_id: str, state: object, time_zone: str | None = None
+    form: Form, *, form_id: str, state: object, time_zone: tzinfo = UTC
 ) -> dict[str, FormValue] | list[str]:
     """
     Read a form's answer from the state a button press carries.
@@ -40,8 +41,8 @@ def read_form(
         form (Form): The form.
         form_id (str): The form_id it was built with.
         state (object): The press's `state` (the payload's `state`).
-        time_zone (str | None): The IANA time zone of the person who pressed,
-            such as `users.info`'s `tz`. Slack's picker shows a date-time in
+        time_zone (tzinfo): The time zone of the person who pressed, such as
+            `find_time_zone` finds it by `users.info`'s `tz`. Slack's picker shows a date-time in
             the viewer's own time zone, so the answer is written in theirs,
             with its offset at that moment; UTC when not given.
 
@@ -55,7 +56,7 @@ def read_form(
         read = _read_field(
             form_field,
             _input_in(state, f"{form_id}.{index}"),
-            zone=UTC if time_zone is None else ZoneInfo(time_zone),
+            zone=time_zone,
         )
         if isinstance(read, _Problem):
             problems.append(f"{form_field.title}: {read.text}")
@@ -68,9 +69,9 @@ def read_form(
 
 def _input_in(state: object, block_id: str) -> Mapping:
     """Give what a press says of a block's one input; empty when it says nothing."""
-    values = state.get("values", {}) if isinstance(state, Mapping) else {}
-    inputs = values.get(block_id, {})
-    return next(iter(inputs.values()), {})
+    inputs = fields_in(fields_in(state, "values"), block_id)
+    first = next(iter(inputs.values()), None)
+    return first if isinstance(first, Mapping) else {}
 
 
 @dataclass(frozen=True)
@@ -84,42 +85,65 @@ def _read_field(
     """Read one field's value; None when it was left empty."""
     match form_field.kind:
         case "boolean":
-            selected = element.get("selected_option")
-            return None if not selected else selected["value"] == "true"
+            answer = text_in(element.get("selected_option"), "value")
+            return (
+                None if answer is None else {"true": True, "false": False}.get(answer)
+            )
         case "choice":
-            selected = element.get("selected_option")
-            return (
-                None
-                if not selected
-                else form_field.choices[int(selected["value"])].value
-            )
+            return _chosen(form_field, element.get("selected_option"))
         case "choices":
-            selected = element.get("selected_options") or []
-            if not selected:
-                return None
-            chosen = [
-                form_field.choices[int(option["value"])].value for option in selected
-            ]
-            return _check_count(form_field, chosen)
+            chosen = _all_chosen(form_field, element.get("selected_options"))
+            return _check_count(form_field, chosen) if chosen else None
         case "date":
-            return element.get("selected_date") or None
+            return text_in(element, "selected_date") or None
         case "date_time":
-            moment = element.get("selected_date_time")
-            if moment is None:
-                return None
-            return (
-                datetime.fromtimestamp(moment, zone).isoformat().replace("+00:00", "Z")
-            )
+            return _written_moment(element.get("selected_date_time"), zone)
         case "text":
-            text = element.get("value")
+            text = text_in(element, "value")
             if not text:
                 return None
             return _check_length(form_field, text)
-        case _:  # "number" | "integer"
-            text = element.get("value")
+        case "number" | "integer":
+            text = text_in(element, "value")
             if not text:
                 return None
             return _check_number(form_field, text)
+        case unknown:
+            return _nothing_read(unknown)
+
+
+def _nothing_read(kind: Never) -> None:
+    """
+    Nothing, for a field of none of the kinds there are, as if left empty.
+
+    Taking `Never` has the type checker say when a kind is left out above.
+    """
+    return
+
+
+def _chosen(form_field: FormField, option: object) -> str | None:
+    """Give the choice an option stands for, which is sent as its place."""
+    places = {str(index): c.value for index, c in enumerate(form_field.choices)}
+    return places.get(text_in(option, "value") or "")
+
+
+def _all_chosen(form_field: FormField, options: object) -> list[str]:
+    """Give the choices that options stand for, in the order they were picked."""
+    if not isinstance(options, list):
+        return []
+    chosen = (_chosen(form_field, option) for option in options)
+    return [value for value in chosen if value is not None]
+
+
+def _written_moment(moment: object, zone: tzinfo) -> str | None:
+    """Write a Unix time as a date-time of a time zone; None for what is not one."""
+    if isinstance(moment, bool) or not isinstance(moment, int):
+        return None
+    try:
+        written = datetime.fromtimestamp(moment, zone).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return written.replace("+00:00", "Z")
 
 
 def _check_count(form_field: FormField, chosen: list[str]) -> list[str] | _Problem:

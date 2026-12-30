@@ -17,11 +17,13 @@ from slack_sdk.errors import SlackApiError
 
 from cobito._download_logic import (
     MAX_DOWNLOAD_ATTEMPTS,
+    download_headers,
     download_refusal,
     expected_content_types,
+    files_as_base64,
+    first_failure,
     is_broken,
     retry_delay_seconds,
-    shape_files,
     unreachable_message,
 )
 from cobito._file_cache_logic import cache_for
@@ -119,7 +121,8 @@ async def fetch_files[T](
         dict[str, T]: What `build` made of each file, keyed by Slack file ID.
     """
     contents = await _fetch_all(selections, bot_token=bot_token, cache=cache)
-    return shape_files(selections, contents, build)
+    files = files_as_base64(zip(selections, contents, strict=True))
+    return {file.file_id: build(file, data_base64) for file, data_base64 in files}
 
 
 async def _fetch_all(
@@ -145,7 +148,7 @@ async def _fetch_all(
         # The downloads are independent, so the first failure is the one the
         # turn fails on; the group adds only that the rest were cancelled with
         # it. What caused the failure stays on it.
-        failure = failures.exceptions[0]
+        failure = first_failure(failures)
         raise failure from failure.__cause__
     return [task.result() for task in tasks]
 
@@ -203,7 +206,7 @@ async def _download_checked(
             expected_content_types=expected_content_types(selection.format),
         )
     if is_broken(selection, content):
-        logger.warning(f"Skipped invalid PDF (url: {selection.url})")
+        logger.warning("Skipped invalid PDF (url: %s)", selection.url)
         return None
     return content
 
@@ -273,13 +276,13 @@ async def _read_slack_file(
     try:
         async with session.get(
             url,
-            headers={"Authorization": f"Bearer {bot_token}"},
+            headers=download_headers(bot_token),
             timeout=_DOWNLOAD_TIMEOUT,
         ) as response:
             refusal = download_refusal(
                 url,
                 response.status,
-                response.headers.get("Content-Type", ""),
+                response.headers.get("Content-Type"),
                 expected_content_types,
             )
             if refusal is not None:

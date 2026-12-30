@@ -139,4 +139,9 @@ def _fills_in_name(*, active: ToolUse, event: ToolUse) -> bool:
     that never carried one compare equal to each other — without the check,
     an unnamed second tool would rename the first one's task.
     """
-    return event.tool_use_id is not None and bool(event.name) and not active.name
+    return (
+        event.tool_use_id is not None
+        and event.tool_use_id == active.tool_use_id
+        and bool(event.name)
+        and not active.name
+    )

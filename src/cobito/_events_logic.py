@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from cobito._fields_logic import text_in
+
 
 def is_retried_request(headers: Mapping[str, Sequence[str]]) -> bool:
     """
@@ -73,7 +75,7 @@ def is_post_mentioned(bot_user_id: str | None, post: dict | None) -> bool:
     Returns:
         bool: True if the post's text mentions the bot.
     """
-    return post is not None and f"<@{bot_user_id}>" in post.get("text", "")
+    return f"<@{bot_user_id}>" in (text_in(post, "text") or "")
 
 
 def is_addressed_directly(bot_user_id: str | None, payload: dict) -> bool:
@@ -106,7 +108,7 @@ def is_own_post(bot_user_id: str | None, post: dict | None) -> bool:
     )
 
 
-def determine_thread_ts_to_reply(payload: dict) -> str:
+def determine_thread_ts_to_reply(payload: dict) -> str | None:
     """
     Say which thread to reply in.
 
@@ -118,9 +120,10 @@ def determine_thread_ts_to_reply(payload: dict) -> str:
         payload (dict): The Slack post payload.
 
     Returns:
-        str: The thread timestamp to reply in.
+        str | None: The thread timestamp to reply in, or None for a post that
+            says neither its thread nor its own timestamp.
     """
-    return thread_of(payload) or payload["ts"]
+    return thread_of(payload) or text_in(payload, "ts")
 
 
 def thread_of(payload: dict) -> str | None:
@@ -133,4 +136,22 @@ def thread_of(payload: dict) -> str | None:
     Returns:
         str | None: The thread's timestamp, or None for a post outside one.
     """
-    return payload.get("thread_ts")
+    return text_in(payload, "thread_ts")
+
+
+def addressed_or_thread_to_ask(bot_user_id: str | None, payload: dict) -> bool | str:
+    """
+    Tell whether a post is meant for the bot, as far as the post itself says.
+
+    Args:
+        bot_user_id (str | None): The bot's own user ID.
+        payload (dict): The Slack post payload.
+
+    Returns:
+        bool | str: Whether it is; or, where the post alone does not say, the
+            timestamp of the thread whose parent post does.
+    """
+    if is_addressed_directly(bot_user_id, payload):
+        return True
+    thread_ts = thread_of(payload)
+    return False if thread_ts is None else thread_ts

@@ -9,15 +9,13 @@ from __future__ import annotations
 import asyncio
 from typing import Protocol, TypedDict
 
-
-class _Body(Protocol):
-    def read(self) -> bytes: ...
+from cobito._s3_logic import NoContentError, ObjectBody, body_in
 
 
 class GetObjectResponse(TypedDict):
     """The part of an S3 GetObject response cobito reads."""
 
-    Body: _Body
+    Body: ObjectBody
 
 
 class S3Client(Protocol):
@@ -71,4 +69,7 @@ async def write_object(
 
 def _read(s3: S3Client, bucket: str, key: str) -> bytes:
     """Read an object to its end, which is a second call to S3."""
-    return s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    body = body_in(s3.get_object(Bucket=bucket, Key=key))
+    if isinstance(body, NoContentError):
+        raise body
+    return body.read()

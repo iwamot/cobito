@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from copy import deepcopy
 from decimal import Decimal
 from itertools import product
 
 from cobito._replies_logic import OPENING_METADATA
 from cobito._resend_logic import (
+    _is_ts,
     _latest_cut,
     _possible_starts,
+    _ts_in,
     _ts_key,
     apply_history_cut,
     drop_older_replies,
     history_cut_metadata,
-    starts_reply,
     try_after_failure,
 )
 
@@ -32,9 +32,16 @@ def _reply(ts: str, user: str = PERSON, **extra) -> dict:
 TIMES = [f"{n}.500000" for n in range(8, 12)]
 
 # Metadata a reply of the bot's can carry that is no cut of this app's.
-NOT_CUTS: list[dict | None] = [
+NOT_CUTS: list[object] = [
     None,
     {},
+    "not a dict",
+    {"event_type": EVENT},
+    {"event_type": EVENT, "event_payload": "x"},
+    {"event_type": EVENT, "event_payload": {}},
+    {"event_type": EVENT, "event_payload": {"oldest_ts": 9.5}},
+    history_cut_metadata("not-a-ts", event_type=EVENT),
+    history_cut_metadata("", event_type=EVENT),
     OPENING_METADATA,
     history_cut_metadata("9.500000", event_type="other"),
 ]
@@ -122,6 +129,19 @@ def test_metadata_that_is_not_a_cut_of_this_apps_changes_nothing():
                 ]
             )
         )
+
+
+def test_a_reply_that_says_no_time_is_not_kept_past_a_cut():
+    cut = _reply("3.0", BOT, metadata=history_cut_metadata("2.0", event_type=EVENT))
+    timed = [_reply("1.0"), _reply("2.0"), cut]
+    odds: list[dict] = [
+        {},
+        *({"ts": ts} for ts in (None, 2.5, "", "later", "9" * 5000)),
+    ]
+    for odd, place in product(odds, range(4)):
+        replies = [*timed[:place], {"user": PERSON, "text": "x", **odd}, *timed[place:]]
+        kept = apply_history_cut(replies, bot_user_id=BOT, event_type=EVENT)
+        assert kept == timed[1:]
 
 
 # --- drop_older_replies -------------------------------------------------------
@@ -216,12 +236,10 @@ def _next(
     replies: list[dict],
     failed: int,
     *,
-    error: Exception | None = None,
     arrived: bool = False,
-    resendable: Callable[[Exception], bool] | None = None,
+    resendable: bool = True,
 ) -> tuple[list[dict], dict | None] | None:
     return try_after_failure(
-        error or RuntimeError("too long"),
         replies,
         failed=failed,
         arrived=arrived,
@@ -261,7 +279,40 @@ def test_a_shortened_try_records_the_reply_it_opens_on():
             }, kinds
 
 
+def test_a_shortened_try_opening_on_a_reply_without_a_time_records_no_cut():
+    for odd in ({}, {"ts": None}, {"ts": 2.0}):
+        replies = [_reply("1.0"), {"user": PERSON, "text": "x", **odd}]
+        assert _next(replies, 2) == (replies[1:], None)
+
+
 # --- the parts of reading a cut, each on its own ----------------------------------
+
+
+def test_only_digits_around_one_dot_are_a_timestamp():
+    for seconds, fraction in product(("0", "9", "1796208575"), ("0", "5", "627849")):
+        assert _is_ts(seconds)
+        assert _is_ts(f"{seconds}.{fraction}")
+        for text in (
+            f"{seconds}.",
+            f".{fraction}",
+            f"{seconds}.{fraction}.1",
+            f"-{seconds}.{fraction}",
+            f"{seconds}. {fraction}",
+            f"p{seconds}{fraction}",
+            f"{seconds}.²",
+            f"１{seconds}",
+            "9" * 5000,
+        ):
+            assert not _is_ts(text)
+            assert _ts_key(text) is None
+    assert not _is_ts("")
+
+
+def test_a_timestamp_is_read_from_a_field_only_where_there_is_one():
+    for text in ("8.500000", "9", "1796208575.627849"):
+        assert _ts_in({"ts": text}, "ts") == _ts_key(text)
+    for data in ({}, *({"ts": odd} for odd in (None, 8.5, "", "8.", "x", ["8.5"]))):
+        assert _ts_in(data, "ts") is None
 
 
 def test_timestamps_are_in_the_order_of_the_moments_they_name():
@@ -277,8 +328,11 @@ def test_timestamps_are_in_the_order_of_the_moments_they_name():
         "1796208575.627849",
     ]
     for one, other in product(texts, repeat=2):
-        assert (_ts_key(one) < _ts_key(other)) is (Decimal(one) < Decimal(other))
-        assert (_ts_key(one) == _ts_key(other)) is (Decimal(one) == Decimal(other))
+        first, second = _ts_key(one), _ts_key(other)
+        assert first is not None
+        assert second is not None
+        assert (first < second) is (Decimal(one) < Decimal(other))
+        assert (first == second) is (Decimal(one) == Decimal(other))
 
 
 def test_a_cut_is_recorded_as_slack_takes_metadata():
@@ -290,7 +344,7 @@ def test_a_cut_is_recorded_as_slack_takes_metadata():
 
 
 def test_the_latest_cut_is_that_of_the_bots_newest_reply_with_one():
-    def said(user: str, metadata: dict | None) -> dict:
+    def said(user: str, metadata: object) -> dict:
         return _reply("1.0", user, metadata=metadata)
 
     cuts = {at: history_cut_metadata(f"{at}.000000", event_type=EVENT) for at in (3, 7)}
@@ -308,29 +362,11 @@ def test_the_latest_cut_is_that_of_the_bots_newest_reply_with_one():
             assert _latest_cut(replies, None, EVENT) is None
 
 
-def test_a_reply_starts_with_what_the_app_counts_or_else_with_anything():
-    for event in ("text", "error", None):
-        assert starts_reply(event, None)
-        assert starts_reply(event, lambda event: event != "error") == (event != "error")
-
-
 def test_a_try_is_followed_by_another_only_before_a_reply_and_when_worth_it():
-    def is_no_timeout(error: Exception) -> bool:
-        return not isinstance(error, TimeoutError)
-
     replies = [_reply("1.0"), _reply("2.0")]
-    for error, failed in product((TimeoutError(), RuntimeError("too long")), (1, 2)):
-        for resendable in (None, is_no_timeout):
-            worth_it = resendable is None or is_no_timeout(error)
-            for arrived in (False, True):
-                following = _next(
-                    replies,
-                    failed,
-                    error=error,
-                    arrived=arrived,
-                    resendable=resendable,
-                )
-                assert (following is not None) == (worth_it and not arrived)
+    for failed, resendable, arrived in product((1, 2), (False, True), (False, True)):
+        following = _next(replies, failed, arrived=arrived, resendable=resendable)
+        assert (following is not None) == (resendable and not arrived)
 
 
 def test_a_shortened_conversation_opens_on_a_person_and_keeps_what_is_asked():

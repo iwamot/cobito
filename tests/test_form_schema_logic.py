@@ -73,6 +73,11 @@ UNASKABLE: list[tuple[object, str]] = [
 ]
 
 
+def _why(refused: Form | ValueError) -> str:
+    assert isinstance(refused, ValueError)
+    return str(refused)
+
+
 def test_one_field_that_cannot_be_asked_refuses_the_whole_form_saying_why():
     good = {"type": "string"}
     for (bad, reason), before, after in product(UNASKABLE, range(3), range(3)):
@@ -82,9 +87,8 @@ def test_one_field_that_cannot_be_asked_refuses_the_whole_form_saying_why():
             **{f"after{n}": good for n in range(after)},
         }
 
-        assert parse_form({"type": "object", "properties": properties}) == (
-            f"field 'bad': {reason}"
-        )
+        refused = parse_form({"type": "object", "properties": properties})
+        assert _why(refused) == f"field 'bad': {reason}"
 
 
 def test_a_schema_that_is_no_object_of_fields_is_refused():
@@ -97,13 +101,14 @@ def test_a_schema_that_is_no_object_of_fields_is_refused():
         {"type": "array"},
         {"properties": {"f": {}}},
     ):
-        assert parse_form(schema) == not_an_object
+        assert _why(parse_form(schema)) == not_an_object
     for properties in ({}, {"properties": {}}, {"properties": None}):
-        assert parse_form({"type": "object", **properties}) == "it asks for no fields"
+        refused = parse_form({"type": "object", **properties})
+        assert _why(refused) == "it asks for no fields"
     for required in ("f", {"f": True}, 1):
         fields = {"f": {"type": "string"}}
         schema = {"type": "object", "properties": fields, "required": required}
-        assert parse_form(schema) == "its required fields are not a list"
+        assert _why(parse_form(schema)) == "its required fields are not a list"
 
 
 def test_a_form_has_the_fields_of_its_schema_in_order_with_those_required():

@@ -10,11 +10,12 @@ I/O (`cobito._names_service`).
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping, Sequence
 
 from slack_as_markdown import message_as_markdown
 
 from cobito._events_logic import is_own_post
+from cobito._fields_logic import fields_in, files_of, text_in
 from cobito._threads_logic import awaits_file_info
 
 # What Slack calls a person or an app. Anything else standing where one
@@ -22,6 +23,8 @@ from cobito._threads_logic import awaits_file_info
 _SLACK_ID = re.compile(r"[UW][A-Z0-9]{2,}")
 # A mention of a person or an app, in Slack's form.
 _MENTION = re.compile(r"<@([UW][A-Z0-9]{2,})>")
+# What is masked in a reply's words, each pattern with what stands in for it.
+Masks = Sequence[tuple[re.Pattern[str], str]]
 # What marks the opening of an answer to a request from outside Slack.
 OPENING_METADATA = {"event_type": "cobito_opening", "event_payload": {}}
 
@@ -44,7 +47,7 @@ def is_opening_post(reply: dict, bot_user_id: str | None) -> bool:
     """
     if not is_own_post(bot_user_id, reply):
         return False
-    metadata = reply.get("metadata") or {}
+    metadata = fields_in(reply, "metadata")
     marked = metadata.get("event_type") == OPENING_METADATA["event_type"]
     thread_ts = reply.get("thread_ts")
     return marked or (thread_ts is not None and thread_ts == reply.get("ts"))
@@ -92,7 +95,7 @@ def build_reply_text(
     *,
     bot_user_id: str | None,
     display_names: Mapping[str, str] | None = None,
-    rewrite: Callable[[str], str] | None = None,
+    masks: Masks = (),
 ) -> str:
     """
     Say what a reply contributes to the conversation, as Markdown.
@@ -102,10 +105,9 @@ def build_reply_text(
         bot_user_id (str | None): The bot's own user ID.
         display_names (Mapping[str, str] | None): Names by Slack ID.
             Whoever is not in it is named by their ID.
-        rewrite (Callable[[str], str] | None): Applied to the reply's words
-            before its speaker is put in front of them, with mentions still
-            in Slack's form (`<@U0123>`), e.g. to mask what the model should
-            not see.
+        masks (Masks): What the model should not see, and what stands in
+            for it. Applied to the reply's words before its speaker is put in
+            front of them, with mentions still in Slack's form (`<@U0123>`).
 
     Returns:
         str: What the bot posted as its blocks read, everyone else's as they
@@ -113,14 +115,14 @@ def build_reply_text(
             Empty only for a post of the bot's that says nothing, or for one
             with no speaker that says nothing.
     """
-    return _named(_said(reply, bot_user_id, rewrite), display_names or {})
+    return _named(_said(reply, bot_user_id, masks), display_names or {})
 
 
 def collect_user_ids(
     replies: list[dict],
     *,
     bot_user_id: str | None,
-    rewrite: Callable[[str], str] | None = None,
+    masks: Masks = (),
 ) -> set[str]:
     """
     Find the people and apps a thread mentions.
@@ -131,7 +133,7 @@ def collect_user_ids(
     Args:
         replies (list[dict]): Slack replies in chronological order.
         bot_user_id (str | None): The bot's own user ID.
-        rewrite (Callable[[str], str] | None): The same as given to
+        masks (Masks): The same as given to
             `build_reply_text`.
 
     Returns:
@@ -140,39 +142,44 @@ def collect_user_ids(
     """
     found: set[str] = set()
     for reply in replies:
-        found.update(_MENTION.findall(_said(reply, bot_user_id, rewrite)))
+        found.update(_MENTION.findall(_said(reply, bot_user_id, masks)))
     return found
 
 
-def pick_display_name(user: dict) -> str | None:
+def pick_display_name(user: object) -> str | None:
     """
     Pick a human-readable name from a users.info user object.
 
     Args:
-        user (dict): The `user` value of a users.info response.
+        user (object): The `user` value of a users.info response.
 
     Returns:
         str | None: The profile display name, falling back to the profile
             real name, then the top-level real name and username; None when
             nothing usable is present.
     """
-    profile = user.get("profile") or {}
+    profile = fields_in(user, "profile")
     names = (
-        profile.get("display_name"),
-        profile.get("real_name"),
-        user.get("real_name"),
-        user.get("name"),
+        text_in(profile, "display_name"),
+        text_in(profile, "real_name"),
+        text_in(user, "real_name"),
+        text_in(user, "name"),
     )
     return next((name for name in names if name), None)
 
 
-def _said(
-    reply: dict, bot_user_id: str | None, rewrite: Callable[[str], str] | None
-) -> str:
+def _masked(text: str, masks: Masks) -> str:
+    """Put each mask in place of what its pattern finds, one after another."""
+    for pattern, mask in masks:
+        # Given as a function, a mask is put in as it is written.
+        text = pattern.sub(lambda _, mask=mask: mask, text)
+    return text
+
+
+def _said(reply: dict, bot_user_id: str | None, masks: Masks) -> str:
     """Say what a reply contributes, with its mentions still in Slack's form."""
     spoken = _with_file_names(reply, message_as_markdown(reply))
-    if rewrite is not None:
-        spoken = rewrite(spoken)
+    spoken = _masked(spoken, masks)
     if is_own_post(bot_user_id, reply):
         # Whitespace alone says nothing, and Anthropic's models refuse a
         # text block that holds nothing else.
@@ -189,7 +196,7 @@ def _behind_speaker(reply: dict, text: str) -> str:
     nobody's behalf, is its words alone.
     """
     speaker = reply.get("user", reply.get("username"))
-    if speaker is None:
+    if not isinstance(speaker, str):
         return text
     if _SLACK_ID.fullmatch(speaker):
         return f"<@{speaker}>: {text}"
@@ -212,7 +219,7 @@ def _with_file_names(reply: dict, spoken: str) -> str:
 
 def _file_lines(reply: dict) -> list[str]:
     """Name the files a reply shows, in the order it shows them."""
-    lines = map(_file_line, reply.get("files") or [])
+    lines = map(_file_line, files_of(reply))
     return [line for line in lines if line is not None]
 
 
@@ -226,12 +233,13 @@ def _file_line(file: dict) -> str | None:
     that could not be looked up goes by its ID, as people do, so that the
     conversation still says a file is there.
     """
-    name, title = file.get("name"), file.get("title")
+    name, title = text_in(file, "name"), text_in(file, "title")
     if title and name and title != name:
         return f"[file: {title} ({name})]"
     if title or name:
         return f"[file: {title or name}]"
-    return f"[file: {file['id']}]" if awaits_file_info(file) else None
+    file_id = text_in(file, "id")
+    return f"[file: {file_id}]" if file_id and awaits_file_info(file) else None
 
 
 def _named(said: str, display_names: Mapping[str, str]) -> str:

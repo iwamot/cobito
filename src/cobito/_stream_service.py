@@ -30,6 +30,7 @@ from weakref import WeakSet
 
 from slack_sdk.web.async_client import AsyncWebClient
 
+from cobito._fields_logic import NoTimestampError, entries_in, ts_of_message
 from cobito._stream_logic import (
     Add,
     Close,
@@ -214,7 +215,10 @@ class RotatingChatStream:
                     task_display_mode="plan",
                     chunks=list(step.chunks),
                 )
-                return started["ts"]
+                ts = ts_of_message(started.data)
+                if isinstance(ts, NoTimestampError):
+                    raise ts
+                return ts
             case Add():
                 await self._client.chat_appendStream(
                     channel=self._channel, ts=step.message.ts, chunks=list(step.chunks)
@@ -241,7 +245,7 @@ class RotatingChatStream:
             channel=self._channel, ts=self._thread_ts, limit=MAX_THREAD_REPLIES
         )
         return unheld_streaming_message(
-            thread.get("messages", []), [stream._state for stream in _streams]
+            entries_in(thread.data, "messages"), [stream._state for stream in _streams]
         )
 
 

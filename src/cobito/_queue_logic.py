@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from typing import NotRequired, TypedDict
 
+from cobito._fields_logic import entries_in, text_in
+
 # How long a received message stays hidden from other receives, and how often
 # that is renewed while it is answered. The renewal comes well inside the
 # time, so a slow call to renew it does not let the message reappear.
@@ -41,7 +43,8 @@ def messages_to_receive(in_flight: int, max_in_flight: int) -> int:
         int: As many as there is room for and one receive takes; 0 when there
             is no room.
     """
-    return min(max_in_flight - in_flight, MAX_MESSAGES_PER_RECEIVE)
+    room = max(max_in_flight, 1) - in_flight
+    return max(0, min(room, MAX_MESSAGES_PER_RECEIVE))
 
 
 def receive_backoff_seconds(failures: int) -> int:
@@ -65,7 +68,7 @@ def receive_backoff_seconds(failures: int) -> int:
 _QUEUE_URL = re.compile(r"https://sqs\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?/")
 
 
-def queue_region(queue_url: str) -> str:
+def queue_region(queue_url: str) -> str | ValueError:
     """
     Read the region an SQS queue URL is in, for the client that reads it.
 
@@ -73,14 +76,12 @@ def queue_region(queue_url: str) -> str:
         queue_url (str): The queue's URL, as SQS gives it.
 
     Returns:
-        str: The region, such as `ap-northeast-1`.
-
-    Raises:
-        ValueError: If the URL is not an SQS queue URL.
+        str | ValueError: The region, such as `ap-northeast-1`; or the error,
+            returned rather than raised, when it is not an SQS queue URL.
     """
     match = _QUEUE_URL.match(queue_url)
     if match is None:
-        raise ValueError(
+        return ValueError(
             f"not an SQS queue URL (https://sqs.<region>.amazonaws.com/...): "
             f"{queue_url!r}"
         )
@@ -117,3 +118,23 @@ class ReceiveMessageResponse(TypedDict):
     """
 
     Messages: NotRequired[list[ReceivedMessage]]
+
+
+def received_messages(response: ReceiveMessageResponse) -> list[ReceivedMessage]:
+    """
+    List the messages a receive brought.
+
+    Args:
+        response (ReceiveMessageResponse): What SQS answered, without
+            `Messages` when there were none.
+
+    Returns:
+        list[ReceivedMessage]: The messages, in order. One without a body has
+            an empty one, which is no request; one without a receipt handle is
+            left out, as nothing can be done with it on the queue.
+    """
+    return [
+        {"Body": text_in(message, "Body") or "", "ReceiptHandle": receipt}
+        for message in entries_in(response, "Messages")
+        if (receipt := text_in(message, "ReceiptHandle")) is not None
+    ]

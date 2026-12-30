@@ -1,14 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Mapping
 from copy import deepcopy
 from itertools import product
 
 from cobito._replies_logic import (
     OPENING_METADATA,
+    Masks,
     _behind_speaker,
     _file_line,
     _file_lines,
+    _masked,
     _named,
     _said,
     _with_file_names,
@@ -28,10 +31,10 @@ def _text(
     reply: dict,
     *,
     display_names: Mapping[str, str] | None = None,
-    rewrite: Callable[[str], str] | None = None,
+    masks: Masks = (),
 ) -> str:
     return build_reply_text(
-        reply, bot_user_id=BOT, display_names=display_names, rewrite=rewrite
+        reply, bot_user_id=BOT, display_names=display_names, masks=masks
     )
 
 
@@ -57,6 +60,7 @@ def test_a_post_of_the_bots_is_an_opening_or_its_own_words_and_no_one_elses_is()
         {"metadata": OPENING_METADATA},
         {"metadata": {"event_type": "app_history"}},
         {"metadata": None},
+        {"metadata": "not a dict"},
     )
     for author, place, mark in product(authors, places, marks):
         reply = {"text": "**Issues**", **author, **place, **mark}
@@ -126,25 +130,28 @@ UNTOLD = {
     "user": "",
 }
 # A file, and how it is named.
-FILES: list[tuple[dict, str | None]] = [
+FILES: list[tuple[object, str | None]] = [
     ({"id": "F1", "name": "a.png"}, "[file: a.png]"),
     ({"title": "Plan", "name": "plan.pdf"}, "[file: Plan (plan.pdf)]"),
     ({"title": "plan.pdf", "name": "plan.pdf"}, "[file: plan.pdf]"),
     ({"title": "Plan"}, "[file: Plan]"),
     ({"title": None, "name": "a.png"}, "[file: a.png]"),
+    ({"title": 42, "name": "a.png"}, "[file: a.png]"),
     # One an app keeps outside Slack, which is never downloaded.
     ({"title": "Spec", "mode": "external", "is_external": True}, "[file: Spec]"),
     ({"title": "", "name": None}, None),
+    ({"title": "", "name": 42}, None),
     # One deleted since, which the thread shows nothing of.
     ({"id": "F1", "mode": "tombstone"}, None),
     # One an event tells by its ID alone, which could not be looked up.
     (UNTOLD, "[file: F123ABC456]"),
+    ("not a dict", None),
 ]
 
 
 def _replies():
     """Replies, with how each speaks, what it says, and whom that mentions."""
-    attached: list[tuple[list[dict] | None, list[str]]] = [(None, [])]
+    attached: list[tuple[object, list[str]]] = [("x", []), (None, [])]
     for count in range(3):
         for files in product(FILES, repeat=count):
             attached.append(([f for f, _ in files], [n for _, n in files if n]))
@@ -174,48 +181,54 @@ def test_a_thread_mentions_its_speakers_and_those_they_name():
         everyone |= found
         replies.append(reply)
     assert collect_user_ids(replies, bot_user_id=BOT) == everyone
-    # Whom a rewrite mentions is what counts.
+    # Whom a mask mentions is what counts.
     said = [{"user": BOT, "text": "<@U0AAA>"}]
-    assert collect_user_ids(said, bot_user_id=BOT, rewrite=lambda _: "<@U0BBB>") == {
-        "U0BBB"
-    }
+    masks = [(re.compile("<@U0AAA>"), "<@U0BBB>")]
+    assert collect_user_ids(said, bot_user_id=BOT, masks=masks) == {"U0BBB"}
     assert collect_user_ids([], bot_user_id=BOT) == set()
 
 
-def test_a_rewrite_is_given_the_words_and_files_and_changes_nothing_else():
+def test_masks_change_the_words_and_files_and_nothing_else():
+    # Every character, so that whatever is not the words stays to be seen.
+    masks = [(re.compile(r"[^\n]+"), "[X]")]
     for reply, speaker, said, _ in _replies():
-        seen: list[str] = []
+        masked = re.sub(r"[^\n]+", "[X]", said)
+        assert _text(reply, display_names=NAMES, masks=masks) == speaker + masked, reply
+        # Mentions are still in Slack's form when a mask is applied.
+        ping = [(re.compile(r"<@(\w+)>"), "someone")]
+        assert "@taro" not in _text(reply, display_names=NAMES, masks=ping)
 
-        def rewrite(text: str, seen: list[str] = seen) -> str:
-            seen.append(text)
-            return f"{text} <@U0BBB> [REDACTED]".strip()
 
-        rewritten = _text(reply, display_names=NAMES, rewrite=rewrite)
-
-        assert rewritten == speaker + f"{said} @taro [REDACTED]".strip(), reply
-        # Mentions are still in Slack's form when it sees them.
-        assert [_text({"text": text}, display_names=NAMES) for text in seen] == [said]
+def test_each_mask_is_put_in_as_written_for_what_its_pattern_finds():
+    words, stand_ins = ("one", "two", "", "one two one"), ("[X]", "", r"\1\g<9>", "two")
+    for text, one, two in product(words, stand_ins, stand_ins):
+        assert _masked(text, []) == text
+        assert _masked(text, [(re.compile("one"), one)]) == text.replace("one", one)
+        # The next one is applied to what the one before made.
+        masks = [(re.compile("one"), one), (re.compile("two"), two)]
+        assert _masked(text, masks) == text.replace("one", one).replace("two", two)
 
 
 def test_a_reply_of_whitespace_says_nothing_but_its_speaker():
     for (author, speaker), blank in product(SPEAKERS, ("", " ", "\n\n")):
-        for reply, rewrite in (
-            ({**author, "text": blank}, None),
-            ({**author, "text": "x"}, lambda _, blank=blank: blank),
+        hidden = [(re.compile("x"), blank)]
+        for reply, masks in (
+            ({**author, "text": blank}, []),
+            ({**author, "text": "x"}, hidden),
         ):
-            assert _text(reply, display_names=NAMES, rewrite=rewrite).strip() == (
+            assert _text(reply, display_names=NAMES, masks=masks).strip() == (
                 speaker.strip()
             )
         if author.get("user") == BOT:
             # Not even whitespace: some models refuse a text of nothing else.
-            assert _text({**author, "text": "x"}, rewrite=lambda _, b=blank: b) == ""
+            assert _text({**author, "text": "x"}, masks=hidden) == ""
 
 
 # --- pick_display_name --------------------------------------------------------------
 
 
 def test_the_name_shown_is_the_first_there_is_from_the_profile_down():
-    values = (ABSENT, "", None, "x")
+    values = (ABSENT, "", None, 42, "x")
     for shown in product(values, repeat=4):
         display_name, profile_name, real_name, name = (
             f"{value}{place}" if value == "x" else value
@@ -230,10 +243,15 @@ def test_the_name_shown_is_the_first_there_is_from_the_profile_down():
         ), shown
         # Without a profile, from the rest.
         rest = [n for n in usable if n in top.values()]
-        for unreadable in ({}, {"profile": None}, {"profile": {}}):
+        for unreadable in ({}, {"profile": None}, {"profile": {}}, {"profile": "x"}):
             assert pick_display_name({**top, **unreadable}) == (
                 rest[0] if rest else None
             )
+
+
+def test_what_is_not_a_user_has_no_name():
+    for user in (None, "not a dict", ["x"], {}):
+        assert pick_display_name(user) is None
 
 
 def _present(**fields: object) -> dict:
@@ -248,7 +266,7 @@ def test_files_are_named_in_order_and_those_without_a_name_left_out():
         for files in product(FILES, repeat=count):
             lines = _file_lines({"files": [file for file, _ in files]})
             assert lines == [line for _, line in files if line is not None]
-    for reply in ({}, {"files": None}, {"files": []}):
+    for reply in ({}, {"files": None}, {"files": []}, {"files": "x"}):
         assert _file_lines(reply) == []
 
 
@@ -266,7 +284,13 @@ def test_a_speaker_is_mentioned_by_id_or_named_and_nobody_is_neither():
                 assert _behind_speaker(reply, text) == f"<@{speaker}>: {text}"
         for name in ("some-webhook", "U", "u0aaa", "U0AAA B"):
             assert _behind_speaker({"username": name}, text) == f"@{name}: {text}"
-        for reply in ({}, {"user": None}, {"username": None}):
+        for reply in (
+            {},
+            {"user": None},
+            {"user": 1},
+            {"username": None},
+            {"username": 1},
+        ):
             assert _behind_speaker(reply, text) == text
 
 
@@ -288,28 +312,24 @@ def test_what_is_said_keeps_its_mentions_as_slack_writes_them():
     read_as = {text: read for text, read, _ in WORDS}
     for reply, speaker, said, _ in _replies():
         words = reply["text"] + said.removeprefix(read_as[reply["text"]])
-        assert _said(reply, BOT, None) == before[speaker] + words, reply
-        # A rewrite is given the words alone, without who said them.
-        given: list[str] = []
-
-        def masked(text: str, given: list[str] = given) -> str:
-            given.append(text)
-            return "masked"
-
-        assert _said(reply, BOT, masked) == before[speaker] + "masked"
-        assert given == [words]
+        assert _said(reply, BOT, ()) == before[speaker] + words, reply
+        # Masks are applied to the words alone, not to who said them.
+        masks = [(re.compile(r"(?s).+"), "masked")]
+        assert _said(reply, BOT, masks) == before[speaker] + ("masked" if words else "")
 
 
 def test_a_file_is_named_by_title_and_name_or_whichever_there_is():
     lookup = "check_file_info"
-    for name, title in product(("a.png", "", None), ("A", "a.png", "", None)):
+    for name, title in product(("a.png", "", None, 42), ("A", "a.png", "", None, 42)):
         for access in ("visible", lookup):
             file = {"id": "F1", "name": name, "title": title, "file_access": access}
             line = _file_line(file)
-            names = [text for text in (title, name) if text]
+            names = [text for text in (title, name) if isinstance(text, str) and text]
             if names:
                 assert line is not None
                 assert all(text in line for text in names)
                 assert line.count("a.png") <= 1
             else:
                 assert line == ("[file: F1]" if access == lookup else None)
+    for unknown in ({}, {"id": None}, {"id": 1}, {"id": ""}):
+        assert _file_line({**unknown, "file_access": lookup}) is None

@@ -53,9 +53,11 @@ def test_a_user_found_is_remembered_with_a_name_or_as_without_one():
     for known in KNOWN:
         named = with_user(known, "U1", {"profile": {"display_name": "Ann"}})
         assert named == replace(known, names={**known.names, "U1": "Ann"})
-        # Somebody with no name filled in.
-        unnamed = with_user(known, "U1", {"profile": {}})
-        assert unnamed == replace(known, unnamed=known.unnamed | {"U1"})
+        # Somebody with no name filled in, and what is no user.
+        nameless: tuple[object, ...] = ({"profile": {}}, {"name": 42}, {}, None, "Ann")
+        for user in nameless:
+            unnamed = with_user(known, "U1", user)
+            assert unnamed == replace(known, unnamed=known.unnamed | {"U1"})
 
 
 def test_only_a_failure_that_lasts_is_remembered():

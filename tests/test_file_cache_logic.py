@@ -61,7 +61,8 @@ def test_the_aws_error_code_is_read_wherever_there_is_one():
         error = _AwsError({"Error": {"Code": code, **more}, "ResponseMetadata": {}})
         assert s3_error_code(error) == code
     # A connection failure, and answers that name no error.
-    for error in (TimeoutError(), _AwsError({}), _AwsError({"Error": {}})):
+    odd: list[object] = [None, "x", {}, {"Error": None}, {"Error": "x"}, {"Error": {}}]
+    for error in (TimeoutError(), *map(_AwsError, odd)):
         assert s3_error_code(error) is None
 
 
@@ -72,6 +73,8 @@ def test_only_s3_saying_so_tells_that_no_copy_is_kept():
         _AwsError({"Error": {"Code": "AccessDenied"}}),
         _AwsError({"Error": {"Code": "NoSuchBucket"}}),
         _AwsError({}),
+        _AwsError({"Error": "NoSuchKey"}),
+        _AwsError("NoSuchKey"),
         TimeoutError(),
     ):
         assert not is_not_kept(error)
@@ -87,3 +90,5 @@ def test_only_a_file_that_stays_the_same_is_kept():
 def test_a_copy_is_served_as_a_type_of_its_format():
     for name, (_, mime_types) in CONVERSE_FORMATS.items():
         assert file_content_type(_kept(file_format=name)) in mime_types
+    for name in ("", "PNG", "xyz"):
+        assert file_content_type(_kept(file_format=name)) == "application/octet-stream"

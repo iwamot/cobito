@@ -4,8 +4,6 @@ from collections.abc import Callable
 from copy import deepcopy
 from itertools import permutations, product
 
-import pytest
-
 from cobito._files_logic import (
     CONVERSE_FORMATS,
     MAX_BYTES_BY_MODALITY,
@@ -70,8 +68,9 @@ def test_a_value_naming_anything_else_is_refused_saying_what():
     for unknown, before, after in product(
         ("png", "images", "image document"), ("", "image,"), ("", ",video", ",")
     ):
-        with pytest.raises(ValueError, match=f"unsupported modality '{unknown}'"):
-            parse_file_input_modalities(before + unknown + after)
+        refused = parse_file_input_modalities(before + unknown + after)
+        assert isinstance(refused, ValueError)
+        assert f"unsupported modality '{unknown}'" in str(refused)
 
 
 _URL = "https://files.slack.com/files-pri/T1-F1/report"
@@ -84,21 +83,21 @@ _MISSING = object()
 # What a file of each type is sent as, `mpeg` and `mpg` sharing theirs. Of a
 # type Converse has no format for, or of none, it is sent as nothing.
 _SENT_AS: dict[object, tuple[Modality, str] | None] = {
-    "image/png": ("image", "png"),
-    "image/jpeg": ("image", "jpeg"),
-    "application/pdf": ("document", "pdf"),
-    "text/plain": ("document", "txt"),
-    "video/mp4": ("video", "mp4"),
-    "video/mpeg": ("video", "mpeg"),
     "image/bmp": None,
     "binary/octet-stream": None,
     _MISSING: None,
+    1: None,
 }
+for _name, (_modality, _mime_types) in CONVERSE_FORMATS.items():
+    for _mime_type in _mime_types:
+        _SENT_AS.setdefault(_mime_type, (_modality, _name))
 
 
 # A file's size, given the most its modality takes, and whether it fits.
 _SIZES: list[tuple[Callable[[int], object], bool]] = [
     (lambda most: _MISSING, False),
+    (lambda most: None, False),
+    (lambda most: "1024", False),
     (lambda most: 0, False),
     (lambda most: 1, True),
     (lambda most: most, True),
@@ -121,8 +120,8 @@ def test_a_file_is_taken_when_its_type_and_size_can_be_sent():
         _SENT_AS.items(),
         _SIZES,
         _MODALITY_SETS,
-        ("F1.jpg", "月次 レポート.pdf", None),
-        (False, True, _MISSING),
+        ("F1.jpg", "月次 レポート.pdf", None, _MISSING, 1),
+        (False, True, _MISSING, "false", 0),
     ):
         most = MAX_BYTES_BY_MODALITY[sent[0]] if sent else 1_000
         file = _entry(
@@ -147,7 +146,7 @@ def test_a_file_is_taken_when_its_type_and_size_can_be_sent():
             url=_URL,
             modality=modality,
             format=file_format,
-            name=name,
+            name=name if isinstance(name, str) else None,
             # Only a file Slack marks as not editable is taken as fixed: a
             # snippet changes under the same ID when edited.
             editable=editable is not False,
@@ -160,6 +159,12 @@ def test_a_file_that_cannot_be_downloaded_is_not_taken():
         {"id": "F1", "mode": "tombstone"},
         {"id": "F1", "mode": "file_access", "file_access": "check_file_info"},
         {**_file("F1", "image/png"), "url_private": "https://example.com/F1"},
+        # What does not say which file it is, or where.
+        *(
+            _entry(**{**_file("F1", "image/png"), field: value})
+            for field, value in product(("id", "url_private"), (_MISSING, None, 1))
+        ),
+        {},
     ):
         for most in ({}, MAX_BYTES_BY_MODALITY):
             assert (
@@ -202,6 +207,9 @@ _ON_ANOTHER = [
     "https://slack.com.evil.example/report",
     "//files.slack.com/report",
     "files.slack.com/report",
+    "",
+    # No URL at all.
+    "https://[files.slack.com/report",
 ]
 
 
@@ -234,6 +242,8 @@ _OTHER_REPLIES = [
     {"user": "U_BOT", "files": [_POOL["D1"]]},
     {"user": "U1", "bot_id": "B1", "files": [_POOL["D1"]]},
     {"user": "U1", "files": None},
+    {"user": "U1", "files": "x"},
+    {"user": "U1", "files": ["x"]},
     {"user": "U1", "text": "hi"},
 ]
 
@@ -273,7 +283,7 @@ def test_each_modality_takes_the_newest_files_its_slots_hold():
                     if "bot_id" not in reply
                     and (bot_user_id is None or reply["user"] != bot_user_id)
                     for file in reply.get("files") or []
-                    for selection in alone[id(file)]
+                    for selection in alone.get(id(file), [])
                 ]
                 # Each file once, in the order first shown, as it is
                 # selected alone.
@@ -328,22 +338,24 @@ def test_a_format_is_told_by_its_type_among_the_modalities_allowed():
 
 
 def test_the_files_of_people_are_listed_those_of_the_newest_reply_first():
-    people = [
-        ({"user": "U1", "files": ["a", "b"]}, ["a", "b"]),
+    a, b, c, d, e = ({"id": f"F{n}"} for n in range(5))
+    people: list[tuple[dict, list[dict]]] = [
+        ({"user": "U1", "files": [a, b]}, [a, b]),
         ({"user": "U2", "files": []}, []),
         ({"user": "U2"}, []),
         ({"user": "U2", "files": None}, []),
-        ({"files": ["c"]}, ["c"]),
+        ({"user": "U2", "files": "x"}, []),
+        ({"files": ["x", c, None]}, [c]),
     ]
-    others: list[tuple[dict, list[str]]] = [
-        ({"user": "U_BOT", "files": ["d"]}, []),
-        ({"user": "U3", "bot_id": "B1", "files": ["e"]}, []),
+    others: list[tuple[dict, list[dict]]] = [
+        ({"user": "U_BOT", "files": [d]}, []),
+        ({"user": "U3", "bot_id": "B1", "files": [e]}, []),
     ]
     for thread in permutations([*people, *others], 4):
         replies = [reply for reply, _ in thread]
         listed = _files_from_people(replies, "U_BOT")
-        assert listed == [name for _, names in reversed(thread) for name in names]
+        assert listed == [file for _, files in reversed(thread) for file in files]
         # With the bot's ID unknown, its reply is anyone's, and an app's is not.
         listed = _files_from_people(replies, None)
-        assert ("d" in listed) == (others[0] in thread)
-        assert "e" not in listed
+        assert (d in listed) == (others[0] in thread)
+        assert e not in listed

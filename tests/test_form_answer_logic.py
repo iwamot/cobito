@@ -3,21 +3,26 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import permutations, product
+from typing import Never, cast
 from zoneinfo import ZoneInfo
 
 from form_samples import LIMITS, MARKUP, as_slack_shows, field_of
 
 from cobito._form_answer_logic import (
     FormValue,
+    _all_chosen,
     _check_count,
     _check_length,
     _check_number,
+    _chosen,
     _input_in,
     _is_within,
+    _nothing_read,
     _Problem,
     _read_field,
     _shown_value,
     _typed_number,
+    _written_moment,
     describe_answer,
     read_form,
 )
@@ -94,6 +99,54 @@ def test_an_input_is_read_as_its_kind_or_as_nothing_when_nobody_filled_it():
         limited = field_of(kind, choices=CHOICES, min_items=1, min_length=1, minimum=1)
         for empty in ({}, *unfilled):
             assert _read_field(limited, empty, zone=UTC) is None
+
+
+# What no input of Slack's holds.
+ODD: list[object] = [
+    None,
+    "x",
+    "",
+    0.5,
+    True,
+    [],
+    ["x"],
+    {},
+    {"value": None},
+    {"value": 0},
+    {"value": "x"},
+    {"value": "-1"},
+    {"value": "3"},
+    {"value": "9" * 5000},
+]
+
+
+def test_what_an_input_cannot_hold_is_no_answer():
+    for kind, filled, _, _ in READ:
+        [key] = filled
+        asked = field_of(kind, choices=CHOICES)
+        for odd in ODD:
+            # Text is one thing that text, a number and a date can be.
+            if key != "selected_option" and odd == "x":
+                continue
+            for given in (odd, [odd]) if key == "selected_options" else (odd,):
+                assert _read_field(asked, {key: given}, zone=UTC) is None, (kind, given)
+
+
+def test_an_option_is_the_choice_at_its_place():
+    asked = field_of("choices", choices=CHOICES)
+    for place, choice in enumerate(CHOICES):
+        assert _chosen(asked, {"value": str(place)}) == choice.value
+    for odd in ODD:
+        assert _chosen(asked, odd) is None
+        assert _all_chosen(asked, odd) == []
+        assert _all_chosen(asked, [odd, {"value": "1"}, odd]) == ["b"]
+
+
+def test_a_moment_is_written_unless_it_is_none():
+    assert _written_moment(0, UTC) == "1970-01-01T00:00:00Z"
+    assert _written_moment(0, ZoneInfo("Asia/Tokyo")) == "1970-01-01T09:00:00+09:00"
+    for odd in (*ODD, 10**12, 10**400, -(10**15)):
+        assert _written_moment(odd, UTC) is None
 
 
 def test_options_are_read_in_the_order_they_were_picked():
@@ -185,12 +238,18 @@ def test_what_is_no_number_of_the_kind_is_told_what_is():
 def test_a_press_says_something_of_a_block_only_where_slack_puts_it():
     said = {"type": "plain_text_input", "value": "Hi"}
     assert _input_in({"values": {"q1.0": {"answer": said}}}, "q1.0") == said
-    for state in (
+    states: tuple[object, ...] = (
+        None,
+        "x",
         {},
+        {"values": None},
         {"values": {}},
         {"values": {"q1.1": {"answer": said}}},
+        {"values": {"q1.0": None}},
         {"values": {"q1.0": {}}},
-    ):
+        {"values": {"q1.0": {"answer": None}}},
+    )
+    for state in states:
         assert _input_in(state, "q1.0") == {}
 
 
@@ -247,12 +306,13 @@ def test_every_problem_is_told_at_once_or_else_every_answer_read():
 def test_a_form_is_read_in_the_time_zone_given_or_else_in_utc():
     state = {"values": {"q1.0": {"value": {"selected_date_time": 1_797_195_600}}}}
     form = Form((field_of("date_time"),))
-    for zone, written in (
-        (None, "2026-12-13T21:00:00Z"),
-        ("Asia/Tokyo", "2026-12-14T06:00:00+09:00"),
+    written = {"f": "2026-12-13T21:00:00Z"}
+    assert read_form(form, form_id="q1", state=state) == written
+    for zone, there in (
+        (UTC, written),
+        (ZoneInfo("Asia/Tokyo"), {"f": "2026-12-14T06:00:00+09:00"}),
     ):
-        read = read_form(form, form_id="q1", state=state, time_zone=zone)
-        assert read == {"f": written}
+        assert read_form(form, form_id="q1", state=state, time_zone=zone) == there
 
 
 def test_an_answer_is_described_by_its_labels_a_line_a_field_in_form_order():
@@ -294,3 +354,12 @@ def test_an_answer_shows_as_typed_whatever_markup_it_holds():
             f"*{title}*: {value}",
             f"*{title}*: {label}, {value}",
         ]
+
+
+def test_a_field_of_no_kind_there_is_reads_as_left_empty():
+    for unknown in ("x", "Number", "", None, 1):
+        kind = cast("Never", unknown)
+        assert _nothing_read(kind) is None
+        asked = field_of(kind)
+        for element in ({}, {"value": "1"}, {"value": "x"}, {"selected_date": "x"}):
+            assert _read_field(asked, element, zone=UTC) is None

@@ -21,10 +21,15 @@ outside Slack: the bot's replies that a try would open on are dropped with it.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import re
+from collections.abc import Mapping
 
 from cobito._events_logic import is_own_post
+from cobito._fields_logic import fields_in, text_in
 from cobito._replies_logic import is_bot_reply, start_on_a_person
+
+# A Slack timestamp: seconds, and mostly a fraction.
+_TS = re.compile(r"[0-9]{1,20}(\.[0-9]+)?")
 
 
 def history_cut_metadata(oldest_ts: str, *, event_type: str) -> dict:
@@ -64,7 +69,11 @@ def apply_history_cut(
     oldest = _latest_cut(replies, bot_user_id, event_type)
     if oldest is None:
         return replies
-    kept = [reply for reply in replies if _ts_key(reply["ts"]) >= oldest]
+    kept = [
+        reply
+        for reply in replies
+        if (ts := _ts_in(reply, "ts")) is not None and ts >= oldest
+    ]
     return start_on_a_person(kept, bot_user_id=bot_user_id)
 
 
@@ -75,14 +84,30 @@ def _latest_cut(
     for reply in reversed(replies):
         if not is_own_post(bot_user_id, reply):
             continue
-        metadata = reply.get("metadata") or {}
-        if metadata.get("event_type") == event_type:
-            return _ts_key(metadata["event_payload"]["oldest_ts"])
+        metadata = fields_in(reply, "metadata")
+        if metadata.get("event_type") != event_type:
+            continue
+        oldest = _ts_in(fields_in(metadata, "event_payload"), "oldest_ts")
+        if oldest is not None:
+            return oldest
     return None
 
 
-def _ts_key(ts: str) -> tuple[int, int]:
-    """Order Slack timestamps as numbers rather than as text."""
+def _ts_in(data: Mapping, key: str) -> tuple[int, int] | None:
+    """Read a field that holds a Slack timestamp; None when there is none there."""
+    ts = text_in(data, key)
+    return None if ts is None else _ts_key(ts)
+
+
+def _is_ts(value: str) -> bool:
+    """Tell whether text is written as a Slack timestamp."""
+    return _TS.fullmatch(value) is not None
+
+
+def _ts_key(ts: str) -> tuple[int, int] | None:
+    """Order Slack timestamps as numbers rather than as text; None for no timestamp."""
+    if not _is_ts(ts):
+        return None
     seconds, _, fraction = ts.partition(".")
     return int(seconds), int(fraction.ljust(6, "0")[:6]) if fraction else 0
 
@@ -111,6 +136,7 @@ def drop_older_replies(
             to drop.
     """
     starts = _possible_starts(replies, bot_user_id)
+    start = 0
     total, following = 1, 2
     for _ in range(attempt):
         if not starts:
@@ -145,12 +171,11 @@ def _possible_starts(replies: list[dict], bot_user_id: str | None) -> list[int]:
 
 
 def try_after_failure(
-    error: Exception,
     replies: list[dict],
     *,
     failed: int,
     arrived: bool,
-    resendable: Callable[[Exception], bool] | None,
+    resendable: bool,
     bot_user_id: str | None,
     event_type: str,
 ) -> tuple[list[dict], dict | None] | None:
@@ -163,41 +188,28 @@ def try_after_failure(
     has started, nor after a failure that is not worth it.
 
     Args:
-        error (Exception): What the try failed with.
         replies (list[dict]): The conversation, as Slack replies in
             chronological order.
         failed (int): How many tries have failed so far.
         arrived (bool): Whether anything of the reply arrived before that.
-        resendable (Callable[[Exception], bool] | None): Whether a failure is
-            worth another try; every one is when omitted.
+        resendable (bool): Whether the failure is worth another try.
         bot_user_id (str | None): The bot's own user ID.
         event_type (str): The app's metadata event type for cuts.
 
     Returns:
         tuple[list[dict], dict | None] | None: The replies to send, and the
             metadata recording where they were cut, which is None for the
-            whole conversation; or None when nothing is to be sent.
+            whole conversation and for one that opens on a reply without a
+            timestamp; or None when nothing is to be sent.
     """
-    if arrived or (resendable is not None and not resendable(error)):
+    if arrived or not resendable:
         return None
-    if failed == 1:
+    if failed <= 1:
         return replies, None
     shorter = drop_older_replies(replies, bot_user_id=bot_user_id, attempt=failed - 1)
     if shorter is None:
         return None
-    return shorter, history_cut_metadata(shorter[0]["ts"], event_type=event_type)
-
-
-def starts_reply(event: object, counts: Callable[[object], bool] | None) -> bool:
-    """
-    Tell whether an event of a reply's stream counts as the reply having started.
-
-    Args:
-        event (object): The event.
-        counts (Callable[[object], bool] | None): The app's word on it; every
-            event counts when it has none.
-
-    Returns:
-        bool: True if the reply has started with it.
-    """
-    return counts is None or counts(event)
+    ts = text_in(shorter[0], "ts")
+    if ts is None:
+        return shorter, None
+    return shorter, history_cut_metadata(ts, event_type=event_type)
