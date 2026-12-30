@@ -4,11 +4,15 @@ from collections.abc import Mapping
 
 import aiohttp
 import pytest
+from aiohttp.client_reqrep import ConnectionKey
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from cobito._errors_logic import error_reason, may_have_gone_through
+
+# Where a connection was to be made to.
+KEY = ConnectionKey("slack.com", 443, True, True, None, None, None)
 
 
 def _error(data: Mapping[str, object] | str | None) -> SlackApiError:
@@ -47,6 +51,8 @@ def test_an_error_without_an_answer_of_slack_has_no_reason():
     # slack_sdk attaches aiohttp's own response when the body was not JSON.
     for response in (None, object(), {"error": "msg_too_long"}, "msg_too_long"):
         assert error_reason(SlackApiError("msg_too_long", response)) is None
+    for error in (TimeoutError("msg_too_long"), SlackRequestError("msg_too_long")):
+        assert error_reason(error) is None
 
 
 def test_only_what_slack_refused_is_sure_not_to_have_gone_through():
@@ -61,6 +67,10 @@ def test_only_what_slack_refused_is_sure_not_to_have_gone_through():
     for reason in refusals:
         error = _error({"ok": False, "error": reason})
         assert not may_have_gone_through(error), reason
+    # Nothing is sent without a connection.
+    unconnected = aiohttp.ClientConnectorError(KEY, OSError("refused"))
+    for error in (unconnected, aiohttp.ConnectionTimeoutError()):
+        assert not may_have_gone_through(error), error
     # The SDK's own refusal of a call, which it does not send.
     assert not may_have_gone_through(SlackRequestError("Cannot append to stream"))
 

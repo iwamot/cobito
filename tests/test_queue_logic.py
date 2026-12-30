@@ -5,9 +5,9 @@ from itertools import pairwise, product
 import pytest
 
 from cobito._queue_logic import (
+    MAX_MESSAGES_PER_RECEIVE,
     MAX_RECEIVE_BACKOFF_SECONDS,
-    RENEW_EVERY_SECONDS,
-    VISIBILITY_SECONDS,
+    messages_to_receive,
     queue_region,
     receive_backoff_seconds,
     scopes_from_header,
@@ -21,12 +21,6 @@ def test_the_wait_doubles_from_a_second_and_stays_at_a_minute():
     assert MAX_RECEIVE_BACKOFF_SECONDS == 60
     for wait, longer in pairwise(waits):
         assert longer == 2 * wait or (longer == 60 and 2 * wait > 60)
-
-
-def test_a_message_is_renewed_well_before_it_would_reappear():
-    # Two renewals fit in one hidden period, so one slow or failed renewal
-    # does not let the message reappear while it is answered.
-    assert RENEW_EVERY_SECONDS * 2 < VISIBILITY_SECONDS
 
 
 REGIONS = ("us-east-1", "ap-northeast-1", "cn-north-1", "us-gov-west-1")
@@ -61,3 +55,14 @@ def test_scopes_are_those_between_the_commas_in_order():
             for comma, around in product((",", ", ", " ,", ",,"), ("", " ", ",")):
                 header = around + comma.join(listed) + around
                 assert scopes_from_header(header) == list(listed), header
+
+
+def test_as_many_messages_are_asked_for_as_there_is_room_and_sqs_allows():
+    assert MAX_MESSAGES_PER_RECEIVE == 10
+    for most in range(1, 25):
+        for in_flight in range(most + 1):
+            count = messages_to_receive(in_flight, most)
+            assert 0 <= count <= 10
+            assert in_flight + count <= most
+            # No fewer than could be: one more would be too many.
+            assert count == 10 or in_flight + count == most

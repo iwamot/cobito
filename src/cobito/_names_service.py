@@ -11,17 +11,17 @@ from __future__ import annotations
 import logging
 from collections.abc import Collection
 
-from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
-from cobito._errors_logic import error_reason
-from cobito._thread_logic import pick_display_name
+from cobito._names_logic import (
+    KnownNames,
+    is_worth_looking_up,
+    names_of,
+    with_failure,
+    with_user,
+)
 
 logger = logging.getLogger(__name__)
-
-# users.info answers that will not change however often they are asked:
-# the ID names nobody the bot can see.
-_LASTING_MISSES = frozenset({"user_not_found"})
 
 
 class DisplayNames:
@@ -35,72 +35,7 @@ class DisplayNames:
     """
 
     def __init__(self) -> None:
-        self._names: dict[str, str] = {}
-        self._unnamed: set[str] = set()
-        self._readable = True
-
-    def known(self, user_ids: Collection[str]) -> dict[str, str]:
-        """
-        Give the names already found for these IDs.
-
-        Args:
-            user_ids (Collection[str]): Slack IDs.
-
-        Returns:
-            dict[str, str]: Names by Slack ID, for those that have one.
-        """
-        return {uid: self._names[uid] for uid in user_ids if uid in self._names}
-
-    def to_look_up(self, user_ids: Collection[str]) -> list[str]:
-        """
-        Say which of these IDs are still worth a users.info call.
-
-        Args:
-            user_ids (Collection[str]): Slack IDs.
-
-        Returns:
-            list[str]: The IDs neither named nor known to have no name, in
-                the order given; none once lookups have stopped.
-        """
-        if not self._readable:
-            return []
-        return [
-            uid
-            for uid in dict.fromkeys(user_ids)
-            if uid not in self._names and uid not in self._unnamed
-        ]
-
-    def remember(self, user_id: str, name: str | None) -> None:
-        """
-        Keep what a lookup found.
-
-        Args:
-            user_id (str): The Slack ID looked up.
-            name (str | None): Its name, or None when it has none to find.
-
-        Returns:
-            None
-        """
-        if name is None:
-            self._unnamed.add(user_id)
-        else:
-            self._names[user_id] = name
-
-    def remember_failure(self, user_id: str, error: str | None) -> None:
-        """
-        Keep what a failed lookup says, where it says something lasting.
-
-        Args:
-            user_id (str): The Slack ID looked up.
-            error (str | None): The `error` Slack answered with, if any.
-
-        Returns:
-            None
-        """
-        if error == "missing_scope":
-            self._readable = False
-        elif error in _LASTING_MISSES:
-            self._unnamed.add(user_id)
+        self._known = KnownNames()
 
     async def fetch(
         self, client: AsyncWebClient, user_ids: Collection[str]
@@ -120,17 +55,17 @@ class DisplayNames:
         Returns:
             dict[str, str]: Names by Slack ID, for those that have one.
         """
-        for user_id in self.to_look_up(user_ids):
-            try:
-                user = (await client.users_info(user=user_id))["user"]
-            except SlackApiError as error:
-                self.remember_failure(user_id, error_reason(error))
-                logger.debug("Failed to look up %s", user_id, exc_info=True)
-                if not self._readable:
-                    break
-                continue
-            except Exception:
-                logger.debug("Failed to look up %s", user_id, exc_info=True)
-                continue
-            self.remember(user_id, pick_display_name(user))
-        return self.known(user_ids)
+        for user_id in dict.fromkeys(user_ids):
+            if is_worth_looking_up(self._known, user_id):
+                await self._look_up(client, user_id)
+        return names_of(self._known, user_ids)
+
+    async def _look_up(self, client: AsyncWebClient, user_id: str) -> None:
+        """Look one up, and remember what that tells."""
+        try:
+            found = await client.users_info(user=user_id)
+        except Exception as error:
+            logger.debug("Failed to look up %s", user_id, exc_info=True)
+            self._known = with_failure(self._known, user_id, error)
+        else:
+            self._known = with_user(self._known, user_id, found["user"])

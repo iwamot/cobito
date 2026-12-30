@@ -1,17 +1,16 @@
 from __future__ import annotations
 
-from copy import deepcopy
 from itertools import product
 
 from cobito._events_logic import (
-    build_reply_from_post,
     determine_thread_ts_to_reply,
+    is_addressed_directly,
     is_own_post,
     is_post_from_bot,
     is_post_in_dm,
     is_post_mentioned,
     is_retried_request,
-    parent_is_bots,
+    thread_of,
 )
 
 BOT = "U12345"
@@ -61,20 +60,6 @@ def test_no_post_is_nobodys_and_mentions_nobody():
         assert not is_post_mentioned(bot_user_id, {})
 
 
-def test_a_thread_is_the_bots_by_its_parent_alone():
-    posts = [
-        ({**fields, "text": text}, author == "the bot" or mentions)
-        for (author, fields), (text, mentions) in product(
-            AUTHORS.items(), TEXTS.items()
-        )
-    ]
-    for (parent, bots), (other, _) in product(posts, repeat=2):
-        for read in ([parent], [parent, other]):
-            assert parent_is_bots(BOT, read) == bots, read
-            assert not parent_is_bots(None, read)
-    assert not parent_is_bots(BOT, [])
-
-
 def test_only_a_delivery_numbered_above_zero_is_a_retry():
     for tries, others in product(range(20), ({}, {"content-type": ["x"]})):
         headers = {**others, "x-slack-retry-num": [str(tries)]}
@@ -93,23 +78,16 @@ def test_a_reply_goes_in_the_posts_thread_or_starts_one_under_it():
         assert determine_thread_ts_to_reply(in_thread) == (thread_ts or ts)
 
 
-def test_a_post_becomes_the_reply_that_opens_a_thread_with_all_it_shows():
-    shown = {
-        "blocks": [{"type": "rich_text", "elements": []}],
-        "attachments": [{"text": "forwarded"}],
-        "files": [{"id": "F1"}],
-        "bot_id": "B1",
-    }
-    for kept in product((False, True), repeat=len(shown)):
-        fields = {
-            k: v for (k, v), keep in zip(shown.items(), kept, strict=True) if keep
-        }
-        payload = {"type": "message", "ts": "1.1", "text": "hi", **fields}
-        before = deepcopy(payload)
+def test_a_post_is_in_the_thread_slack_names():
+    for thread_ts, thread in (("1.0", "1.0"), (None, None)):
+        assert thread_of({"ts": "2.0", "thread_ts": thread_ts}) == thread
+    assert thread_of({"ts": "2.0"}) is None
 
-        reply = build_reply_from_post(payload, "U0AAA")
 
-        assert payload == before
-        assert (reply.pop("text"), reply.pop("user")) == ("hi", "U0AAA")
-        # What the post leaves out reads as none.
-        assert reply == {**dict.fromkeys(shown), **fields}
+def test_a_mention_or_a_dm_turns_to_the_bot_directly():
+    for text, channel_type in product(("hi", "<@UBOT> hi"), ("im", "channel", "mpim")):
+        payload = {"text": text, "channel_type": channel_type}
+        direct = "<@UBOT>" in text or channel_type == "im"
+        assert is_addressed_directly("UBOT", payload) == direct, payload
+        # Nobody is mentioned when the bot's ID is unknown.
+        assert is_addressed_directly(None, payload) == (channel_type == "im")

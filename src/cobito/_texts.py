@@ -10,9 +10,9 @@ from __future__ import annotations
 # carry internals, so the thread gets only this pointer.
 REPLY_FAILURE_TEXT = ":warning: Failed to reply. Please check the app logs."
 
-# Appended to a reply a shutdown cut off. Unlike the failure above, this one
-# lands under the half-written answer it interrupted, so it says the answer
-# is unfinished as well as why.
+# For a reply a shutdown cut off. It lands under the half-written answer it
+# interrupted, where there is one, so it says the answer is unfinished as well
+# as why.
 SHUTDOWN_TEXT = (
     ":warning: The app is shutting down. This reply is incomplete — please try again."
 )

@@ -2,7 +2,19 @@ from __future__ import annotations
 
 from itertools import product
 
-from cobito._stream_logic import open_fence, split_point
+from cobito._markdown_logic import (
+    _ends_in_blank_line,
+    note_after_reply,
+    open_fence,
+    split_point,
+)
+
+
+def test_a_note_is_a_paragraph_of_its_own_after_what_was_written():
+    for before in ("", "A sentence stopped wh", "A line\n"):
+        *_, last = (before + note_after_reply("The note.")).split("\n\n")
+        assert last.strip("\n") == "The note."
+
 
 # Lines a reply is made of: prose, blank lines, table rows, fences that open
 # (with and without a language, indented, wider) and fences that only close,
@@ -44,6 +56,8 @@ def test_open_fence_follows_every_document_of_up_to_four_lines():
         for lines in product(LINES, repeat=n):
             text = "".join(line + "\n" for line in lines)
             assert open_fence(text) == reference_open_fence(list(lines)), text
+            # Lines may end as Windows has them.
+            assert open_fence(text.replace("\n", "\r\n")) == open_fence(text), text
             # A last line still on its way does not count yet.
             for partial in LINES:
                 assert open_fence(text + partial) == open_fence(text), (text, partial)
@@ -72,43 +86,41 @@ def test_a_code_block_opens_and_closes_as_commonmark_has_it():
             assert open_fence(text) == (None if closes else opener), text
 
 
-def test_a_line_of_inline_code_does_not_make_the_reply_reopen_a_block():
-    for code in ("```x``` is code", "```` a ``` b ````", "``` ```"):
-        sent = f"{code}\n"
-        # Outside a block, the message ends at a blank line and not before.
-        assert split_point(sent, "more\n\nrest", 1) == (len("more\n\n"), None)
+# Replies, `¶` standing wherever a message may end once it is long enough.
+DOCUMENTS = [
+    "One line.\nAnother.\n\n¶Next.\n",
+    "| a | b |\n| - | - |\n| 1 | 2 |\n\n¶After the table.",
+    "Text.\n```py\n¶one\n¶\n¶two\n¶```\n\n¶After.",
+    "```\n¶~~~\n¶```\nText right after.\n\n¶",
+    "Blank to the eye.\n  \t\n¶Next.",
+    "Windows.\r\nLines.\r\n\r\n¶Next.\r\n",
+    # Inline code opens no block to break in.
+    "```x``` is code\nmore\n\n¶Next.\nrest\n",
+    "No break at all",
+]
 
 
-def reference_split_point(sent: str, incoming: str, limit: int):
-    """The first end, by trying every one, that is long enough and ends a
-    blank line outside a code block or any line inside one."""
-    text = sent + incoming
-    for k in range(len(incoming) + 1):
-        end = len(sent) + k
-        head = text[:end]
-        if len(head) < limit or not head.endswith("\n"):
-            continue
-        fence = open_fence(head)
-        if fence is not None or head.endswith("\n\n"):
-            return k, fence
-    return None
+def test_a_message_ends_at_the_first_place_it_may_once_it_is_long_enough():
+    for document in DOCUMENTS:
+        *parts, last = document.split("¶")
+        text = "".join([*parts, last])
+        places = [len("".join(parts[: n + 1])) for n in range(len(parts))]
+        for sent, limit in product(range(len(text)), range(1, len(text) + 2)):
+            ends = [place for place in places if place >= max(sent, limit)]
+            assert split_point(text[:sent], text[sent:], limit) == (
+                ends[0] - sent if ends else None
+            ), (text, sent, limit)
 
 
-def test_split_point_is_the_first_safe_break_past_the_limit():
-    pieces = ["a", "\n", "\n\n", "```\n", "```py\n", "| r |\n", "b\n\nc"]
-    checked = 0
-    for sent_parts in product(pieces, repeat=3):
-        sent = "".join(sent_parts)
-        for incoming_parts in product(pieces, repeat=2):
-            incoming = "".join(incoming_parts)
-            for limit in [0, 1, 3, len(sent), len(sent) + 2, len(sent + incoming) + 1]:
-                saved = (sent, incoming)
-                got = split_point(sent, incoming, limit)
-                assert got == reference_split_point(sent, incoming, limit), (
-                    sent,
-                    incoming,
-                    limit,
-                )
-                assert (sent, incoming) == saved
-                checked += 1
-    assert checked > 10_000
+def test_a_line_is_blank_when_nothing_shows_in_it():
+    for before, (line, blank) in product(
+        ("", "text\n", "\n"),
+        (
+            ("\n", True),
+            (" \t\n", True),
+            ("\r\n", True),
+            ("a\n", False),
+            (" .\n", False),
+        ),
+    ):
+        assert _ends_in_blank_line(before + line) == blank, (before, line)

@@ -10,15 +10,11 @@ runs nobody answers too.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from uuid import uuid4
 
-from cobito._file_cache_service import S3Client
-
-# The one prefix the runs are kept under, for permissions and lifecycle
-# rules to name.
-PAUSED_RUN_KEY_PREFIX = "paused-runs/"
+from cobito._paused_runs_logic import paused_run_key
+from cobito._s3_service import S3Client, read_object, write_object
 
 
 class S3PausedRuns:
@@ -45,13 +41,13 @@ class S3PausedRuns:
         Returns:
             str: The key it is kept under.
         """
-        key = f"{PAUSED_RUN_KEY_PREFIX}{uuid4()}.json"
-        await asyncio.to_thread(
-            self._s3.put_object,
-            Bucket=self._bucket,
-            Key=key,
-            Body=json.dumps(run).encode("utf-8"),
-            ContentType="application/json",
+        key = paused_run_key(str(uuid4()))
+        await write_object(
+            self._s3,
+            bucket=self._bucket,
+            key=key,
+            content=json.dumps(run).encode("utf-8"),
+            content_type="application/json",
         )
         return key
 
@@ -65,8 +61,4 @@ class S3PausedRuns:
         Returns:
             object: The run, as it was kept.
         """
-
-        def get() -> bytes:
-            return self._s3.get_object(Bucket=self._bucket, Key=key)["Body"].read()
-
-        return json.loads(await asyncio.to_thread(get))
+        return json.loads(await read_object(self._s3, bucket=self._bucket, key=key))

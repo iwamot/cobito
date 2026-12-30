@@ -29,6 +29,21 @@ MAX_MESSAGES_PER_RECEIVE = 10
 MAX_RECEIVE_BACKOFF_SECONDS = 60
 
 
+def messages_to_receive(in_flight: int, max_in_flight: int) -> int:
+    """
+    Say how many messages to ask the queue for.
+
+    Args:
+        in_flight (int): The messages being answered.
+        max_in_flight (int): The most to be answered at once.
+
+    Returns:
+        int: As many as there is room for and one receive takes; 0 when there
+            is no room.
+    """
+    return min(max_in_flight - in_flight, MAX_MESSAGES_PER_RECEIVE)
+
+
 def receive_backoff_seconds(failures: int) -> int:
     """
     Say how long to wait after a run of failed receives.

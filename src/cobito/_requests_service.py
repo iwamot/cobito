@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from slack_sdk.web.async_client import AsyncWebClient
 
-from cobito._requests_logic import QueuedRequest, opening_text
-from cobito._thread_logic import OPENING_METADATA
+from cobito._replies_logic import OPENING_METADATA
+from cobito._requests_logic import QueuedRequest, opening_text, thread_of_answer
 
 
 async def post_opening(client: AsyncWebClient, request: QueuedRequest) -> str:
@@ -31,4 +31,4 @@ async def post_opening(client: AsyncWebClient, request: QueuedRequest) -> str:
         thread_ts=request.thread_ts,
         metadata=OPENING_METADATA,
     )
-    return request.thread_ts or response["ts"]
+    return thread_of_answer(request, response["ts"])

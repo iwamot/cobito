@@ -6,14 +6,15 @@ import logging
 
 from slack_sdk.web.async_client import AsyncWebClient
 
-from cobito._events_logic import (
+from cobito._events_logic import is_addressed_directly, thread_of
+from cobito._threads_logic import (
     MAX_THREAD_REPLIES,
+    awaits_file_info,
     build_reply_from_post,
-    is_post_in_dm,
-    is_post_mentioned,
     parent_is_bots,
+    with_files,
+    with_newest,
 )
-from cobito._thread_logic import awaits_file_info
 
 logger = logging.getLogger(__name__)
 
@@ -66,10 +67,9 @@ class ParentMentions:
         Returns:
             None
         """
-        key = (channel_id, thread_ts)
-        if key not in self._mentioned and len(self._mentioned) >= self._max_size:
-            del self._mentioned[next(iter(self._mentioned))]
-        self._mentioned[key] = mentioned
+        self._mentioned = with_newest(
+            self._mentioned, (channel_id, thread_ts), mentioned, size=self._max_size
+        )
 
 
 async def is_addressed_to_bot(
@@ -99,17 +99,17 @@ async def is_addressed_to_bot(
     Returns:
         bool: True if the bot should answer the post.
     """
-    return (
-        is_post_mentioned(bot_user_id, payload)
-        or is_post_in_dm(payload)
-        or await _is_bots_thread(
-            client,
-            payload,
-            channel_id=channel_id,
-            bot_user_id=bot_user_id,
-            parent_mentions=parent_mentions,
-        )
-    )
+    if is_addressed_directly(bot_user_id, payload):
+        return True
+    thread_ts = thread_of(payload)
+    if thread_ts is None:
+        return False
+    found = parent_mentions.get(channel_id, thread_ts)
+    if found is not None:
+        return found
+    is_bots = await _is_bots_thread(client, channel_id, thread_ts, bot_user_id)
+    parent_mentions.remember(channel_id, thread_ts, is_bots)
+    return is_bots
 
 
 async def get_replies(
@@ -142,14 +142,9 @@ async def get_replies(
     Returns:
         list[dict]: The replies, in chronological order.
     """
-    thread_ts = payload.get("thread_ts")
-    if not isinstance(thread_ts, str):
-        reply = build_reply_from_post(payload, user_id)
-        if reply["files"]:
-            reply["files"] = [
-                await _with_file_info(client, file) for file in reply["files"]
-            ]
-        return [reply]
+    thread_ts = thread_of(payload)
+    if thread_ts is None:
+        return [await _read_post(client, payload, user_id)]
     response = await client.conversations_replies(
         channel=channel_id,
         ts=thread_ts,
@@ -159,7 +154,14 @@ async def get_replies(
     return response.get("messages", [])
 
 
-async def _with_file_info(client: AsyncWebClient, file: object) -> object:
+async def _read_post(client: AsyncWebClient, payload: dict, user_id: str) -> dict:
+    """Read a post outside a thread, its files looked up where that is needed."""
+    reply = build_reply_from_post(payload, user_id)
+    files = [await _with_file_info(client, file) for file in reply["files"] or []]
+    return with_files(reply, files)
+
+
+async def _with_file_info(client: AsyncWebClient, file: dict) -> dict:
     """
     Fill in a file that Slack's event tells by its ID alone.
 
@@ -176,23 +178,10 @@ async def _with_file_info(client: AsyncWebClient, file: object) -> object:
 
 
 async def _is_bots_thread(
-    client: AsyncWebClient,
-    payload: dict,
-    *,
-    channel_id: str,
-    bot_user_id: str | None,
-    parent_mentions: ParentMentions,
+    client: AsyncWebClient, channel_id: str, thread_ts: str, bot_user_id: str | None
 ) -> bool:
-    """Tell whether the thread's parent post mentions the bot or is the bot's own."""
-    thread_ts = payload.get("thread_ts")
-    if not isinstance(thread_ts, str):
-        return False
-    cached = parent_mentions.get(channel_id, thread_ts)
-    if cached is not None:
-        return cached
+    """Read a thread's parent post, and tell whether that makes the thread the bot's."""
     response = await client.conversations_history(
         channel=channel_id, latest=thread_ts, limit=1, inclusive=True
     )
-    bots = parent_is_bots(bot_user_id, response.get("messages", []))
-    parent_mentions.remember(channel_id, thread_ts, bots)
-    return bots
+    return parent_is_bots(bot_user_id, response.get("messages", []))
