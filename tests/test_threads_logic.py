@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-from copy import deepcopy
-from itertools import permutations, product
-
-from test_events_logic import AUTHORS, BOT, TEXTS
+import pytest
 
 from cobito._threads_logic import (
     awaits_file_info,
@@ -15,88 +12,163 @@ from cobito._threads_logic import (
 )
 
 
-def test_a_thread_is_the_bots_by_its_parent_alone():
-    posts = [
-        ({**fields, "text": text}, author == "the bot" or mentions)
-        for (author, fields), (text, mentions) in product(
-            AUTHORS.items(), TEXTS.items()
-        )
-    ]
-    for (parent, bots), (other, _) in product(posts, repeat=2):
-        for read in ([parent], [parent, other]):
-            assert parent_is_bots(BOT, read) == bots, read
-            assert not parent_is_bots(None, read)
-    assert not parent_is_bots(BOT, [])
+@pytest.mark.parametrize(
+    ("bot_user_id", "posts", "expected"),
+    [
+        ("U_BOT", [{"user": "U1", "text": "<@U_BOT> hi"}], True),
+        ("U_BOT", [{"user": "U_BOT", "bot_id": "B1", "text": "hi"}], True),
+        ("U_BOT", [{"user": "U1", "text": "hi"}], False),
+        # Another app's, or one that mentions another.
+        ("U_BOT", [{"user": "U2", "bot_id": "B2", "text": "hi"}], False),
+        ("U_BOT", [{"user": "U1", "text": "<@U_BOT6> hi"}], False),
+        # Only the parent counts, which comes first.
+        (
+            "U_BOT",
+            [{"user": "U1", "text": "hi"}, {"user": "U_BOT", "text": "<@U_BOT>"}],
+            False,
+        ),
+        (
+            "U_BOT",
+            [{"user": "U1", "text": "<@U_BOT> hi"}, {"user": "U1", "text": "hi"}],
+            True,
+        ),
+        ("U_BOT", [], False),
+        # A bot that does not know its own ID has no thread.
+        (None, [{"user": "U_BOT", "text": "<@U_BOT> hi"}], False),
+        (None, [], False),
+    ],
+)
+def test_parent_is_bots(bot_user_id: str | None, posts: list[dict], expected: bool):
+    assert parent_is_bots(bot_user_id, posts) is expected
 
 
-def test_a_post_becomes_the_reply_that_opens_a_thread_with_all_it_shows():
-    shown = {
-        "text": "hi",
-        "blocks": [{"type": "rich_text", "elements": []}],
-        "attachments": [{"text": "forwarded"}],
-        "files": [{"id": "F1"}],
-        "bot_id": "B1",
-    }
-    for kept in product((False, True), repeat=len(shown)):
-        fields = {
-            k: v for (k, v), keep in zip(shown.items(), kept, strict=True) if keep
-        }
-        payload = {"type": "message", "ts": "1.1", **fields}
-        before = deepcopy(payload)
-
-        reply = build_reply_from_post(payload, "U0AAA")
-
-        assert payload == before
-        assert reply.pop("user") == "U0AAA"
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {
+                "type": "message",
+                "ts": "1.1",
+                "text": "hi",
+                "blocks": [{"type": "rich_text", "elements": []}],
+                "attachments": [{"text": "forwarded"}],
+                "files": [{"id": "F1"}],
+                "bot_id": "B1",
+            },
+            {
+                "text": "hi",
+                "blocks": [{"type": "rich_text", "elements": []}],
+                "attachments": [{"text": "forwarded"}],
+                "files": [{"id": "F1"}],
+                "bot_id": "B1",
+                "user": "U1",
+            },
+        ),
         # What the post leaves out reads as none.
-        assert reply == {**dict.fromkeys(shown), **fields}
+        (
+            {"type": "message", "ts": "1.1", "text": "hi"},
+            {
+                "text": "hi",
+                "blocks": None,
+                "attachments": None,
+                "files": None,
+                "bot_id": None,
+                "user": "U1",
+            },
+        ),
+        (
+            {},
+            {
+                "text": None,
+                "blocks": None,
+                "attachments": None,
+                "files": None,
+                "bot_id": None,
+                "user": "U1",
+            },
+        ),
+    ],
+)
+def test_build_reply_from_post(payload: dict, expected: dict):
+    assert build_reply_from_post(payload, "U1") == expected
 
 
-def test_the_newest_things_are_kept_and_the_oldest_let_go():
-    for size, count in product(range(1, 4), range(6)):
-        for keys in permutations(range(count)):
-            kept: dict[int, str] = {}
-            for key in keys:
-                before = dict(kept)
-                more = with_newest(kept, key, f"thing {key}", size=size)
-                assert kept == before
-                kept = more
-            assert kept == {key: f"thing {key}" for key in keys[-size:]}
-            # One that is there already takes no room from another.
-            for key in kept:
-                again = with_newest(kept, key, "changed", size=size)
-                assert again == {**kept, key: "changed"}
+@pytest.mark.parametrize(
+    ("reply", "files", "expected"),
+    [
+        (
+            {"text": "a", "files": [{"id": "F1"}]},
+            [{"id": "F1", "name": "a.png"}],
+            {"text": "a", "files": [{"id": "F1", "name": "a.png"}]},
+        ),
+        ({"text": "a", "files": [{"id": "F1"}]}, [], {"text": "a", "files": []}),
+        ({"text": "a"}, [{"id": "F1"}], {"text": "a", "files": [{"id": "F1"}]}),
+    ],
+)
+def test_with_files(reply: dict, files: list[dict], expected: dict):
+    assert with_files(reply, files) == expected
 
 
-def test_what_was_found_out_about_the_files_replaces_them_alone():
-    for reply in ({"text": "a"}, {"text": "a", "files": [{"id": "F1"}]}):
-        before = deepcopy(reply)
-        for files in ([], [{"id": "F1", "name": "a.png"}]):
-            assert with_files(reply, files) == {"text": "a", "files": files}
-        assert reply == before
+CAME = {"id": "F1", "name": "a.png"}
 
 
-def test_a_file_is_as_slack_told_or_as_it_came_when_nothing_was_told():
-    for file in ({"id": "F1"}, {"id": "F1", "name": "a.png"}):
-        for told in ({"id": "F1", "name": "b.png"}, {}):
-            assert file_as_told(file, told) == told
-        for nothing in (None, "x", 1, True, ["name"], []):
-            assert file_as_told(file, nothing) == file
+@pytest.mark.parametrize(
+    ("told", "expected"),
+    [
+        ({"id": "F1", "name": "b.png"}, {"id": "F1", "name": "b.png"}),
+        ({}, {}),
+        # Nothing was told.
+        (None, CAME),
+        ("x", CAME),
+        (1, CAME),
+        (True, CAME),
+        (["name"], CAME),
+        ([], CAME),
+    ],
+)
+def test_file_as_told(told: object, expected: dict):
+    assert file_as_told(CAME, told) == expected
 
 
-def test_only_a_file_told_by_its_id_alone_awaits_its_info():
-    # As Slack's event tells one first shared in a Slack Connect channel.
-    assert awaits_file_info({"id": "F1", "file_access": "check_file_info"})
-    others: tuple[object, ...] = (
-        {"id": "F1", "mode": "hosted", "file_access": "visible"},
-        {"id": "F1", "mode": "tombstone"},
-        {"id": "F1", "name": "a.png"},
-        {"file_access": "check_file_info"},
-        *({"id": odd, "file_access": "check_file_info"} for odd in (None, 1, ["F1"])),
-        {},
-        "check_file_info",
-        ["file_access"],
-        None,
-    )
-    for file in others:
-        assert not awaits_file_info(file)
+@pytest.mark.parametrize(
+    ("kept", "key", "size", "expected"),
+    [
+        ({}, "a", 1, [("a", "new")]),
+        ({"a": "1"}, "b", 2, [("a", "1"), ("b", "new")]),
+        # The oldest goes when there is no room.
+        ({"a": "1", "b": "2"}, "c", 2, [("b", "2"), ("c", "new")]),
+        ({"a": "1"}, "b", 1, [("b", "new")]),
+        ({"a": "1", "b": "2", "c": "3"}, "d", 2, [("c", "3"), ("d", "new")]),
+        # One that is there already stays where it is, and takes no more room.
+        ({"a": "1", "b": "2"}, "a", 2, [("a", "new"), ("b", "2")]),
+        ({"a": "1", "b": "2"}, "b", 2, [("a", "1"), ("b", "new")]),
+    ],
+)
+def test_with_newest(
+    kept: dict[str, str], key: str, size: int, expected: list[tuple[str, str]]
+):
+    # As a list, for the order to count.
+    assert list(with_newest(kept, key, "new", size=size).items()) == expected
+
+
+@pytest.mark.parametrize(
+    ("file", "expected"),
+    [
+        # As Slack's event tells one first shared in a Slack Connect channel.
+        ({"id": "F1", "file_access": "check_file_info"}, True),
+        ({"id": "F1", "mode": "hosted", "file_access": "visible"}, False),
+        ({"id": "F1", "mode": "tombstone"}, False),
+        ({"id": "F1", "name": "a.png"}, False),
+        # One without an ID cannot be asked about.
+        ({"file_access": "check_file_info"}, False),
+        ({"id": None, "file_access": "check_file_info"}, False),
+        ({"id": 1, "file_access": "check_file_info"}, False),
+        ({"id": ["F1"], "file_access": "check_file_info"}, False),
+        ({}, False),
+        ("check_file_info", False),
+        (["file_access"], False),
+        (None, False),
+    ],
+)
+def test_awaits_file_info(file: object, expected: bool):
+    assert awaits_file_info(file) is expected

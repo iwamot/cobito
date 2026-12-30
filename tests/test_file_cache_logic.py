@@ -1,52 +1,29 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from itertools import product
+
+import pytest
 
 from cobito._file_cache_logic import (
-    FILE_KEY_PREFIX,
     cache_for,
     file_content_type,
     file_key,
     is_not_kept,
     s3_error_code,
 )
-from cobito._files_logic import CONVERSE_FORMATS, FileToFetch
+from cobito._files_logic import FileToFetch
 
 
-def _kept(
-    name: str | None = "chart.png", file_id: str = "F1", file_format: str = "png"
-) -> FileToFetch:
-    return FileToFetch(
-        file_id=file_id,
-        url=f"https://files.slack.com/files-pri/T1-{file_id}/chart.png",
+def _file(**given: object) -> FileToFetch:
+    base = FileToFetch(
+        file_id="F1",
+        url="https://files.slack.com/files-pri/T1-F1/chart.png",
         modality="image",
-        format=file_format,
-        name=name,
+        format="png",
+        name="chart.png",
         editable=False,
     )
-
-
-def test_every_file_is_kept_apart_under_its_workspace_and_ends_with_its_name():
-    keys: set[str] = set()
-    files = list(
-        product(
-            ("T1", "T2"),
-            ("F1", "F2"),
-            ("chart.png", "月次 レポート.png", "a/b.png", None),
-        )
-    )
-    for team_id, file_id, name in files:
-        key = file_key(team_id, _kept(name, file_id))
-
-        assert key.startswith(f"{FILE_KEY_PREFIX}{team_id}/")
-        # A file without a name is named by its ID.
-        assert key.endswith("/" + (name or file_id))
-        assert file_key(team_id, _kept("", file_id)) == file_key(
-            team_id, _kept(None, file_id)
-        )
-        keys.add(key)
-    assert len(keys) == len(files)
+    return replace(base, **given)
 
 
 class _AwsError(Exception):
@@ -55,40 +32,122 @@ class _AwsError(Exception):
         self.response = response
 
 
-def test_the_aws_error_code_is_read_wherever_there_is_one():
-    # AccessDenied is what a key not kept answers without s3:ListBucket.
-    for code, more in product(("NoSuchKey", "AccessDenied"), ({}, {"Message": "x"})):
-        error = _AwsError({"Error": {"Code": code, **more}, "ResponseMetadata": {}})
-        assert s3_error_code(error) == code
-    # A connection failure, and answers that name no error.
-    odd: list[object] = [None, "x", {}, {"Error": None}, {"Error": "x"}, {"Error": {}}]
-    for error in (TimeoutError(), *map(_AwsError, odd)):
-        assert s3_error_code(error) is None
+@pytest.mark.parametrize(
+    ("team_id", "selection", "expected"),
+    [
+        ("T1", _file(file_id="F1", name="chart.png"), "slack-files/T1/F1/chart.png"),
+        # Another workspace, and another file of the same name.
+        ("T2", _file(file_id="F1", name="chart.png"), "slack-files/T2/F1/chart.png"),
+        ("T1", _file(file_id="F2", name="chart.png"), "slack-files/T1/F2/chart.png"),
+        (
+            "T1",
+            _file(file_id="F1", name="月次 レポート.png"),
+            "slack-files/T1/F1/月次 レポート.png",
+        ),
+        ("T1", _file(file_id="F1", name="a/b.png"), "slack-files/T1/F1/a/b.png"),
+        # A file without a name is named by its ID.
+        ("T1", _file(file_id="F1", name=None), "slack-files/T1/F1/F1"),
+        ("T1", _file(file_id="F1", name=""), "slack-files/T1/F1/F1"),
+    ],
+)
+def test_file_key(team_id: str, selection: FileToFetch, expected: str):
+    assert file_key(team_id, selection) == expected
 
 
-def test_only_s3_saying_so_tells_that_no_copy_is_kept():
-    assert is_not_kept(_AwsError({"Error": {"Code": "NoSuchKey"}}))
-    for error in (
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        (_file(format="png"), "image/png"),
+        (_file(format="jpeg"), "image/jpeg"),
+        (_file(format="gif"), "image/gif"),
+        (_file(format="webp"), "image/webp"),
+        (_file(format="pdf"), "application/pdf"),
+        (_file(format="csv"), "text/csv"),
+        (_file(format="doc"), "application/msword"),
+        (
+            _file(format="docx"),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        (_file(format="xls"), "application/vnd.ms-excel"),
+        (
+            _file(format="xlsx"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        (_file(format="html"), "text/html"),
+        (_file(format="txt"), "text/plain"),
+        (_file(format="md"), "text/markdown"),
+        (_file(format="mkv"), "video/x-matroska"),
+        (_file(format="mov"), "video/quicktime"),
+        (_file(format="mp4"), "video/mp4"),
+        (_file(format="webm"), "video/webm"),
+        (_file(format="flv"), "video/x-flv"),
+        (_file(format="mpeg"), "video/mpeg"),
+        (_file(format="mpg"), "video/mpeg"),
+        (_file(format="wmv"), "video/x-ms-wmv"),
+        (_file(format="three_gp"), "video/3gpp"),
+        (_file(format="PNG"), "application/octet-stream"),
+        (_file(format="xyz"), "application/octet-stream"),
+        (_file(format=""), "application/octet-stream"),
+    ],
+)
+def test_file_content_type(selection: FileToFetch, expected: str):
+    assert file_content_type(selection) == expected
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_AwsError({"Error": {"Code": "NoSuchKey"}}), "NoSuchKey"),
+        (
+            _AwsError(
+                {
+                    "Error": {"Code": "AccessDenied", "Message": "Access Denied"},
+                    "ResponseMetadata": {"HTTPStatusCode": 403},
+                }
+            ),
+            "AccessDenied",
+        ),
+        # The answer names no error.
+        (_AwsError({"Error": {}}), None),
+        (_AwsError({"Error": None}), None),
+        (_AwsError({"Error": "NoSuchKey"}), None),
+        (_AwsError({}), None),
+        (_AwsError(None), None),
+        (_AwsError("NoSuchKey"), None),
+        # There was no answer.
+        (TimeoutError(), None),
+    ],
+)
+def test_s3_error_code(error: BaseException, expected: object):
+    assert s3_error_code(error) == expected
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_AwsError({"Error": {"Code": "NoSuchKey"}}), True),
         # What S3 answers for a missing key without s3:ListBucket.
-        _AwsError({"Error": {"Code": "AccessDenied"}}),
-        _AwsError({"Error": {"Code": "NoSuchBucket"}}),
-        _AwsError({}),
-        _AwsError({"Error": "NoSuchKey"}),
-        _AwsError("NoSuchKey"),
-        TimeoutError(),
-    ):
-        assert not is_not_kept(error)
+        (_AwsError({"Error": {"Code": "AccessDenied"}}), False),
+        (_AwsError({"Error": {"Code": "NoSuchBucket"}}), False),
+        (_AwsError({"Error": "NoSuchKey"}), False),
+        (_AwsError({}), False),
+        (_AwsError("NoSuchKey"), False),
+        (TimeoutError(), False),
+    ],
+)
+def test_is_not_kept(error: BaseException, expected: bool):
+    assert is_not_kept(error) is expected
 
 
-def test_only_a_file_that_stays_the_same_is_kept():
-    file = _kept()
-    for cache in ("the cache", None):
-        assert cache_for(file, cache) == cache
-        assert cache_for(replace(file, editable=True), cache) is None
-
-
-def test_a_copy_is_served_as_a_type_of_its_format():
-    for name, (_, mime_types) in CONVERSE_FORMATS.items():
-        assert file_content_type(_kept(file_format=name)) in mime_types
-    for name in ("", "PNG", "xyz"):
-        assert file_content_type(_kept(file_format=name)) == "application/octet-stream"
+@pytest.mark.parametrize(
+    ("selection", "cache", "expected"),
+    [
+        (_file(editable=False), "the cache", "the cache"),
+        (_file(editable=False), None, None),
+        # A copy would hide what the file is edited to.
+        (_file(editable=True), "the cache", None),
+        (_file(editable=True), None, None),
+    ],
+)
+def test_cache_for(selection: FileToFetch, cache: str | None, expected: str | None):
+    assert cache_for(selection, cache) == expected

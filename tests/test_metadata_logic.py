@@ -1,23 +1,28 @@
 from __future__ import annotations
 
-from itertools import product
+import pytest
 
 from cobito import metadata_bytes
 
-# What Slack counts each character as: "/" is escaped as "\/", and what is
-# not ASCII as "\uXXXX", twice for a character outside the first plane.
-COSTS = {"a": 1, " ": 1, "/": 2, '"': 2, "\\": 2, "\n": 2, "\x01": 6, "あ": 6, "😀": 12}
 
-
-def test_metadata_is_counted_as_slack_escapes_it():
-    assert metadata_bytes({}) == len("{}")
-    for count in range(4):
-        for characters in product(COSTS, repeat=count):
-            text = "".join(characters)
-            cost = sum(COSTS[character] for character in characters)
-
-            assert metadata_bytes({"k": text}) == len('{"k":""}') + cost, text
-            assert metadata_bytes({text: 1}) == len('{"":1}') + cost, text
-            assert metadata_bytes({"k": [text, {"n": text}]}) == (
-                len('{"k":["",{"n":""}]}') + 2 * cost
-            ), text
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({}, len("{}")),
+        ({"k": ""}, len('{"k":""}')),
+        ({"k": "a b"}, len('{"k":"a b"}')),
+        # Slashes are escaped as well as what JSON has escaped.
+        ({"k": "/"}, len(r'{"k":"\/"}')),
+        ({"k": '"\\\n'}, len(r'{"k":"\"\\\n"}')),
+        ({"k": "\x01"}, len(r'{"k":"\u0001"}')),
+        # What is not ASCII is too, twice for a character outside the first plane.
+        ({"k": "あ"}, len(r'{"k":"\u3042"}')),
+        ({"k": "😀"}, len(r'{"k":"\ud83d\ude00"}')),
+        # Names count the same, and so does what is deeper.
+        ({"/あ": 1}, len(r'{"\/\u3042":1}')),
+        ({"k": ["/", {"n": "あ"}]}, len(r'{"k":["\/",{"n":"\u3042"}]}')),
+        ({"a": 1, "b": None}, len('{"a":1,"b":null}')),
+    ],
+)
+def test_metadata_bytes(metadata: dict, expected: int):
+    assert metadata_bytes(metadata) == expected

@@ -59,7 +59,7 @@ def is_retryable_status(status: int) -> bool:
 
 @dataclass(frozen=True)
 class Refusal:
-    """Why what a download was answered with is not the file."""
+    """Why a download did not give the file."""
 
     message: str
     # Whether another attempt could still get the file.
@@ -121,9 +121,9 @@ def download_refusal(
     return None
 
 
-def unreachable_message(url: str, error: Exception) -> str:
+def unreachable(url: str, error: Exception) -> Refusal:
     """
-    Say that a download was cut off, or never got through.
+    Judge a download that was cut off, or never got through.
 
     Args:
         url (str): The URL asked for.
@@ -131,9 +131,10 @@ def unreachable_message(url: str, error: Exception) -> str:
             itself, so its kind is named.
 
     Returns:
-        str: What went wrong.
+        Refusal: What went wrong. No whole response was carried, which is the
+            kind of failure that most often clears on its own.
     """
-    return f"Request to {url} failed: {error!r}"
+    return Refusal(f"Request to {url} failed: {error!r}", passing=True)
 
 
 def retry_delay_seconds(attempt: int, *, passing: bool) -> float | None:

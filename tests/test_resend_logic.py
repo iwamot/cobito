@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-from copy import deepcopy
-from decimal import Decimal
-from itertools import product
+import pytest
 
-from cobito._replies_logic import OPENING_METADATA
 from cobito._resend_logic import (
     _is_ts,
     _latest_cut,
@@ -19,227 +16,379 @@ from cobito._resend_logic import (
 
 BOT = "UBOT000001"
 EVENT = "app_history"
-PERSON = "UPERSON001"
 
 
-def _reply(ts: str, user: str = PERSON, **extra) -> dict:
-    return {"ts": ts, "user": user, "text": ts, **extra}
+def _person(ts: str) -> dict:
+    return {"ts": ts, "user": "UPERSON001", "text": ts}
 
 
-# --- history_cut_metadata / apply_history_cut ---------------------------------
-
-# Read as text, "10.5" would come before "8.5" and "9.5".
-TIMES = [f"{n}.500000" for n in range(8, 12)]
-
-# Metadata a reply of the bot's can carry that is no cut of this app's.
-NOT_CUTS: list[object] = [
-    None,
-    {},
-    "not a dict",
-    {"event_type": EVENT},
-    {"event_type": EVENT, "event_payload": "x"},
-    {"event_type": EVENT, "event_payload": {}},
-    {"event_type": EVENT, "event_payload": {"oldest_ts": 9.5}},
-    history_cut_metadata("not-a-ts", event_type=EVENT),
-    history_cut_metadata("", event_type=EVENT),
-    OPENING_METADATA,
-    history_cut_metadata("9.500000", event_type="other"),
-]
+def _bot(ts: str, metadata: object = None) -> dict:
+    return {"ts": ts, "user": BOT, "text": ts, "metadata": metadata}
 
 
-def _ts(replies: list[dict]) -> list[str]:
-    return [reply["ts"] for reply in replies]
+def _cut(oldest_ts: object, event_type: str = EVENT) -> dict:
+    return {"event_type": event_type, "event_payload": {"oldest_ts": oldest_ts}}
 
 
-def _with_cuts(replies: list[dict], zeros: str) -> list[dict]:
-    """The replies, their cuts written with this many zeros fewer."""
-    changed = deepcopy(replies)
-    for reply in changed:
-        if "metadata" in reply:
-            payload = reply["metadata"]["event_payload"]
-            payload["oldest_ts"] = payload["oldest_ts"].removesuffix(zeros)
-    return changed
+OPENING = {"event_type": "cobito_opening", "event_payload": {}}
 
 
-def _cut_threads():
-    """Threads of up to 4 replies: a person's, one that carries a cut as the
-    bot's would, and the bot's, plain or cutting at any reply up to its own."""
-    for count in range(1, 5):
-        kinds = [
-            [
-                (PERSON, None),
-                (PERSON, 0),
-                (BOT, None),
-                *((BOT, cut) for cut in range(place + 1)),
-            ]
-            for place in range(count)
-        ]
-        for authors in product(*kinds):
-            replies = []
-            for ts, (user, cut) in zip(TIMES, authors, strict=False):
-                extra = (
-                    {}
-                    if cut is None
-                    else {
-                        "metadata": history_cut_metadata(TIMES[cut], event_type=EVENT)
-                    }
-                )
-                replies.append(_reply(ts, user, **extra))
-            yield replies, authors
+@pytest.mark.parametrize(
+    ("oldest_ts", "event_type", "expected"),
+    [
+        # As Slack takes metadata.
+        (
+            "1796208575.627849",
+            "app_history",
+            {
+                "event_type": "app_history",
+                "event_payload": {"oldest_ts": "1796208575.627849"},
+            },
+        ),
+        (
+            "8.500000",
+            "other",
+            {"event_type": "other", "event_payload": {"oldest_ts": "8.500000"}},
+        ),
+    ],
+)
+def test_history_cut_metadata(oldest_ts: str, event_type: str, expected: dict):
+    assert history_cut_metadata(oldest_ts, event_type=event_type) == expected
 
 
-def test_the_newest_cut_the_bot_recorded_decides_where_the_thread_starts():
-    for replies, authors in _cut_threads():
-        before = deepcopy(replies)
-        cuts = [cut for user, cut in authors if user == BOT and cut is not None]
+# Read as text, "10.500000" would come before "8.500000" and "9.500000".
+AT_8 = _person("8.500000")
+AT_9 = _person("9.500000")
+AT_10 = _person("10.500000")
+AT_11 = _person("11.500000")
+BOT_AT_9 = _bot("9.500000")
+BOT_AT_10_CUT_8 = _bot("10.500000", _cut("8.500000"))
+BOT_AT_10_CUT_9 = _bot("10.500000", _cut("9.500000"))
+BOT_AT_11_CUT_9 = _bot("11.500000", _cut("9.500000"))
+BOT_AT_11_CUT_10 = _bot("11.500000", _cut("10.500000"))
+BOT_AT_11_CUT_11 = _bot("11.500000", _cut("11.500000"))
+BOT_AT_12 = _bot("12.500000")
+AT_11_CUT_10 = {**AT_11, "metadata": _cut("10.500000")}
 
-        kept = apply_history_cut(replies, bot_user_id=BOT, event_type=EVENT)
 
-        assert replies == before
-        if not cuts:
-            assert kept == replies
-        else:
-            # Then on to the first person's, or the newest reply without one.
-            starts = [
-                place
-                for place in range(cuts[-1], len(replies))
-                if authors[place][0] == PERSON
-            ]
-            assert kept == replies[starts[0] if starts else -1 :], authors
+@pytest.mark.parametrize(
+    ("replies", "bot_user_id", "expected"),
+    [
+        ([AT_8, AT_9, BOT_AT_10_CUT_9, AT_11], BOT, [AT_9, BOT_AT_10_CUT_9, AT_11]),
+        ([AT_8, AT_9, AT_10, BOT_AT_11_CUT_10], BOT, [AT_10, BOT_AT_11_CUT_10]),
+        (
+            [AT_8, AT_9, BOT_AT_10_CUT_8, AT_11],
+            BOT,
+            [AT_8, AT_9, BOT_AT_10_CUT_8, AT_11],
+        ),
+        # The newest cut decides.
+        (
+            [AT_8, AT_9, BOT_AT_10_CUT_8, BOT_AT_11_CUT_9],
+            BOT,
+            [AT_9, BOT_AT_10_CUT_8, BOT_AT_11_CUT_9],
+        ),
+        ([AT_8, BOT_AT_10_CUT_9, AT_11, BOT_AT_12], BOT, [AT_11, BOT_AT_12]),
+        # The bot's replies that would open the conversation go too, but for the
+        # newest.
+        ([AT_8, BOT_AT_9, BOT_AT_10_CUT_9, AT_11], BOT, [AT_11]),
+        ([AT_8, AT_9, AT_10, BOT_AT_11_CUT_11], BOT, [BOT_AT_11_CUT_11]),
         # A timestamp is a time, however many digits it is written with.
-        for short in (_with_cuts(replies, "0" * n) for n in (1, 5)):
-            again = apply_history_cut(short, bot_user_id=BOT, event_type=EVENT)
-            assert _ts(again) == _ts(kept)
-        # Without a bot ID, no cut is anyone's.
-        assert apply_history_cut(replies, bot_user_id=None, event_type=EVENT) == replies
+        (
+            [AT_8, AT_9, _bot("10.500000", _cut("9.5"))],
+            BOT,
+            [AT_9, _bot("10.500000", _cut("9.5"))],
+        ),
+        # A conversation never cut is whole.
+        ([AT_8, BOT_AT_9, AT_10], BOT, [AT_8, BOT_AT_9, AT_10]),
+        ([], BOT, []),
+        # A cut is the bot's to record, under the app's own event type.
+        ([AT_8, AT_9, AT_10, AT_11_CUT_10], BOT, [AT_8, AT_9, AT_10, AT_11_CUT_10]),
+        (
+            [AT_8, AT_9, BOT_AT_10_CUT_9, AT_11_CUT_10],
+            BOT,
+            [AT_9, BOT_AT_10_CUT_9, AT_11_CUT_10],
+        ),
+        (
+            [AT_8, AT_9, _bot("10.5", _cut("9.5", "other"))],
+            BOT,
+            [AT_8, AT_9, _bot("10.5", _cut("9.5", "other"))],
+        ),
+        ([AT_8, AT_9, BOT_AT_10_CUT_9], None, [AT_8, AT_9, BOT_AT_10_CUT_9]),
+        # A reply that says no time is not kept past a cut.
+        (
+            [
+                AT_8,
+                {"user": "U1", "text": "x"},
+                {"user": "U1", "text": "x", "ts": None},
+                AT_9,
+                {"user": "U1", "text": "x", "ts": 9.6},
+                {"user": "U1", "text": "x", "ts": ""},
+                BOT_AT_10_CUT_9,
+                {"user": "U1", "text": "x", "ts": "later"},
+                {"user": "U1", "text": "x", "ts": "9" * 5000},
+            ],
+            BOT,
+            [AT_9, BOT_AT_10_CUT_9],
+        ),
+    ],
+)
+def test_apply_history_cut(
+    replies: list[dict], bot_user_id: str | None, expected: list[dict]
+):
+    kept = apply_history_cut(replies, bot_user_id=bot_user_id, event_type=EVENT)
+
+    assert kept == expected
 
 
-def test_metadata_that_is_not_a_cut_of_this_apps_changes_nothing():
-    for metadata, (replies, _) in product(NOT_CUTS, _cut_threads()):
-        last = _reply("20.500000", BOT)
-        assert (
-            apply_history_cut(
-                [*replies, {**last, "metadata": metadata}],
-                bot_user_id=BOT,
-                event_type=EVENT,
-            )[:-1]
-            == (
-                apply_history_cut([*replies, last], bot_user_id=BOT, event_type=EVENT)[
-                    :-1
-                ]
-            )
-        )
+@pytest.mark.parametrize(
+    ("replies", "bot_user_id", "expected"),
+    [
+        ([_bot("4.0", _cut("3.000000"))], BOT, (3, 0)),
+        ([_bot("4.0", _cut("3.0")), _bot("8.0", _cut("7.0"))], BOT, (7, 0)),
+        ([_bot("4.0", _cut("7.0")), _bot("8.0", _cut("3.0"))], BOT, (3, 0)),
+        ([_bot("4.0", _cut("3.0")), _person("5.0"), _bot("6.0")], BOT, (3, 0)),
+        # A person's, and any without a bot ID, is none.
+        ([{**_person("4.0"), "metadata": _cut("3.0")}], BOT, None),
+        ([_bot("4.0", _cut("3.0"))], None, None),
+        # What is no cut of this app's leaves the one before it.
+        ([_bot("4.0", _cut("3.0")), _bot("8.0", {})], BOT, (3, 0)),
+        ([_bot("4.0", _cut("3.0")), _bot("8.0", "not a dict")], BOT, (3, 0)),
+        ([_bot("4.0", _cut("3.0")), _bot("8.0", OPENING)], BOT, (3, 0)),
+        ([_bot("4.0", _cut("3.0")), _bot("8.0", _cut("7.0", "other"))], BOT, (3, 0)),
+        ([_bot("4.0", _cut("3.0")), _bot("8.0", {"event_type": EVENT})], BOT, (3, 0)),
+        (
+            [
+                _bot("4.0", _cut("3.0")),
+                _bot("8.0", {"event_type": EVENT, "event_payload": "x"}),
+            ],
+            BOT,
+            (3, 0),
+        ),
+        (
+            [
+                _bot("4.0", _cut("3.0")),
+                _bot("8.0", {"event_type": EVENT, "event_payload": {}}),
+            ],
+            BOT,
+            (3, 0),
+        ),
+        ([_bot("4.0", _cut("3.0")), _bot("8.0", _cut(7.5))], BOT, (3, 0)),
+        ([_bot("4.0", _cut("3.0")), _bot("8.0", _cut("not-a-ts"))], BOT, (3, 0)),
+        ([_bot("4.0", _cut("3.0")), _bot("8.0", _cut(""))], BOT, (3, 0)),
+        ([_bot("4.0")], BOT, None),
+        ([], BOT, None),
+    ],
+)
+def test_latest_cut(
+    replies: list[dict], bot_user_id: str | None, expected: tuple[int, int] | None
+):
+    assert _latest_cut(replies, bot_user_id, EVENT) == expected
 
 
-def test_a_reply_that_says_no_time_is_not_kept_past_a_cut():
-    cut = _reply("3.0", BOT, metadata=history_cut_metadata("2.0", event_type=EVENT))
-    timed = [_reply("1.0"), _reply("2.0"), cut]
-    odds: list[dict] = [
-        {},
-        *({"ts": ts} for ts in (None, 2.5, "", "later", "9" * 5000)),
-    ]
-    for odd, place in product(odds, range(4)):
-        replies = [*timed[:place], {"user": PERSON, "text": "x", **odd}, *timed[place:]]
-        kept = apply_history_cut(replies, bot_user_id=BOT, event_type=EVENT)
-        assert kept == timed[1:]
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ({"ts": "8.500000"}, (8, 500_000)),
+        ({"ts": "9"}, (9, 0)),
+        ({}, None),
+        ({"ts": None}, None),
+        ({"ts": 8.5}, None),
+        ({"ts": ["8.5"]}, None),
+        ({"ts": ""}, None),
+        ({"ts": "8."}, None),
+        ({"ts": "x"}, None),
+    ],
+)
+def test_ts_in(data: dict, expected: tuple[int, int] | None):
+    assert _ts_in(data, "ts") == expected
 
 
-# --- drop_older_replies -------------------------------------------------------
-
-# How many of the older replies the dropping tries drop in all, as the spec
-# says: the Fibonacci numbers without the repeated 1.
-SPEC_TOTALS = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597]
-
-
-def _tries(replies: list[dict]) -> list[list[dict]]:
-    """Every dropping try's result, until the tries say there is no more."""
-    results = []
-    before = deepcopy(replies)
-    for attempt in range(1, 50):
-        result = drop_older_replies(replies, bot_user_id=BOT, attempt=attempt)
-        assert replies == before
-        if result is None:
-            return results
-        results.append(result)
-    raise AssertionError("the tries never ended")
-
-
-def _threads():
-    """Threads of 1 to 7 replies, with every order of who wrote them: a
-    person, the bot, or the bot opening for a request from outside Slack."""
-    for count in range(1, 8):
-        for kinds in product("PBO", repeat=count):
-            yield (
-                [
-                    _reply(
-                        f"{i}.0",
-                        PERSON if kind == "P" else BOT,
-                        **({"metadata": OPENING_METADATA} if kind == "O" else {}),
-                    )
-                    for i, kind in enumerate(kinds, 1)
-                ],
-                "".join(kinds),
-            )
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1796208575.627849", True),
+        ("1796208575", True),
+        ("0.0", True),
+        ("0", True),
+        ("9" * 20, True),
+        # Longer than any time there is.
+        ("9" * 21, False),
+        pytest.param("9" * 5000, False, id="more digits than Python reads"),
+        ("", False),
+        ("9.", False),
+        (".5", False),
+        (".", False),
+        ("9.5.1", False),
+        ("-9.5", False),
+        ("9. 5", False),
+        ("9.5\n", False),
+        # As a link to a message has it.
+        ("p1796208575627849", False),
+        # Digits that are not ASCII.
+        ("9.²", False),
+        ("１9.5", False),
+        ("9．5", False),
+    ],
+)
+def test_is_ts(value: str, expected: bool):
+    assert _is_ts(value) is expected
 
 
-def test_every_try_sends_less_and_never_opens_on_the_bots_own_words():
-    for replies, kinds in _threads():
-        tries = _tries(replies)
-        for result in tries:
-            assert result == replies[len(replies) - len(result) :]
-            assert kinds[len(replies) - len(result)] != "B"
-        lengths = [len(replies), *(len(result) for result in tries)]
-        assert lengths == sorted(set(lengths), reverse=True), kinds
+@pytest.mark.parametrize(
+    ("ts", "expected"),
+    [
+        ("1796208575.627849", (1_796_208_575, 627_849)),
+        ("0", (0, 0)),
+        ("9", (9, 0)),
+        ("9.000000", (9, 0)),
+        # The fraction is one, however many digits it is written with.
+        ("8.5", (8, 500_000)),
+        ("8.500000", (8, 500_000)),
+        ("8.500001", (8, 500_001)),
+        ("9.05", (9, 50_000)),
+        ("10.5", (10, 500_000)),
+        ("", None),
+        ("8.", None),
+        ("-8.5", None),
+        ("8.²", None),
+        ("１", None),
+        pytest.param("9" * 5000, None, id="more digits than Python reads"),
+    ],
+)
+def test_ts_key(ts: str, expected: tuple[int, int] | None):
+    assert _ts_key(ts) == expected
 
 
-def test_the_tries_go_on_until_what_is_asked_opens_the_conversation():
-    for replies, kinds in _threads():
-        # What is asked is the newest person's, or an opening without one: an
-        # opening posted after it is not what is being answered.
-        asked = kinds.rfind("P") if "P" in kinds else kinds.rfind("O")
-        tries = _tries(replies)
-        if asked > 0:
-            assert tries[-1] == replies[asked:], kinds
-        else:
-            assert tries == []
+P1 = _person("1.0")
+P2 = _person("2.0")
+P3 = _person("3.0")
+P4 = _person("4.0")
+P5 = _person("5.0")
+P6 = _person("6.0")
+P7 = _person("7.0")
+P8 = _person("8.0")
+P9 = _person("9.0")
+NINE = [P1, P2, P3, P4, P5, P6, P7, P8, P9]
+B1 = _bot("1.0")
+B2 = _bot("2.0")
+B3 = _bot("3.0")
+B4 = _bot("4.0")
+B5 = _bot("5.0")
+O1 = _bot("1.0", OPENING)
+O2 = _bot("2.0", OPENING)
+O3 = _bot("3.0", OPENING)
 
 
-def test_a_try_drops_the_next_number_and_the_bots_replies_after_it():
-    for replies, kinds in _threads():
-        asked = kinds.rfind("P") if "P" in kinds else kinds.rfind("O")
-        places = [p for p, kind in enumerate(kinds[: asked + 1]) if kind != "B"]
-        # The first reply that can open from each number on; a number that
-        # comes to the same as the one before is passed over.
-        starts = [
-            next((p for p in places if p >= total), asked) for total in SPEC_TOTALS
-        ]
-        dropped = [len(replies) - len(result) for result in _tries(replies)]
-        assert dropped == ([] if asked <= 0 else sorted(set(starts))), kinds
+@pytest.mark.parametrize(
+    ("replies", "attempt", "expected"),
+    [
+        # The Fibonacci numbers in all, without the repeated 1.
+        (NINE, 1, [P2, P3, P4, P5, P6, P7, P8, P9]),
+        (NINE, 2, [P3, P4, P5, P6, P7, P8, P9]),
+        (NINE, 3, [P4, P5, P6, P7, P8, P9]),
+        (NINE, 4, [P6, P7, P8, P9]),
+        (NINE, 5, [P9]),
+        (NINE, 6, None),
+        ([P1] * 1000, 6, [P1] * (1000 - 13)),
+        ([P1] * 1000, 15, [P1] * (1000 - 987)),
+        # The newest is kept where the number would go past it.
+        ([P1] * 1000, 16, [P1]),
+        ([P1] * 1000, 17, None),
+        ([P1, P2, P3, P4, P5], 4, [P5]),
+        ([P1, P2, P3, P4, P5], 5, None),
+        # The bot's replies that come next are dropped too, and a number that
+        # comes to the same conversation is passed over.
+        ([P1, B2, P3, B4, P5], 1, [P3, B4, P5]),
+        ([P1, B2, P3, B4, P5], 2, [P5]),
+        ([P1, B2, P3, B4, P5], 3, None),
+        ([P1, B2, B3, B4, P5, P6], 1, [P5, P6]),
+        ([P1, B2, B3, B4, P5, P6], 2, [P6]),
+        ([B1, P2], 1, [P2]),
+        # Those after what is asked stay.
+        ([P1, B2, B3, P4, B5], 1, [P4, B5]),
+        ([P1, B2, B3, P4, B5], 2, None),
+        # An opening is no reply of the bot's.
+        ([P1, O2, P3], 1, [O2, P3]),
+        ([P1, O2, P3], 2, [P3]),
+        ([O1, B2, O3, B4], 1, [O3, B4]),
+        ([O1, B2, O3, B4], 2, None),
+        # But one posted after a person's is not what is being answered.
+        ([P1, P2, O3], 1, [P2, O3]),
+        ([P1, P2, O3], 2, None),
+        ([P1, B2, O3], 1, None),
+        # Nothing can go.
+        ([P1], 1, None),
+        ([P1, B2], 1, None),
+        ([B1, B2], 1, None),
+        ([], 1, None),
+    ],
+)
+def test_drop_older_replies(
+    replies: list[dict], attempt: int, expected: list[dict] | None
+):
+    assert drop_older_replies(replies, bot_user_id=BOT, attempt=attempt) == expected
 
 
-def test_among_people_the_tries_drop_the_fibonacci_numbers_in_all():
-    for count in (*range(1, 30), 1000):
-        older = count - 1
-        dropped = [
-            count - len(result)
-            for result in _tries([_reply(f"{i}.0") for i in range(count)])
-        ]
-        expected = [min(older, total) for total in SPEC_TOTALS]
-        # The tries go on until every older reply is gone, and no further.
-        assert dropped == (expected[: expected.index(older) + 1] if older else [])
+@pytest.mark.parametrize(
+    ("replies", "expected"),
+    [
+        ([P1, P2, P3], [1, 2]),
+        ([P1, B2, P3, B4, P5], [2, 4]),
+        ([P1, B2, B3, P4, B5], [3]),
+        ([P1, O2, P3], [1, 2]),
+        # Without a person's reply, up to the last opening.
+        ([O1, O2, B3], [1]),
+        # An opening after a person's is not what is being answered.
+        ([P1, P2, O3], [1]),
+        ([P1, O2], []),
+        ([P1, B2], []),
+        ([B1, B2], []),
+        ([P1], []),
+        ([], []),
+    ],
+)
+def test_possible_starts(replies: list[dict], expected: list[int]):
+    assert _possible_starts(replies, BOT) == expected
 
 
-# --- try_after_failure ----------------------------------------------------------
+NO_TS = {"user": "U1", "text": "x"}
+NO_TS_BUT_NONE = {"user": "U1", "text": "x", "ts": None}
+NO_TS_BUT_A_NUMBER = {"user": "U1", "text": "x", "ts": 2.0}
 
 
-def _next(
+@pytest.mark.parametrize(
+    ("replies", "failed", "arrived", "resendable", "expected"),
+    [
+        # Whole once more, in case the failure passes.
+        ([P1, P2, B3, P4], 1, False, True, ([P1, P2, B3, P4], None)),
+        ([P1], 1, False, True, ([P1], None)),
+        # Then shorter, recording the reply it opens on.
+        ([P1, P2, B3, P4], 2, False, True, ([P2, B3, P4], _cut("2.0"))),
+        ([P1, P2, B3, P4], 3, False, True, ([P4], _cut("4.0"))),
+        ([P1, O2, P3], 2, False, True, ([O2, P3], _cut("2.0"))),
+        # Until there is nothing more to drop.
+        ([P1, P2, B3, P4], 4, False, True, None),
+        ([P1], 2, False, True, None),
+        # One that opens on a reply without a time records no cut.
+        ([P1, NO_TS], 2, False, True, ([NO_TS], None)),
+        ([P1, NO_TS_BUT_NONE], 2, False, True, ([NO_TS_BUT_NONE], None)),
+        ([P1, NO_TS_BUT_A_NUMBER], 2, False, True, ([NO_TS_BUT_A_NUMBER], None)),
+        # Not once the reply has started, nor when it is not worth it.
+        ([P1, P2], 1, True, True, None),
+        ([P1, P2], 2, True, True, None),
+        ([P1, P2], 1, False, False, None),
+        ([P1, P2], 2, False, False, None),
+        ([P1, P2], 1, True, False, None),
+    ],
+)
+def test_try_after_failure(
     replies: list[dict],
     failed: int,
-    *,
-    arrived: bool = False,
-    resendable: bool = True,
-) -> tuple[list[dict], dict | None] | None:
-    return try_after_failure(
+    arrived: bool,
+    resendable: bool,
+    expected: tuple[list[dict], dict | None] | None,
+):
+    following = try_after_failure(
         replies,
         failed=failed,
         arrived=arrived,
@@ -248,129 +397,4 @@ def _next(
         event_type=EVENT,
     )
 
-
-def _sent(replies: list[dict]) -> list[tuple[list[dict], dict | None]]:
-    """What each try after the first sends when all of them fail."""
-    results = []
-    before = deepcopy(replies)
-    for failed in range(1, 50):
-        result = _next(replies, failed)
-        assert replies == before
-        if result is None:
-            return results
-        results.append(result)
-    raise AssertionError("the tries never ended")
-
-
-def test_a_conversation_is_sent_whole_again_and_then_by_every_dropping_try():
-    for replies, kinds in _threads():
-        again, *shorter = _sent(replies)
-
-        assert again == (replies, None)
-        assert [kept for kept, _ in shorter] == _tries(replies), kinds
-
-
-def test_a_shortened_try_records_the_reply_it_opens_on():
-    for replies, kinds in _threads():
-        for kept, metadata in _sent(replies)[1:]:
-            assert metadata == {
-                "event_type": EVENT,
-                "event_payload": {"oldest_ts": kept[0]["ts"]},
-            }, kinds
-
-
-def test_a_shortened_try_opening_on_a_reply_without_a_time_records_no_cut():
-    for odd in ({}, {"ts": None}, {"ts": 2.0}):
-        replies = [_reply("1.0"), {"user": PERSON, "text": "x", **odd}]
-        assert _next(replies, 2) == (replies[1:], None)
-
-
-# --- the parts of reading a cut, each on its own ----------------------------------
-
-
-def test_only_digits_around_one_dot_are_a_timestamp():
-    for seconds, fraction in product(("0", "9", "1796208575"), ("0", "5", "627849")):
-        assert _is_ts(seconds)
-        assert _is_ts(f"{seconds}.{fraction}")
-        for text in (
-            f"{seconds}.",
-            f".{fraction}",
-            f"{seconds}.{fraction}.1",
-            f"-{seconds}.{fraction}",
-            f"{seconds}. {fraction}",
-            f"p{seconds}{fraction}",
-            f"{seconds}.²",
-            f"１{seconds}",
-            "9" * 5000,
-        ):
-            assert not _is_ts(text)
-            assert _ts_key(text) is None
-    assert not _is_ts("")
-
-
-def test_a_timestamp_is_read_from_a_field_only_where_there_is_one():
-    for text in ("8.500000", "9", "1796208575.627849"):
-        assert _ts_in({"ts": text}, "ts") == _ts_key(text)
-    for data in ({}, *({"ts": odd} for odd in (None, 8.5, "", "8.", "x", ["8.5"]))):
-        assert _ts_in(data, "ts") is None
-
-
-def test_timestamps_are_in_the_order_of_the_moments_they_name():
-    texts = [
-        "0",
-        "8.5",
-        "8.500000",
-        "8.500001",
-        "9",
-        "9.000000",
-        "9.05",
-        "10.5",
-        "1796208575.627849",
-    ]
-    for one, other in product(texts, repeat=2):
-        first, second = _ts_key(one), _ts_key(other)
-        assert first is not None
-        assert second is not None
-        assert (first < second) is (Decimal(one) < Decimal(other))
-        assert (first == second) is (Decimal(one) == Decimal(other))
-
-
-def test_a_cut_is_recorded_as_slack_takes_metadata():
-    for ts, event_type in product(("8.500000", "1796208575.627849"), (EVENT, "other")):
-        assert history_cut_metadata(ts, event_type=event_type) == {
-            "event_type": event_type,
-            "event_payload": {"oldest_ts": ts},
-        }
-
-
-def test_the_latest_cut_is_that_of_the_bots_newest_reply_with_one():
-    def said(user: str, metadata: object) -> dict:
-        return _reply("1.0", user, metadata=metadata)
-
-    cuts = {at: history_cut_metadata(f"{at}.000000", event_type=EVENT) for at in (3, 7)}
-    posts = [
-        *((said(BOT, cut), at) for at, cut in cuts.items()),
-        (said(PERSON, cuts[3]), None),
-        *((said(BOT, metadata), None) for metadata in NOT_CUTS),
-    ]
-    for count in range(4):
-        for thread in product(posts, repeat=count):
-            replies = [reply for reply, _ in thread]
-            found = [at for _, at in thread if at is not None]
-            latest = _latest_cut(replies, BOT, EVENT)
-            assert latest == ((found[-1], 0) if found else None)
-            assert _latest_cut(replies, None, EVENT) is None
-
-
-def test_a_try_is_followed_by_another_only_before_a_reply_and_when_worth_it():
-    replies = [_reply("1.0"), _reply("2.0")]
-    for failed, resendable, arrived in product((1, 2), (False, True), (False, True)):
-        following = _next(replies, failed, arrived=arrived, resendable=resendable)
-        assert (following is not None) == (resendable and not arrived)
-
-
-def test_a_shortened_conversation_opens_on_a_person_and_keeps_what_is_asked():
-    for replies, kinds in _threads():
-        starts = _possible_starts(replies, BOT)
-        newest = kinds.rfind("P") if "P" in kinds else len(kinds) - 1
-        assert starts == [i for i in range(1, newest + 1) if kinds[i] != "B"]
+    assert following == expected

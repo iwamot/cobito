@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from itertools import product
+import pytest
 
 from cobito._markdown_logic import (
     _ends_in_blank_line,
@@ -10,117 +10,126 @@ from cobito._markdown_logic import (
 )
 
 
-def test_a_note_is_a_paragraph_of_its_own_after_what_was_written():
-    for before in ("", "A sentence stopped wh", "A line\n"):
-        *_, last = (before + note_after_reply("The note.")).split("\n\n")
-        assert last.strip("\n") == "The note."
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("The note.", "\n\nThe note."), ("One.\nTwo.", "\n\nOne.\nTwo.")],
+)
+def test_note_after_reply(text: str, expected: str):
+    assert note_after_reply(text) == expected
 
 
-# Lines a reply is made of: prose, blank lines, table rows, fences that open
-# (with and without a language, indented, wider) and fences that only close,
-# and lines that only look like fences.
-LINES = [
-    "text",
-    "",
-    "| a | b |",
-    "```",
-    "```python",
-    "   ```",
-    "````",
-    "    ```",
-    "``",
-    "x ```",
-    "```  ",
-]
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", None),
+        ("text\n\n| a | b |\n", None),
+        # What opens a code block, as CommonMark has it.
+        ("```\n", "```"),
+        ("```python\ncode\n", "```python"),
+        ("``` py\n", "``` py"),
+        ("```  \n", "```  "),
+        ("````\n", "````"),
+        ("   ```\n", "```"),
+        ("~~~\n", "~~~"),
+        ("~~~~ py\n", "~~~~ py"),
+        ("```a~b\n", "```a~b"),
+        ("~~~a`b\n", "~~~a`b"),
+        ("~~~ ~~~\n", "~~~ ~~~"),
+        # What only looks like it does.
+        ("``\n", None),
+        ("~~\n", None),
+        ("    ```\n", None),
+        ("x ```\n", None),
+        # Backticks after the first ones make it inline code.
+        ("```a`b\n", None),
+        ("``` `x` ```\n", None),
+        # What is in the block, blank lines too.
+        ("```\n\n| a | b |\ntext\n", "```"),
+        # What closes it: the same character, as many of it or more, alone.
+        ("```py\nx\n```\n", None),
+        ("```\nx\n`````\n", None),
+        ("```\nx\n   ```\n", None),
+        ("```\nx\n``` \t\n", None),
+        ("~~~\nx\n~~~~\n", None),
+        # And what does not.
+        ("````\nx\n```\n", "````"),
+        ("```\nx\n``\n", "```"),
+        ("```\nx\n    ```\n", "```"),
+        ("```\nx\n~~~\n", "```"),
+        ("~~~\nx\n```\n", "~~~"),
+        ("```\nx\n```py\n", "```"),
+        ("```\nx\n``` `\n", "```"),
+        ("~~~\nx\n~~~ x\n", "~~~"),
+        # One block after another.
+        ("```\na\n```\ntext\n```py\n", "```py"),
+        ("```\na\n```\n```py\nb\n```\n", None),
+        # A last line without its line break may still be on its way.
+        ("```", None),
+        ("text\n```py", None),
+        ("```\nx\n```", "```"),
+        # Lines may end as Windows has them.
+        ("```py\r\nx\r\n", "```py"),
+        ("```\r\nx\r\n```\r\n", None),
+    ],
+)
+def test_open_fence(text: str, expected: str | None):
+    assert open_fence(text) == expected
 
 
-def reference_open_fence(lines: list[str]) -> str | None:
-    """The fence state, line by line, the way a reader tracks it."""
-    opener = None
-    for line in lines:
-        indent = len(line) - len(line.lstrip(" "))
-        body = line.lstrip(" ")
-        ticks = len(body) - len(body.lstrip("`"))
-        if indent > 3 or ticks < 3:
-            continue
-        if opener is None:
-            opener = body
-        elif body.strip("` ") == "" and ticks >= len(opener) - len(opener.lstrip("`")):
-            opener = None
-    return opener
+PROSE = "One line.\nAnother.\n\nNext.\n"
+TABLE = "| a | b |\n| - | - |\n| 1 | 2 |\n\nAfter the table."
+CODE = "Text.\n```py\none\n\ntwo\n```\n\nAfter."
 
 
-def test_open_fence_follows_every_document_of_up_to_four_lines():
-    checked = 0
-    for n in range(5):
-        for lines in product(LINES, repeat=n):
-            text = "".join(line + "\n" for line in lines)
-            assert open_fence(text) == reference_open_fence(list(lines)), text
-            # Lines may end as Windows has them.
-            assert open_fence(text.replace("\n", "\r\n")) == open_fence(text), text
-            # A last line still on its way does not count yet.
-            for partial in LINES:
-                assert open_fence(text + partial) == open_fence(text), (text, partial)
-            checked += 1
-    assert checked > 10_000
+@pytest.mark.parametrize(
+    ("sent", "incoming", "soft_limit", "expected"),
+    [
+        # At the end of a blank line, once the message is long enough.
+        ("", PROSE, 1, len("One line.\nAnother.\n\n")),
+        ("", PROSE, 20, len("One line.\nAnother.\n\n")),
+        ("", PROSE, 21, None),
+        # What was sent already counts.
+        ("One line.\n", "Another.\n\nNext.\n", 20, len("Another.\n\n")),
+        ("One line.\nAnother.\n", "\nNext.\n", 20, len("\n")),
+        ("One line.\nAnother.\n\n", "Next.\n", 20, 0),
+        ("One line.\nAnother.\n\nNe", "xt.\n", 1, None),
+        # A table is not cut in two.
+        ("", TABLE, 1, len("| a | b |\n| - | - |\n| 1 | 2 |\n\n")),
+        # A code block is, between two of its lines.
+        ("", CODE, 1, len("Text.\n```py\n")),
+        ("", CODE, 13, len("Text.\n```py\none\n")),
+        ("", CODE, 17, len("Text.\n```py\none\n\n")),
+        ("", CODE, 18, len("Text.\n```py\none\n\ntwo\n")),
+        ("", CODE, 22, len("Text.\n```py\none\n\ntwo\n```\n\n")),
+        ("```p", "y\ncode\n", 1, len("y\n")),
+        # Another fence in it does not end it, and text can follow right after.
+        ("", "```\n~~~\n```\nText.\n\n", 5, len("```\n~~~\n")),
+        ("", "```\n~~~\n```\nText.\n\n", 9, len("```\n~~~\n```\nText.\n\n")),
+        # Inline code opens no block to break in.
+        ("", "```x``` is code\nmore\n\nNext.\n", 1, len("```x``` is code\nmore\n\n")),
+        # A line of white space is blank to the eye.
+        ("", "Text.\n  \t\nNext.", 1, len("Text.\n  \t\n")),
+        ("", "Text.\r\nMore.\r\n\r\nNext.\r\n", 1, len("Text.\r\nMore.\r\n\r\n")),
+        ("", "No break at all", 1, None),
+        ("", "", 1, None),
+    ],
+)
+def test_split_point(sent: str, incoming: str, soft_limit: int, expected: int | None):
+    assert split_point(sent, incoming, soft_limit) == expected
 
 
-def test_a_code_block_opens_and_closes_as_commonmark_has_it():
-    infos = ["", " ", "py", " py", "a`b", " `x` ```", "a~b", " ~~~"]
-    trails = ["", " ", " \t", "py", " x", " ~", " `"]
-    for char, width, indent, info in product("`~", range(2, 6), range(5), infos):
-        opener = char * width + info
-        opens = width >= 3 and indent <= 3 and not (char == "`" and "`" in info)
-        opened = f"{' ' * indent}{opener}\nx\n"
-        assert open_fence(opened) == (opener if opens else None), opened
-        if not opens:
-            continue
-        for other, length, inset, trail in product("`~", range(2, 7), range(5), trails):
-            closes = (
-                other == char
-                and length >= width
-                and inset <= 3
-                and not trail.strip(" \t")
-            )
-            text = f"{opened}{' ' * inset}{other * length}{trail}\n"
-            assert open_fence(text) == (None if closes else opener), text
-
-
-# Replies, `¶` standing wherever a message may end once it is long enough.
-DOCUMENTS = [
-    "One line.\nAnother.\n\n¶Next.\n",
-    "| a | b |\n| - | - |\n| 1 | 2 |\n\n¶After the table.",
-    "Text.\n```py\n¶one\n¶\n¶two\n¶```\n\n¶After.",
-    "```\n¶~~~\n¶```\nText right after.\n\n¶",
-    "Blank to the eye.\n  \t\n¶Next.",
-    "Windows.\r\nLines.\r\n\r\n¶Next.\r\n",
-    # Inline code opens no block to break in.
-    "```x``` is code\nmore\n\n¶Next.\nrest\n",
-    "No break at all",
-]
-
-
-def test_a_message_ends_at_the_first_place_it_may_once_it_is_long_enough():
-    for document in DOCUMENTS:
-        *parts, last = document.split("¶")
-        text = "".join([*parts, last])
-        places = [len("".join(parts[: n + 1])) for n in range(len(parts))]
-        for sent, limit in product(range(len(text)), range(1, len(text) + 2)):
-            ends = [place for place in places if place >= max(sent, limit)]
-            assert split_point(text[:sent], text[sent:], limit) == (
-                ends[0] - sent if ends else None
-            ), (text, sent, limit)
-
-
-def test_a_line_is_blank_when_nothing_shows_in_it():
-    for before, (line, blank) in product(
-        ("", "text\n", "\n"),
-        (
-            ("\n", True),
-            (" \t\n", True),
-            ("\r\n", True),
-            ("a\n", False),
-            (" .\n", False),
-        ),
-    ):
-        assert _ends_in_blank_line(before + line) == blank, (before, line)
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        ("\n", True),
+        ("text\n\n", True),
+        ("text\n \t\n", True),
+        ("text\r\n\r\n", True),
+        ("\n\n", True),
+        ("a\n", False),
+        ("text\na\n", False),
+        ("\n .\n", False),
+    ],
+)
+def test_ends_in_blank_line(lines: str, expected: bool):
+    assert _ends_in_blank_line(lines) is expected

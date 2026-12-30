@@ -2,13 +2,46 @@ from __future__ import annotations
 
 from io import BytesIO
 
-from cobito._s3_logic import NoContentError, body_in
+import pytest
+
+from cobito._s3_logic import NoContentError, ObjectBody, body_in
+
+BODY = BytesIO(b"abc")
+EMPTY = BytesIO(b"")
 
 
-def test_the_body_is_found_where_there_is_one_to_read():
-    for content in (b"", b"abc"):
-        body = BytesIO(content)
-        assert body_in({"Body": body, "ContentLength": len(content)}) is body
-    for odd in (None, "x", b"x", 1, [], {}):
-        assert isinstance(body_in({"Body": odd}), NoContentError)
-        assert isinstance(body_in(odd), NoContentError)
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ({"Body": BODY, "ContentLength": 3}, BODY),
+        ({"Body": EMPTY, "ContentLength": 0}, EMPTY),
+    ],
+)
+def test_body_in(answer: object, expected: ObjectBody):
+    assert body_in(answer) is expected
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        {"Body": None},
+        {"Body": "x"},
+        {"Body": b"x"},
+        {"Body": 1},
+        {"Body": []},
+        {"Body": {}},
+        None,
+        "x",
+        b"x",
+        1,
+        [],
+        # The body is in an answer, not one itself.
+        BODY,
+    ],
+)
+def test_body_in_an_answer_without_one(answer: object):
+    refused = body_in(answer)
+
+    assert isinstance(refused, NoContentError)
+    assert str(refused) == "S3's answer holds no `Body` to read."
