@@ -11,7 +11,7 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 _UNSURE_REASONS = frozenset({"internal_error", "fatal_error"})
 
 
-def error_reason(error: SlackApiError) -> str | None:
+def error_reason(error: Exception) -> str | None:
     """
     Give the reason Slack names for refusing a call.
 
@@ -20,13 +20,15 @@ def error_reason(error: SlackApiError) -> str | None:
     reason.
 
     Args:
-        error (SlackApiError): The error the call raised.
+        error (Exception): What the call raised.
 
     Returns:
         str | None: The `error` of Slack's answer; None if the answer names
             none, or if there was no answer.
     """
-    if not isinstance(error.response, AsyncSlackResponse):
+    if not isinstance(error, SlackApiError) or not isinstance(
+        error.response, AsyncSlackResponse
+    ):
         return None
     data = error.response.data
     reason = data.get("error") if isinstance(data, dict) else None
@@ -48,6 +50,8 @@ def may_have_gone_through(error: Exception) -> bool:
         bool: True when the call may have gone through or not, False when Slack
             refused it, or it was never sent.
     """
+    if isinstance(error, aiohttp.ClientConnectorError | aiohttp.ConnectionTimeoutError):
+        return False
     if isinstance(error, SlackApiError):
         reason = error_reason(error)
         return reason is None or reason in _UNSURE_REASONS

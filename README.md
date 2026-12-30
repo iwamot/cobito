@@ -48,26 +48,40 @@ replies = await get_replies(client, payload, channel_id=channel_id, user_id=user
 
 ### Streaming a reply
 
-`RotatingChatStream` has the append/stop surface of slack-sdk's `AsyncChatStream`. When a message nears Slack's length limit, the reply moves on to a new message in the same thread at a paragraph break, so no table or code block is cut in two.
+`streamed_reply` streams a reply into the thread and sees to how it ends. Put everything the reply takes in the block, reading the conversation included. However the block ends, the thread then shows the whole reply, or as much of it as there is and a note saying why:
+
+- When the block ends, the reply is finished, if `stop` has not finished it yet.
+- When the block fails, the reply ends with a note, and the exception goes on. The note is `REPLY_FAILURE_TEXT` unless `note_for` words another for the exception.
+- When the block is cancelled, as asyncio does to every task as the app stops, the reply ends with `SHUTDOWN_TEXT`. One that had only to be closed is closed without it.
 
 ```python
-from cobito import RotatingChatStream, ToolUse, tool_chunks
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, ToolUse, streamed_reply, tool_chunks
 
-stream = RotatingChatStream(
+
+def note_for(error):
+    return TIMEOUT_TEXT if isinstance(error, TimeoutError) else REPLY_FAILURE_TEXT
+
+
+search = ToolUse(name="search", tool_use_id="t1")
+
+async with streamed_reply(
     client,
     channel=channel_id,
     thread_ts=thread_ts,
     recipient_team_id=team_id,
     recipient_user_id=user_id,
     buffer_size=256,
-)
-await stream.append(chunks=tool_chunks(started=ToolUse(name="search", tool_use_id="t1")))
-await stream.append(chunks=tool_chunks(completed=ToolUse(name="search", tool_use_id="t1")))
-await stream.append(markdown_text="Here is what I found.")
-await stream.stop()
+    note_for=note_for,
+) as stream:
+    ...  # read the conversation
+    await stream.append(chunks=tool_chunks(started=search))
+    await stream.append(chunks=tool_chunks(completed=search))
+    await stream.append(markdown_text="Here is what I found.")
 ```
 
-The stream opens on its first append, so a reply that fails before it has anything to show leaves no empty message behind. On shutdown, `close_open_streams()` closes every reply still streaming, with a note saying why (`SHUTDOWN_TEXT` unless you pass another).
+The `RotatingChatStream` it gives has the append/stop surface of slack-sdk's `AsyncChatStream`. When a message nears Slack's length limit, the reply moves on to a new message in the same thread at a paragraph break, so no table is cut in two. A long code block is cut between two of its lines and opened again in the new message. The first message opens once there is enough to send, so a reply that fails before it has anything to show leaves no empty message behind, only the note.
+
+The notes are fixed, so the frame around the conversation reads the same on every app built on cobito. Log the exception yourself: its text can carry internals, so the thread gets only the note.
 
 ### Rendering the reply's events
 
@@ -86,18 +100,19 @@ Events of kinds your app adds, such as an error the agent streams, are yours to 
 
 ### Marking the post being worked on
 
-```python
-from cobito import WaitingReaction
+`waiting_reaction` has the post marked with :eyes: while the block runs. Put it inside `streamed_reply`, so that the app stopping while the mark is put is told in the thread too.
 
-waiting = WaitingReaction(client, channel_id=channel_id, message_ts=message_ts)
-await waiting.add()
-try:
+```python
+from cobito import streamed_reply, waiting_reaction
+
+async with (
+    streamed_reply(client, channel=channel_id, ...) as stream,
+    waiting_reaction(client, channel_id=channel_id, message_ts=message_ts),
+):
     ...  # reply
-finally:
-    await waiting.clear()
 ```
 
-Both calls are best-effort: without the `reactions:write` scope the post goes unmarked.
+A call that fails is let go: without the `reactions:write` scope the post goes unmarked.
 
 ### Reading the thread as a conversation
 
@@ -157,20 +172,17 @@ files = await fetch_files(
 
 `files` maps each Slack file ID to what `build` returned. A selection's `format` is a key of `CONVERSE_FORMATS`, and its `modality` is `image`, `document`, or `video`.
 
-To download a file once instead of on every reply, pass `cache=` an `S3FileCache`, which keeps a copy of each file in an Amazon S3 bucket. It reads and writes through an S3 client you make, such as boto3's. Make one for each reply, and call `settle()` when the reply is done: a copy is kept without holding up the reply, and a process that stops after the reply, as AWS Lambda freezes one, would cut it short.
+To download a file once instead of on every reply, pass `cache=` what `s3_file_cache` opens, which keeps a copy of each file in an Amazon S3 bucket. It reads and writes through an S3 client you make, such as boto3's. Open one for each reply. A copy is kept without holding up the reply, and leaving the block waits for those not kept yet: a process that stops after the reply, as AWS Lambda freezes one, would cut them short.
 
 ```python
 import boto3
-from cobito import S3FileCache
+from cobito import s3_file_cache
 
 s3 = boto3.client("s3")
 
-file_cache = S3FileCache(s3, bucket="my-bucket", team_id=team_id)
-try:
-    files = await fetch_files(selections, bot_token=bot_token, build=build, cache=file_cache)
+async with s3_file_cache(s3, bucket="my-bucket", team_id=team_id) as cache:
+    files = await fetch_files(selections, bot_token=bot_token, build=build, cache=cache)
     ...  # send the conversation and stream the reply
-finally:
-    await file_cache.settle()
 ```
 
 A copy is kept under `slack-files/<team ID>/<file ID>/<file name>` (`FILE_KEY_PREFIX`), with the file's media type as its Content-Type, and only after the file passed the checks a download goes through. Files whose content can change under the same ID, such as snippets, have `editable` set and always come from Slack. A copy that cannot be read or kept is logged and costs only a download; it never fails a reply.
@@ -206,7 +218,9 @@ When the agent fails before sending anything back, the conversation may have bee
 You hand over how to send the conversation once. It gets the replies to send, the message metadata for the reply (set when the conversation was cut), and an `Arrival` to pass the reply's events through:
 
 ```python
-from cobito import apply_history_cut, report_reply_failure, send_with_resend
+from contextlib import aclosing
+
+from cobito import apply_history_cut, send_with_resend
 
 EVENT_TYPE = "my_bot_history"
 
@@ -216,26 +230,20 @@ replies = apply_history_cut(replies, bot_user_id=bot_user_id, event_type=EVENT_T
 async def send(sent, metadata, arrival):
     # call_my_agent and stream_reply are yours: one calls the model or agent,
     # the other renders its events into the RotatingChatStream.
-    events = arrival.watch(call_my_agent(sent))
-    await stream_reply(stream, events, metadata=metadata)
+    async with aclosing(call_my_agent(sent)) as events:
+        await stream_reply(stream, arrival.watch(events), metadata=metadata)
 
 
-try:
-    await send_with_resend(
-        replies,
-        send,
-        bot_user_id=bot_user_id,
-        event_type=EVENT_TYPE,
-        resendable=lambda error: not isinstance(error, TimeoutError),
-    )
-except Exception:
-    logger.exception("Failed to reply")
-    await report_reply_failure(
-        client, channel_id=channel_id, thread_ts=thread_ts, streamer=stream
-    )
+await send_with_resend(  # in the block of streamed_reply
+    replies,
+    send,
+    bot_user_id=bot_user_id,
+    event_type=EVENT_TYPE,
+    resendable=lambda error: not isinstance(error, TimeoutError),
+)
 ```
 
-The metadata is `history_cut_metadata`; put it on the reply's last message (`stop(metadata=...)`), and `apply_history_cut` reads it back from the thread, so the next turn starts from what fitted. `get_replies` reads the thread with the metadata. The event type is yours to name; a cut recorded under another type is ignored. `resendable` leaves out failures no shorter conversation can avoid, and `counts` leaves out events that should not count as the reply having started, such as an error the agent streams as an event. `report_reply_failure` finishes a reply that has opened a message with a note, or posts the note as a new reply. The note is `REPLY_FAILURE_TEXT` unless you pass another; pass `TIMEOUT_TEXT` for a reply that went quiet. `close_open_streams` closes the replies still streaming on shutdown with `SHUTDOWN_TEXT`. The three notes are fixed, so the frame around the conversation reads the same on every app built on cobito.
+The metadata is `history_cut_metadata`; put it on the reply's last message (`stop(metadata=...)`), and `apply_history_cut` reads it back from the thread, so the next turn starts from what fitted. `get_replies` reads the thread with the metadata. The event type is yours to name; a cut recorded under another type is ignored. `resendable` leaves out failures no shorter conversation can avoid, and `counts` leaves out events that should not count as the reply having started, such as an error the agent streams as an event.
 
 ### Answering a request from outside Slack
 
@@ -268,12 +276,13 @@ async def answer(request, thread_ts):
 
 
 sqs = boto3.client("sqs", region_name=queue_region(queue_url))
-asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
+# asyncio.run cancels it as the app stops, and waits for it.
+polling = asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
 ```
 
 `queue_region` reads the region from the queue URL, so the client reaches the queue wherever it is, and refuses a URL that is not an SQS queue's. A queued request comes with none of the context a Slack event carries, so read what the answer needs once, before polling: `scopes_from_header` reads the bot's scopes from the `x-oauth-scopes` header of a call such as `auth.test`.
 
-A receive waits up to 20 seconds, so a request is taken up as soon as it arrives. A message stays hidden while it is answered, renewed for as long as that takes, so the requests in one FIFO message group are answered in the order they were sent. It comes off the queue once the opening is posted and the answer has run, whether or not the answer succeeded, so nothing is answered twice; a message whose opening could not be posted is left for the queue to deliver again, and one that is not a request is dropped. Give the queue a dead-letter queue (`maxReceiveCount`) for messages that keep failing. Where the messages arrive some other way, such as an AWS Lambda SQS trigger, `answer_queued_message` does the same for one message and tells whether it is done with.
+A receive waits up to 20 seconds, so a request is taken up as soon as it arrives. A message stays hidden while it is answered, renewed for as long as that takes, so the requests in one FIFO message group are answered in the order they were sent. It comes off the queue once the opening is posted and the answer has run, whether or not the answer succeeded, so a failed answer is not tried again; a message whose opening could not be posted is left for the queue to deliver again, as is one being answered when polling is cancelled, and one that is not a request is dropped. Give the queue a dead-letter queue (`maxReceiveCount`) for messages that keep failing. Where the messages arrive some other way, such as an AWS Lambda SQS trigger, `answer_queued_message` does the same for one message and tells whether it is done with.
 
 ### Asking a form
 
@@ -338,14 +347,13 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `determine_thread_ts_to_reply(payload)` | Say which thread to reply in |
 | `get_replies(client, payload, channel_id=, user_id=)` | Read the conversation a post belongs to |
 | `build_reply_from_post(payload, user_id)` | Take a post outside a thread as the reply that opens a conversation |
-| `RotatingChatStream` | A streamed reply that continues in a new message when one fills up or Slack closes it after 10 minutes |
-| `close_open_streams(markdown_text=SHUTDOWN_TEXT)` | Close every reply still streaming, for shutdown |
-| `note_after_reply(text)` | Set a note off from the reply it is appended to |
+| `streamed_reply(client, channel=, thread_ts=, recipient_team_id=, recipient_user_id=, buffer_size=, note_for=)` | Stream a reply into a thread, and have it end whole or with a note |
+| `RotatingChatStream`, `append`, `stop`, `upload_file` | The reply it gives, which continues in a new message when one fills up or Slack closes it after 10 minutes |
 | `ReplyRenderer`, `ReplyRenderer.handle(event)`, `ReplyRenderer.finish(metadata=)` | Stream a reply's text and tool events into a `RotatingChatStream` |
 | `ReplyEvent`, `TextDelta`, `ToolResult`, `FileOutput` | The events it takes, with `ToolUse` and `Thinking` |
 | `ToolUse`, `Thinking`, `tool_chunks(completed=, started=, error=)` | The chunks that show a tool call, or the model thinking, starting and finishing |
 | `PLAN_TITLE` | The heading over the tasks |
-| `WaitingReaction`, `WAITING_REACTION` | The reaction on the post being worked on |
+| `waiting_reaction(client, channel_id=, message_ts=)`, `WAITING_REACTION` | Have the post being worked on marked with a reaction |
 | `build_reply_text(reply, bot_user_id=, display_names=, rewrite=)` | Read a reply as the text the model is given |
 | `collect_user_ids(replies, bot_user_id=, rewrite=)` | Find the people and apps a thread mentions |
 | `DisplayNames`, `DisplayNames.fetch(client, user_ids)` | Look up what they are called, remembering what was found |
@@ -354,7 +362,7 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `select_files(replies, bot_user_id=, bot_scopes=, allowed_modalities=)` | Pick the files to download from a thread |
 | `fetch_files(selections, bot_token=, build=, cache=None)` | Download the picked files and shape each one |
 | `FileCache` | Copies of files that `fetch_files` looks in before downloading |
-| `S3FileCache(s3, bucket=, team_id=)`, `S3Client`, `GetObjectResponse`, `FILE_KEY_PREFIX` | Copies kept in an S3 bucket |
+| `s3_file_cache(s3, bucket=, team_id=)`, `S3FileCache`, `S3Client`, `GetObjectResponse`, `FILE_KEY_PREFIX` | Copies kept in an S3 bucket |
 | `parse_file_input_modalities(value)` | Read a comma-separated list of modalities |
 | `FileToFetch`, `Modality`, `CONVERSE_FORMATS`, `MAX_SLOTS_BY_MODALITY`, `MAX_BYTES_BY_MODALITY` | The selection and its limits |
 | `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=, max_slots_by_modality=)` | Cut a thread down to one request |
@@ -362,7 +370,6 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `REPLY_FAILURE_TEXT`, `TIMEOUT_TEXT`, `SHUTDOWN_TEXT` | The fixed notes for a reply that does not finish |
 | `send_with_resend(replies, send, bot_user_id=, event_type=, resendable=, counts=, log_suffix=)` | Send a conversation, and again smaller each time it fails before replying |
 | `Arrival` | Notes whether a reply's events have started arriving |
-| `report_reply_failure(client, channel_id=, thread_ts=, streamer=, text=REPLY_FAILURE_TEXT)` | Report a failed reply in its thread |
 | `history_cut_metadata(oldest_ts, event_type=)` | The message metadata recording where a conversation was cut |
 | `apply_history_cut(replies, bot_user_id=, event_type=)` | Keep the replies from the last recorded cut |
 | `drop_older_replies(replies, bot_user_id=, attempt=)` | Drop the oldest replies for one try |

@@ -4,7 +4,7 @@ from base64 import b64encode
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
-from itertools import permutations, product
+from itertools import product
 
 from cobito._files_logic import FileToFetch, Modality
 from cobito._payload_logic import (
@@ -12,13 +12,17 @@ from cobito._payload_logic import (
     _attached_bytes,
     _file_ids_of,
     _file_sizes_by_id,
+    _listed_in,
     _modalities_past_slots,
+    _within_bytes,
+    _within_slots,
     _without_last_file_of,
     _without_oldest_file_in,
     compact_to_payload_budget,
     file_payload_bytes,
     reply_payload_bytes,
 )
+from cobito._replies_logic import start_on_a_person
 
 OVERHEAD = 320
 
@@ -136,284 +140,20 @@ def test_without_a_budget_given_thirty_million_bytes_fit_and_no_more():
         ) == (replies, [_selection("F1")] if fits else [])
 
 
-def test_file_entries_that_name_no_file_count_for_nothing():
-    file = {"id": "F1", "size": 3_000}
-    malformed: list[object] = ["nonsense", None, ["nope"], [{"size": 5}, 3]]
-    for odd, budget in product(malformed, (1, 200, 300, 2_500, 4_400, 9_000)):
-        for with_file in (False, True) if isinstance(odd, list) else (False,):
-            shown = [file] if with_file else []
-            selections = [_selection("F1")] if with_file else []
-            kept = [
-                compact_to_payload_budget(
-                    [
-                        {"user": "U0AAA", "text": "old", "files": files},
-                        _reply("U0AAA", "new"),
-                    ],
-                    selections,
-                    bot_user_id="UBOT",
-                    display_names={},
-                    file_overhead_bytes=OVERHEAD,
-                    max_payload_bytes=budget,
-                )
-                for files in ([*odd, *shown] if isinstance(odd, list) else odd, shown)
-            ]
-            assert [r["text"] for r in kept[0][0]] == [r["text"] for r in kept[1][0]]
-            assert kept[0][1] == kept[1][1]
-
-
-def test_the_thread_that_survives_fits_and_is_cut_only_from_the_oldest_end():
-    # Every reply attaches files of its own: a file ID is not shared between
-    # messages here. Sizes and budgets straddle a file, a reply, and both.
-    users = ("U0AAA", "UBOT")
-    texts = ("", "ああ")
-    attachments = ((), (3_000,), (10, 3_000), (3_000, 1))
-    budgets = (1, 200, 300, 2_500, 4_400, 5_000, 9_000, 20_000)
-    for count in range(1, 4):
-        for shapes in product(product(users, texts, attachments), repeat=count):
-            replies = [
-                _reply(
-                    user,
-                    text,
-                    [(f"F{index}_{n}", size) for n, size in enumerate(sizes)],
-                )
-                for index, (user, text, sizes) in enumerate(shapes)
-            ]
-            sizes_by_id = {
-                file["id"]: file["size"]
-                for reply in replies
-                for file in reply.get("files", [])
-            }
-            # Newest first, the way the selection hands them over; the bot's
-            # own uploads are not taken.
-            selections = [
-                _selection(file["id"])
-                for reply in reversed(replies)
-                if reply["user"] != "UBOT"
-                for file in reply.get("files", [])
-            ]
-            for budget in budgets:
-                before = deepcopy((replies, selections))
-                kept_replies, kept_files = compact_to_payload_budget(
-                    replies,
-                    selections,
-                    bot_user_id="UBOT",
-                    display_names={},
-                    file_overhead_bytes=OVERHEAD,
-                    max_payload_bytes=budget,
-                )
-                assert (replies, selections) == before
-                case = (shapes, budget)
-
-                # A non-empty suffix of the thread, and a subsequence of the
-                # selection.
-                assert kept_replies == replies[len(replies) - len(kept_replies) :]
-                assert kept_replies, case
-                remaining = iter(selections)
-                assert all(kept in remaining for kept in kept_files), case
-
-                # What went is the dropped replies' files and the oldest kept
-                # reply's last ones, so that reply keeps a prefix of its own.
-                dropped_ids = {s.file_id for s in selections} - {
-                    s.file_id for s in kept_files
-                }
-                oldest_ids = [f["id"] for f in kept_replies[0].get("files", [])]
-                newer_ids = {
-                    f["id"]
-                    for reply in kept_replies[1:]
-                    for f in reply.get("files", [])
-                }
-                assert not dropped_ids & newer_ids, case
-                kept_ids = {s.file_id for s in kept_files}
-                kept_of_oldest = [i for i in oldest_ids if i in kept_ids]
-                selected_of_oldest = [
-                    i for i in oldest_ids if i in {s.file_id for s in selections}
-                ]
-                assert kept_of_oldest == selected_of_oldest[: len(kept_of_oldest)]
-
-                # What is kept fits, unless it is down to the last reply alone.
-                estimate = sum(
-                    reply_payload_bytes(r, bot_user_id="UBOT", display_names={})
-                    for r in kept_replies
-                ) + sum(_file_bytes(sizes_by_id[s.file_id]) for s in kept_files)
-                if len(kept_replies) > 1 or kept_files:
-                    assert estimate <= budget, case
-
-                # Nothing went that the budget had room for: putting back
-                # the last thing dropped would not have fitted.
-                if len(selected_of_oldest) > len(kept_of_oldest):
-                    restored = selected_of_oldest[len(kept_of_oldest)]
-                    assert estimate + _file_bytes(sizes_by_id[restored]) > budget
-                elif len(kept_replies) < len(replies):
-                    # The bot's replies go along with the person's before them.
-                    dropped = replies[: len(replies) - len(kept_replies)]
-                    people = [i for i, r in enumerate(dropped) if r["user"] != "UBOT"]
-                    restored_replies = dropped[people[-1] if people else 0 :]
-                    assert (
-                        estimate
-                        + sum(
-                            reply_payload_bytes(r, bot_user_id="UBOT", display_names={})
-                            for r in restored_replies
-                        )
-                        > budget
-                    ), case
-                    assert kept_replies[0]["user"] != "UBOT" or len(kept_replies) == 1
-
-
-def test_a_file_several_replies_carry_is_counted_once_per_reply():
-    # A downloaded file goes into every message that lists it. The selection
-    # holds it once per reply when slots allow, or only once when the
-    # modality's slots run out.
-    shared = ("S", 2_000)
-    attachments = ((), (shared,), (("A", 10), shared), (shared, ("A", 10)))
-    budgets = (1, 300, 2_500, 4_400, 5_000, 7_000, 9_000, 20_000)
-    for count in range(1, 4):
-        for shapes in product(attachments, repeat=count):
-            replies = [
-                _reply(
-                    "U0AAA",
-                    f"r{index}",
-                    [
-                        (file_id if file_id == "S" else f"{file_id}{index}", size)
-                        for file_id, size in files
-                    ],
-                )
-                for index, files in enumerate(shapes)
-            ]
-            sizes_by_id = {
-                file["id"]: file["size"]
-                for reply in replies
-                for file in reply.get("files", [])
-            }
-            per_reply = [
-                _selection(file["id"])
-                for reply in reversed(replies)
-                for file in reply.get("files", [])
-            ]
-            once = list({s.file_id: s for s in reversed(per_reply)}.values())[::-1]
-            for selections, budget in product((per_reply, once), budgets):
-                before = deepcopy((replies, selections))
-                kept_replies, kept_files = compact_to_payload_budget(
-                    replies,
-                    selections,
-                    bot_user_id="UBOT",
-                    display_names={},
-                    file_overhead_bytes=OVERHEAD,
-                    max_payload_bytes=budget,
-                )
-                assert (replies, selections) == before
-                case = (shapes, [s.file_id for s in selections], budget)
-
-                assert kept_replies, case
-                assert kept_replies == replies[len(replies) - len(kept_replies) :]
-
-                # A file a kept newer reply carries is still there.
-                kept_ids = {s.file_id for s in kept_files}
-                newer_ids = {
-                    f["id"]
-                    for reply in kept_replies[1:]
-                    for f in reply.get("files", [])
-                }
-                selected_ids = {s.file_id for s in selections}
-                assert newer_ids & selected_ids <= kept_ids, case
-
-                # What is kept fits, counting a file once per reply that
-                # carries it, unless it is down to the last reply alone.
-                estimate = sum(
-                    reply_payload_bytes(r, bot_user_id="UBOT", display_names={})
-                    for r in kept_replies
-                ) + sum(
-                    _file_bytes(sizes_by_id[f["id"]])
-                    for r in kept_replies
-                    for f in r.get("files", [])
-                    if f["id"] in kept_ids
-                )
-                if len(kept_replies) > 1 or kept_files:
-                    assert estimate <= budget, case
-
-
-def _blocks(shapes: tuple, files: list[FileToFetch], modality: str) -> int:
-    """Count the blocks of a modality, one per reply that lists the file."""
-    ids = {f.file_id for f in files if f.modality == modality}
-    return sum(file_id in ids for listed in shapes for file_id in listed)
-
-
-def test_files_go_until_each_modality_fits_its_slots_and_no_message_does():
-    # Two documents, an image and a video, each of which any reply may list;
-    # an ID two replies list is one file attached to both. The budget holds
-    # everything, so only the counts can make anything go.
-    modalities: dict[str, Modality] = {
-        "D1": "document",
-        "D2": "document",
-        "I1": "image",
-        "V1": "video",
-    }
-    listings = [
-        list(ids) for count in range(3) for ids in permutations(modalities, count)
+def test_without_slots_given_five_documents_stay():
+    files = [
+        replace(_selection(f"D{n}"), modality="document", format="pdf")
+        for n in range(6)
     ]
-    slot_sets: tuple[dict[Modality, int], ...] = (
-        {"document": 1, "image": 1, "video": 1},
-        {"document": 2, "image": 0},
-    )
-    for count in range(1, 4):
-        for shapes in product(listings, repeat=count):
-            replies = [
-                _reply("U0AAA", f"r{index}", [(file_id, 10) for file_id in ids])
-                for index, ids in enumerate(shapes)
-            ]
-            listed = list(
-                dict.fromkeys(file_id for ids in reversed(shapes) for file_id in ids)
-            )
-            selections = [
-                FileToFetch(
-                    file_id=file_id,
-                    url=f"https://files.slack.com/{file_id}",
-                    modality=modalities[file_id],
-                    format="pdf",
-                    name=file_id,
-                    editable=False,
-                )
-                for file_id in listed
-            ]
-            for slots in slot_sets:
-                before = deepcopy((replies, selections))
-
-                kept_replies, kept_files = compact_to_payload_budget(
-                    replies,
-                    selections,
-                    bot_user_id="UBOT",
-                    display_names={},
-                    file_overhead_bytes=OVERHEAD,
-                    max_slots_by_modality=slots,
-                )
-
-                assert (replies, selections) == before
-                case = (shapes, slots)
-                assert kept_replies == replies, case
-                remaining = iter(selections)
-                assert all(kept in remaining for kept in kept_files), case
-
-                # The order files go in: the oldest message first, and its
-                # last attachment first, a file belonging to the newest
-                # message that lists it.
-                home = {
-                    file_id: (index, -position)
-                    for index, ids in enumerate(shapes)
-                    for position, file_id in enumerate(ids)
-                }
-                for modality in ("document", "image", "video"):
-                    limit = slots.get(modality, 0)
-                    assert _blocks(shapes, kept_files, modality) <= limit, case
-                    of_modality = sorted(
-                        (s for s in selections if s.modality == modality),
-                        key=lambda s: home[s.file_id],
-                    )
-                    gone = [s for s in of_modality if s not in kept_files]
-                    # What went is where that order starts, and no more than
-                    # had to: putting back the last of it would not fit.
-                    assert gone == of_modality[: len(gone)], case
-                    if gone:
-                        restored = [*kept_files, gone[-1]]
-                        assert _blocks(shapes, restored, modality) > limit, case
+    replies = [_reply("U0AAA", files=[(file.file_id, 1) for file in files])]
+    # Converse takes five documents, and the last attached is the first to go.
+    assert compact_to_payload_budget(
+        replies,
+        files,
+        bot_user_id="UBOT",
+        display_names={},
+        file_overhead_bytes=OVERHEAD,
+    ) == (replies, files[:5])
 
 
 # --- the parts of the cut, each on its own ----------------------------------------
@@ -421,6 +161,9 @@ def test_files_go_until_each_modality_fits_its_slots_and_no_message_does():
 MODALITY: dict[str, Modality] = {"A": "image", "B": "image", "C": "video"}
 KEPT = [replace(_selection(name), modality=MODALITY[name]) for name in "ABC"]
 SIZES = {"A": 1, "B": 10, "C": 100}
+
+
+BOT = "UBOT"
 
 
 def _listings(most: int) -> list[tuple[str, ...]]:
@@ -433,19 +176,27 @@ def _listing(names: str) -> dict:
     return _reply("U1", files=[(name, SIZES.get(name, 7)) for name in names])
 
 
-def test_only_what_slack_names_as_a_file_is_one():
-    others: list[object] = ["A", None, {}, {"id": 1, "size": 1}, {"size": 1}]
+def test_a_replys_files_are_read_in_order_with_the_sizes_slack_names():
+    # A deleted file, and one an event tells by its ID alone, name no size.
+    unsized = [{"id": "D", "mode": "tombstone"}, {"id": "E", "mode": "file_access"}]
     for names in ("", "A", "BA", "ABC"):
         reply = _listing(names)
-        for files in ([*others, *reply["files"]], [*reply["files"], *others]):
-            assert _file_ids_of({"files": files}) == list(names)
-            assert _file_sizes_by_id([{"files": files}]) == {
-                name: SIZES[name] for name in names
-            }
+        sizes = {name: SIZES[name] for name in names}
+        assert _file_ids_of(reply) == list(names)
+        assert _file_sizes_by_id([reply]) == sizes
+        more = {"files": [*reply["files"], *unsized]}
+        assert _file_ids_of(more) == [*names, "D", "E"]
+        assert _file_sizes_by_id([more, reply]) == sizes
     for reply in ({}, {"files": None}):
         assert _file_ids_of(reply) == []
         assert _file_sizes_by_id([reply]) == {}
-    assert _file_sizes_by_id([{"files": [{"id": "A", "size": "1"}]}]) == {}
+
+
+def test_a_file_stays_while_any_reply_lists_it():
+    for names in _listings(2):
+        listed = "".join(names)
+        kept = _listed_in([_listing(each) for each in names], KEPT)
+        assert kept == [KEPT["ABC".index(name)] for name in "ABC" if name in listed]
 
 
 def test_files_cost_their_bytes_once_for_every_reply_listing_them():
@@ -512,6 +263,14 @@ def test_the_oldest_file_of_a_modality_goes_that_no_newer_reply_lists():
             dropped = _dropped(KEPT, _without_oldest_file_in(replies, KEPT, modalities))
 
             assert dropped in ours
+            # Of the files its message shows, it is the last that may go.
+            home = max(at for at, each in enumerate(names) if str(dropped) in each)
+            alone = [
+                n
+                for n in names[home]
+                if n in ours and n not in "".join(names[home + 1 :])
+            ]
+            assert dropped == alone[-1]
             # The newest listing of the one that goes is older than, or in the
             # same reply as, that of every other.
             newest = {
@@ -519,3 +278,92 @@ def test_the_oldest_file_of_a_modality_goes_that_no_newer_reply_lists():
                 for name in ours
             }
             assert newest[str(dropped)] == min(newest.values())
+
+
+def test_files_go_until_every_modality_fits_its_slots_and_no_more_than_that():
+    for listings in _listings(3):
+        replies = [_listing(names) for names in listings]
+        # The order files go in: the oldest message first, and its last file
+        # first, a file being of the newest message that lists it.
+        home = {
+            name: (at, -names.index(name))
+            for at, names in enumerate(listings)
+            for name in names
+        }
+        for image, video in product(range(3), repeat=2):
+            slots: dict[Modality, int] = {"image": image, "video": video}
+            kept = _within_slots(replies, KEPT, slots)
+            case = (listings, slots)
+
+            assert not _modalities_past_slots(replies, kept, slots), case
+            assert [file for file in KEPT if file in kept] == kept, case
+            for modality in slots:
+                files = [f for f in KEPT if f.modality == modality]
+                order = sorted(
+                    (f for f in files if f.file_id in home),
+                    key=lambda f: home[f.file_id],
+                )
+                gone = [f for f in files if f not in kept]
+                assert gone == sorted(order[: len(gone)], key=KEPT.index), case
+                if gone:
+                    # The last to go had no room.
+                    restored = [*kept, order[len(gone) - 1]]
+                    past = _modalities_past_slots(replies, restored, slots)
+                    assert modality in past, case
+
+
+def _cost_of(kept: list[dict], files: list[FileToFetch], texts: list[int]) -> int:
+    """What the newest replies cost with these files, 10 bytes added to each."""
+    text = sum(texts[len(texts) - len(kept) :])
+    return text + _attached_bytes(kept, files, {**SIZES, "Z": 7}, 10)
+
+
+def test_what_goes_for_its_bytes_goes_one_by_one_from_the_oldest_end():
+    for listings, authors in product(_listings(3)[1:], product((BOT, "U1"), repeat=3)):
+        replies = [
+            {**_listing(names), "user": author}
+            for names, author in zip(listings, authors, strict=False)
+        ]
+        texts = [50, 5, 500][: len(replies)]
+        before = deepcopy(replies)
+
+        def within(
+            most: int, replies: list[dict] = replies, texts: list[int] = texts
+        ) -> tuple[list[dict], list[FileToFetch]]:
+            return _within_bytes(
+                replies,
+                KEPT,
+                text_bytes=texts,
+                bot_user_id=BOT,
+                file_overhead_bytes=10,
+                max_payload_bytes=most,
+            )
+
+        kept, files = replies, KEPT
+        # What fits is left as it is; a byte less, and the next thing goes.
+        while within(cost := _cost_of(kept, files, texts)) == (kept, files):
+            fewer, left = within(cost - 1)
+            if (fewer, left) == (kept, files):
+                break
+            case = (listings, authors, len(kept))
+            newer = {name for reply in kept[1:] for name in _file_ids_of(reply)}
+            own = [
+                name
+                for name in _file_ids_of(kept[0])
+                if name in {f.file_id for f in files} and name not in newer
+            ]
+            if own:
+                # A message gives up its files first, the last of them before
+                # the rest, but for one that a newer message shows too.
+                assert fewer == kept, case
+                assert left == [f for f in files if f.file_id != own[-1]], case
+            else:
+                # Then it goes, with the bot's replies that would open the rest.
+                assert fewer == start_on_a_person(kept[1:], bot_user_id=BOT), case
+                listed = {name for reply in fewer for name in _file_ids_of(reply)}
+                assert left == [f for f in files if f.file_id in listed], case
+            kept, files = fewer, left
+        # The last reply stays, without its files, even where that is too much.
+        assert kept == replies[-1:], (listings, authors)
+        assert not {f.file_id for f in files} & set(_file_ids_of(kept[0]))
+        assert replies == before

@@ -11,20 +11,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from typing import TypeGuard
 
 from slack_as_markdown import message_as_markdown
 
 from cobito._events_logic import is_own_post
+from cobito._threads_logic import awaits_file_info
 
 # What Slack calls a person or an app. Anything else standing where one
 # does is a name already — an incoming webhook posts under one.
 _SLACK_ID = re.compile(r"[UW][A-Z0-9]{2,}")
-
 # A mention of a person or an app, in Slack's form.
 _MENTION = re.compile(r"<@([UW][A-Z0-9]{2,})>")
-
-
 # What marks the opening of an answer to a request from outside Slack.
 OPENING_METADATA = {"event_type": "cobito_opening", "event_payload": {}}
 
@@ -47,11 +44,8 @@ def is_opening_post(reply: dict, bot_user_id: str | None) -> bool:
     """
     if not is_own_post(bot_user_id, reply):
         return False
-    metadata = reply.get("metadata")
-    marked = (
-        isinstance(metadata, dict)
-        and metadata.get("event_type") == OPENING_METADATA["event_type"]
-    )
+    metadata = reply.get("metadata") or {}
+    marked = metadata.get("event_type") == OPENING_METADATA["event_type"]
     thread_ts = reply.get("thread_ts")
     return marked or (thread_ts is not None and thread_ts == reply.get("ts"))
 
@@ -150,31 +144,26 @@ def collect_user_ids(
     return found
 
 
-def pick_display_name(user: object) -> str | None:
+def pick_display_name(user: dict) -> str | None:
     """
     Pick a human-readable name from a users.info user object.
 
     Args:
-        user (object): The `user` value of a users.info response.
+        user (dict): The `user` value of a users.info response.
 
     Returns:
         str | None: The profile display name, falling back to the profile
             real name, then the top-level real name and username; None when
             nothing usable is present.
     """
-    if not isinstance(user, dict):
-        return None
-    profile = user.get("profile")
-    if isinstance(profile, dict):
-        for key in ("display_name", "real_name"):
-            name = profile.get(key)
-            if isinstance(name, str) and name:
-                return name
-    for key in ("real_name", "name"):
-        name = user.get(key)
-        if isinstance(name, str) and name:
-            return name
-    return None
+    profile = user.get("profile") or {}
+    names = (
+        profile.get("display_name"),
+        profile.get("real_name"),
+        user.get("real_name"),
+        user.get("name"),
+    )
+    return next((name for name in names if name), None)
 
 
 def _said(
@@ -200,28 +189,11 @@ def _behind_speaker(reply: dict, text: str) -> str:
     nobody's behalf, is its words alone.
     """
     speaker = reply.get("user", reply.get("username"))
-    if not isinstance(speaker, str):
+    if speaker is None:
         return text
     if _SLACK_ID.fullmatch(speaker):
         return f"<@{speaker}>: {text}"
     return f"@{speaker}: {text}"
-
-
-def awaits_file_info(file: object) -> TypeGuard[dict]:
-    """
-    Tell whether a file is known by its ID alone until it is looked up.
-
-    Slack sends an event about a file first shared in a Slack Connect channel
-    without saying anything of the file but its ID, and has the app ask
-    `files.info` for the rest. A thread read from Slack has it all.
-
-    Args:
-        file (object): An entry of a post's `files`.
-
-    Returns:
-        bool: True if `files.info` is to be asked about it.
-    """
-    return isinstance(file, dict) and file.get("file_access") == "check_file_info"
 
 
 def _with_file_names(reply: dict, spoken: str) -> str:
@@ -239,34 +211,27 @@ def _with_file_names(reply: dict, spoken: str) -> str:
 
 
 def _file_lines(reply: dict) -> list[str]:
+    """Name the files a reply shows, in the order it shows them."""
+    lines = map(_file_line, reply.get("files") or [])
+    return [line for line in lines if line is not None]
+
+
+def _file_line(file: dict) -> str | None:
     """
-    Name the files a reply shows, in the order it shows them.
+    Name a file as a thread shows it, if Slack names it at all.
 
     A file is shown under its title, which is its file name unless someone
     gave it one of its own; where the two differ, the thread shows the
     title and the name is what the file downloads as, so both travel. One
     that could not be looked up goes by its ID, as people do, so that the
-    conversation still says a file is there. Any other file Slack names in
-    neither field is left out.
+    conversation still says a file is there.
     """
-    files = reply.get("files")
-    if not isinstance(files, list):
-        return []
-    lines = []
-    for file in files:
-        if not isinstance(file, dict):
-            continue
-        name = file.get("name")
-        title = file.get("title")
-        name = name if isinstance(name, str) and name else ""
-        title = title if isinstance(title, str) and title else ""
-        if title and name and title != name:
-            lines.append(f"[file: {title} ({name})]")
-        elif title or name:
-            lines.append(f"[file: {title or name}]")
-        elif awaits_file_info(file):
-            lines.append(f"[file: {file['id']}]")
-    return lines
+    name, title = file.get("name"), file.get("title")
+    if title and name and title != name:
+        return f"[file: {title} ({name})]"
+    if title or name:
+        return f"[file: {title or name}]"
+    return f"[file: {file['id']}]" if awaits_file_info(file) else None
 
 
 def _named(said: str, display_names: Mapping[str, str]) -> str:

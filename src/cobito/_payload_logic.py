@@ -14,7 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 
 from cobito._files_logic import MAX_SLOTS_BY_MODALITY, FileToFetch, Modality
-from cobito._thread_logic import build_reply_text, start_on_a_person
+from cobito._replies_logic import build_reply_text, start_on_a_person
 
 # How large one request payload may grow. Bedrock Converse refuses a request
 # whose whole body passes 32,000,000 bytes (measured 2026-08-26, the same
@@ -146,36 +146,71 @@ def compact_to_payload_budget(
         tuple[list[dict], list[FileToFetch]]: The replies that survive, in
             chronological order, and the files still worth downloading.
     """
+    return _within_bytes(
+        replies,
+        _within_slots(replies, selections, max_slots_by_modality),
+        text_bytes=[
+            reply_payload_bytes(
+                reply,
+                bot_user_id=bot_user_id,
+                display_names=display_names,
+                rewrite=rewrite,
+            )
+            for reply in replies
+        ],
+        bot_user_id=bot_user_id,
+        file_overhead_bytes=file_overhead_bytes,
+        max_payload_bytes=max_payload_bytes,
+    )
+
+
+def _within_slots(
+    replies: list[dict],
+    files: list[FileToFetch],
+    max_slots_by_modality: Mapping[Modality, int],
+) -> list[FileToFetch]:
+    """Drop the oldest files until no modality carries more blocks than its slots."""
+    kept = files
+    while over := _modalities_past_slots(replies, kept, max_slots_by_modality):
+        kept = _without_oldest_file_in(replies, kept, over)
+    return kept
+
+
+def _within_bytes(
+    replies: list[dict],
+    files: list[FileToFetch],
+    *,
+    text_bytes: list[int],
+    bot_user_id: str | None,
+    file_overhead_bytes: int,
+    max_payload_bytes: int,
+) -> tuple[list[dict], list[FileToFetch]]:
+    """
+    Drop files and messages from the oldest end until the rest fits.
+
+    `text_bytes` says what each reply's text costs.
+    """
     sizes = _file_sizes_by_id(replies)
-    kept_replies = list(replies)
-    kept_files = list(selections)
-    text_bytes = [
-        reply_payload_bytes(
-            reply,
-            bot_user_id=bot_user_id,
-            display_names=display_names,
-            rewrite=rewrite,
-        )
-        for reply in replies
-    ]
-    while over := _modalities_past_slots(
-        kept_replies, kept_files, max_slots_by_modality
+    while (
+        sum(text_bytes[-len(replies) :])
+        + _attached_bytes(replies, files, sizes, file_overhead_bytes)
+        > max_payload_bytes
     ):
-        kept_files = _without_oldest_file_in(kept_replies, kept_files, over)
-    while True:
-        total = sum(text_bytes[len(replies) - len(kept_replies) :]) + _attached_bytes(
-            kept_replies, kept_files, sizes, file_overhead_bytes
-        )
-        if total <= max_payload_bytes:
+        fewer = _without_last_file_of(replies[0], replies[1:], files)
+        if len(fewer) < len(files):
+            files = fewer
+        elif len(replies) > 1:
+            replies = start_on_a_person(replies[1:], bot_user_id=bot_user_id)
+            files = _listed_in(replies, files)
+        else:
             break
-        fewer = _without_last_file_of(kept_replies[0], kept_replies[1:], kept_files)
-        if len(fewer) < len(kept_files):
-            kept_files = fewer
-            continue
-        if len(kept_replies) == 1:
-            break
-        kept_replies = start_on_a_person(kept_replies[1:], bot_user_id=bot_user_id)
-    return kept_replies, kept_files
+    return replies, files
+
+
+def _listed_in(replies: list[dict], files: list[FileToFetch]) -> list[FileToFetch]:
+    """Give the files that any of the replies still lists."""
+    listed = {file_id for reply in replies for file_id in _file_ids_of(reply)}
+    return [selection for selection in files if selection.file_id in listed]
 
 
 def _attached_bytes(
@@ -192,7 +227,7 @@ def _attached_bytes(
     """
     kept_ids = {selection.file_id for selection in kept_files}
     return sum(
-        file_payload_bytes(sizes.get(file_id, 0), overhead_bytes=overhead_bytes)
+        file_payload_bytes(sizes[file_id], overhead_bytes=overhead_bytes)
         for reply in replies
         for file_id in _file_ids_of(reply)
         if file_id in kept_ids
@@ -264,24 +299,14 @@ def _without_last_file_of(
 
 
 def _file_ids_of(reply: dict) -> list[str]:
-    files = reply.get("files")
-    if not isinstance(files, list):
-        return []
-    return [
-        file["id"]
-        for file in files
-        if isinstance(file, dict) and isinstance(file.get("id"), str)
-    ]
+    return [file["id"] for file in reply.get("files") or []]
 
 
 def _file_sizes_by_id(replies: list[dict]) -> dict[str, int]:
-    sizes: dict[str, int] = {}
-    for reply in replies:
-        for file in reply.get("files") or []:
-            if not isinstance(file, dict):
-                continue
-            file_id = file.get("id")
-            size = file.get("size")
-            if isinstance(file_id, str) and isinstance(size, int):
-                sizes[file_id] = size
-    return sizes
+    """Read each file's size, where Slack names one; a selected file has one."""
+    return {
+        file["id"]: file["size"]
+        for reply in replies
+        for file in reply.get("files") or []
+        if "size" in file
+    }

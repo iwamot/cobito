@@ -6,6 +6,7 @@ from itertools import product
 
 import pytest
 
+from cobito._replies_logic import OPENING_METADATA
 from cobito._requests_logic import (
     NotARequestError,
     QueuedRequest,
@@ -14,8 +15,8 @@ from cobito._requests_logic import (
     add_request,
     opening_text,
     parse_queued_request,
+    thread_of_answer,
 )
-from cobito._thread_logic import OPENING_METADATA
 
 BOT = "UBOT00001"
 _MISSING = object()
@@ -63,6 +64,12 @@ def test_the_opening_post_reads_the_slack_message_or_else_the_prompt():
     ):
         request = QueuedRequest("C1", prompt, slack_message)
         assert opening_text(request) == (slack_message if slack_message else prompt)
+
+
+def test_an_answer_goes_in_the_thread_named_or_in_the_openings_own():
+    for named in (None, "1.0"):
+        request = QueuedRequest(channel="C1", prompt="Hi", thread_ts=named)
+        assert thread_of_answer(request, "2.0") == (named or "2.0")
 
 
 def test_a_request_ends_the_conversation_and_its_posted_prompt_gives_way():

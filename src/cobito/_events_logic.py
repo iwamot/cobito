@@ -1,18 +1,12 @@
-"""Pure logic for deciding whether to answer a Slack post, and where.
+"""Pure logic for a Slack post: who made it, whom it is meant for, and its thread.
 
-Everything here reads the event payload or the request's headers alone, so
-it works the same under Bolt or anything else that hands over Slack's
-events.
+It takes an event's payload or the request's headers alone, so it works the
+same under Bolt or anything else that hands over Slack's events.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-
-# The page asked of conversations.replies. 1000 is the cap it accepts, and a
-# page is taken from the thread's newest end, so this is also the most
-# replies any answer is built from.
-MAX_THREAD_REPLIES = 1000
 
 
 def is_retried_request(headers: Mapping[str, Sequence[str]]) -> bool:
@@ -82,6 +76,20 @@ def is_post_mentioned(bot_user_id: str | None, post: dict | None) -> bool:
     return post is not None and f"<@{bot_user_id}>" in post.get("text", "")
 
 
+def is_addressed_directly(bot_user_id: str | None, payload: dict) -> bool:
+    """
+    Tell whether a post says by itself that it is meant for the bot.
+
+    Args:
+        bot_user_id (str | None): The bot's own user ID.
+        payload (dict): The Slack post payload.
+
+    Returns:
+        bool: True if it mentions the bot or was made in a DM with it.
+    """
+    return is_post_mentioned(bot_user_id, payload) or is_post_in_dm(payload)
+
+
 def is_own_post(bot_user_id: str | None, post: dict | None) -> bool:
     """
     Tell whether a post was made by the bot itself.
@@ -98,24 +106,6 @@ def is_own_post(bot_user_id: str | None, post: dict | None) -> bool:
     )
 
 
-def parent_is_bots(bot_user_id: str | None, posts: Sequence[dict]) -> bool:
-    """
-    Tell whether a thread's parent post makes the thread the bot's.
-
-    It does when it mentions the bot or was made by the bot.
-
-    Args:
-        bot_user_id (str | None): The bot's own user ID.
-        posts (Sequence[dict]): What reading the parent gave: the parent
-            first, or nothing when there is none to read.
-
-    Returns:
-        bool: True if the thread is the bot's.
-    """
-    parent = posts[0] if posts else None
-    return is_post_mentioned(bot_user_id, parent) or is_own_post(bot_user_id, parent)
-
-
 def determine_thread_ts_to_reply(payload: dict) -> str:
     """
     Say which thread to reply in.
@@ -130,31 +120,17 @@ def determine_thread_ts_to_reply(payload: dict) -> str:
     Returns:
         str: The thread timestamp to reply in.
     """
-    thread_ts = payload.get("thread_ts")
-    return thread_ts if isinstance(thread_ts, str) else payload["ts"]
+    return thread_of(payload) or payload["ts"]
 
 
-def build_reply_from_post(payload: dict, user_id: str) -> dict:
+def thread_of(payload: dict) -> str | None:
     """
-    Take a post outside a thread as the reply that opens a conversation.
-
-    The blocks and attachments travel with the text: they hold what the post
-    shows, a forwarded message included, where the text is only Slack's
-    summary of it. The post then reads the same whether it is the whole
-    conversation or the first line of one.
+    Say which thread a post was made in.
 
     Args:
-        payload (dict): The event payload of the post.
-        user_id (str): The ID of the user who made the post.
+        payload (dict): The Slack post payload.
 
     Returns:
-        dict: The post in the shape of a reply from the thread.
+        str | None: The thread's timestamp, or None for a post outside one.
     """
-    return {
-        "text": payload["text"],
-        "blocks": payload.get("blocks"),
-        "attachments": payload.get("attachments"),
-        "user": user_id,
-        "bot_id": payload.get("bot_id"),
-        "files": payload.get("files"),
-    }
+    return payload.get("thread_ts")

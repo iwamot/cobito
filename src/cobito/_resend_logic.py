@@ -21,8 +21,10 @@ outside Slack: the bot's replies that a try would open on are dropped with it.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from cobito._events_logic import is_own_post
-from cobito._thread_logic import is_bot_reply, start_on_a_person
+from cobito._replies_logic import is_bot_reply, start_on_a_person
 
 
 def history_cut_metadata(oldest_ts: str, *, event_type: str) -> dict:
@@ -62,11 +64,7 @@ def apply_history_cut(
     oldest = _latest_cut(replies, bot_user_id, event_type)
     if oldest is None:
         return replies
-    kept = [
-        reply
-        for reply in replies
-        if isinstance(reply.get("ts"), str) and _ts_key(reply["ts"]) >= oldest
-    ]
+    kept = [reply for reply in replies if _ts_key(reply["ts"]) >= oldest]
     return start_on_a_person(kept, bot_user_id=bot_user_id)
 
 
@@ -75,24 +73,12 @@ def _latest_cut(
 ) -> tuple[int, int] | None:
     """Find the cut the newest of the bot's replies records, if any does."""
     for reply in reversed(replies):
-        if bot_user_id is None or reply.get("user") != bot_user_id:
+        if not is_own_post(bot_user_id, reply):
             continue
-        metadata = reply.get("metadata")
-        if not isinstance(metadata, dict):
-            continue
-        if metadata.get("event_type") != event_type:
-            continue
-        payload = metadata.get("event_payload")
-        oldest = payload.get("oldest_ts") if isinstance(payload, dict) else None
-        if isinstance(oldest, str) and _is_ts(oldest):
-            return _ts_key(oldest)
+        metadata = reply.get("metadata") or {}
+        if metadata.get("event_type") == event_type:
+            return _ts_key(metadata["event_payload"]["oldest_ts"])
     return None
-
-
-def _is_ts(value: str) -> bool:
-    """Tell whether a string has the shape of a Slack timestamp."""
-    seconds, dot, fraction = value.partition(".")
-    return seconds.isdigit() and (not dot or fraction.isdigit())
 
 
 def _ts_key(ts: str) -> tuple[int, int]:
@@ -124,19 +110,7 @@ def drop_older_replies(
             already left as little as there can be, so there is nothing more
             to drop.
     """
-    asked = max(
-        (
-            index
-            for index, reply in enumerate(replies)
-            if not is_own_post(bot_user_id, reply)
-        ),
-        default=len(replies) - 1,
-    )
-    starts = [
-        index
-        for index, reply in enumerate(replies[: asked + 1])
-        if index and not is_bot_reply(reply, bot_user_id)
-    ]
+    starts = _possible_starts(replies, bot_user_id)
     total, following = 1, 2
     for _ in range(attempt):
         if not starts:
@@ -148,31 +122,82 @@ def drop_older_replies(
     return replies[start:]
 
 
-def next_try(
-    replies: list[dict], *, bot_user_id: str | None, event_type: str, failed: int
+def _possible_starts(replies: list[dict], bot_user_id: str | None) -> list[int]:
+    """
+    Find where a shortened conversation can open, oldest first.
+
+    That is after its first reply, on one that is not the bot's, and no later
+    than the newest reply the bot did not post, which is being answered.
+    """
+    asked = max(
+        (
+            index
+            for index, reply in enumerate(replies)
+            if not is_own_post(bot_user_id, reply)
+        ),
+        default=len(replies) - 1,
+    )
+    return [
+        index
+        for index, reply in enumerate(replies[: asked + 1])
+        if index and not is_bot_reply(reply, bot_user_id)
+    ]
+
+
+def try_after_failure(
+    error: Exception,
+    replies: list[dict],
+    *,
+    failed: int,
+    arrived: bool,
+    resendable: Callable[[Exception], bool] | None,
+    bot_user_id: str | None,
+    event_type: str,
 ) -> tuple[list[dict], dict | None] | None:
     """
-    Say what to send of a conversation after so many tries of it failed.
+    Say what to send of a conversation after a try of it failed, if anything.
 
     The conversation is sent whole twice, so that a passing failure costs
     nothing, and then with its oldest replies dropped (`drop_older_replies`),
-    until there is nothing more to drop.
+    until there is nothing more to drop. Nothing is sent again once the reply
+    has started, nor after a failure that is not worth it.
 
     Args:
+        error (Exception): What the try failed with.
         replies (list[dict]): The conversation, as Slack replies in
             chronological order.
+        failed (int): How many tries have failed so far.
+        arrived (bool): Whether anything of the reply arrived before that.
+        resendable (Callable[[Exception], bool] | None): Whether a failure is
+            worth another try; every one is when omitted.
         bot_user_id (str | None): The bot's own user ID.
         event_type (str): The app's metadata event type for cuts.
-        failed (int): How many tries have failed so far.
 
     Returns:
         tuple[list[dict], dict | None] | None: The replies to send, and the
             metadata recording where they were cut, which is None for the
-            whole conversation; or None when there is nothing left to try.
+            whole conversation; or None when nothing is to be sent.
     """
-    if failed < 2:
+    if arrived or (resendable is not None and not resendable(error)):
+        return None
+    if failed == 1:
         return replies, None
     shorter = drop_older_replies(replies, bot_user_id=bot_user_id, attempt=failed - 1)
     if shorter is None:
         return None
     return shorter, history_cut_metadata(shorter[0]["ts"], event_type=event_type)
+
+
+def starts_reply(event: object, counts: Callable[[object], bool] | None) -> bool:
+    """
+    Tell whether an event of a reply's stream counts as the reply having started.
+
+    Args:
+        event (object): The event.
+        counts (Callable[[object], bool] | None): The app's word on it; every
+            event counts when it has none.
+
+    Returns:
+        bool: True if the reply has started with it.
+    """
+    return counts is None or counts(event)

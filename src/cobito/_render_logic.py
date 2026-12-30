@@ -53,22 +53,50 @@ class Append:
     chunks: list[dict] | None = None
 
 
+@dataclass(frozen=True)
+class Upload:
+    """A file to upload beside the reply."""
+
+    name: str
+    data: bytes
+
+
+@dataclass(frozen=True)
+class LeftOut:
+    """Something of the reply that is not shown, and why, for the log."""
+
+    reason: str
+
+
+Show = Append | Upload | LeftOut
+
+
 def plan_event(
     active: Task | None, event: ReplyEvent
-) -> tuple[Task | None, list[Append]]:
+) -> tuple[Task | None, list[Show]]:
     """
-    Say what a reply event appends, and which task shows after it.
+    Say how a reply event is shown, and which task shows after it.
+
+    A file goes beside the reply and leaves its task showing. An empty one is
+    left out: Slack refuses an empty upload (observed by hand in the Slack UI;
+    the API documentation says nothing about it), and the failure would cost
+    the whole reply. The reason is for whoever made the file, the only one who
+    can fix it.
 
     Args:
         active (Task | None): The task showing, if any.
         event (ReplyEvent): The event that just arrived.
 
     Returns:
-        tuple[Task | None, list[Append]]: The task showing afterwards, and
-            the appends to make, in order.
+        tuple[Task | None, list[Show]]: The task showing afterwards, and what
+            to show, in order.
     """
+    if isinstance(event, FileOutput):
+        if not event.data:
+            return active, [LeftOut(f"Skipped an empty file (name: {event.name})")]
+        return active, [Upload(event.name, event.data)]
     if isinstance(event, Thinking):
-        if isinstance(active, Thinking) and event == active:
+        if event == active:
             # The same stretch of thinking again: it is already showing.
             return active, []
         return event, [Append(chunks=tool_chunks(completed=active, started=event))]
@@ -86,12 +114,8 @@ def plan_event(
                 Append(chunks=tool_chunks(completed=active, error=event.error))
             ]
         return active, []
-    if isinstance(event, FileOutput):
-        # Uploaded beside the stream rather than into it, so the task of the
-        # tool that made the file stays as it is.
-        return active, []
-    appends = [Append(chunks=tool_chunks(completed=active))] if active else []
-    return None, [*appends, Append(markdown_text=event.text)]
+    closing = [Append(chunks=tool_chunks(completed=active))] if active else []
+    return None, [*closing, Append(markdown_text=event.text)]
 
 
 def plan_finish(active: Task | None) -> list[dict] | None:
@@ -109,15 +133,10 @@ def plan_finish(active: Task | None) -> list[dict] | None:
 
 def _fills_in_name(*, active: ToolUse, event: ToolUse) -> bool:
     """
-    Tell whether a repeated tool event names the tool the first one did not.
+    Tell whether an event of the same call names the tool the first one did not.
 
     The id has to be known for that: `tool_use_id` is optional, and two calls
     that never carried one compare equal to each other — without the check,
     an unnamed second tool would rename the first one's task.
     """
-    return (
-        event.tool_use_id is not None
-        and event.tool_use_id == active.tool_use_id
-        and bool(event.name)
-        and not active.name
-    )
+    return event.tool_use_id is not None and bool(event.name) and not active.name

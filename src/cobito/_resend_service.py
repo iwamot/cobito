@@ -11,7 +11,7 @@ import itertools
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 
-from cobito._resend_logic import next_try
+from cobito._resend_logic import starts_reply, try_after_failure
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,9 @@ class Arrival:
         """
         Pass the events through, noting the first one that counts.
 
+        It does not close the stream when the reply stops short; whoever
+        opened it does.
+
         Args:
             events (AsyncIterator[T]): The reply's event stream.
 
@@ -48,7 +51,7 @@ class Arrival:
             T: The same events.
         """
         async for event in events:
-            if self._counts is None or self._counts(event):
+            if starts_reply(event, self._counts):
                 self.arrived = True
             yield event
 
@@ -105,10 +108,14 @@ async def send_with_resend(
             await send(sent, metadata, arrival)
             return
         except Exception as error:
-            if arrival.arrived or (resendable is not None and not resendable(error)):
-                raise
-            following = next_try(
-                replies, bot_user_id=bot_user_id, event_type=event_type, failed=failed
+            following = try_after_failure(
+                error,
+                replies,
+                failed=failed,
+                arrived=arrival.arrived,
+                resendable=resendable,
+                bot_user_id=bot_user_id,
+                event_type=event_type,
             )
             if following is None:
                 raise

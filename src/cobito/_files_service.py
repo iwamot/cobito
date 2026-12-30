@@ -1,15 +1,13 @@
-"""I/O for downloading Slack files and handing them over base64-encoded.
+"""Downloading Slack files with the bot token, a few at a time.
 
-Selection and the retry policy are pure (`cobito._files_logic`); this module
-performs the authorized downloads with the bot token, base64-encodes the
-content, and has the caller shape each file into what its model is sent. A
-caller that keeps copies of the files lends them through `FileCache`.
+Which files, when to try again, and what each comes to for the model are
+decided in `cobito._files_logic` and `cobito._download_logic`. A caller that
+keeps copies of the files lends them through `FileCache`.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 from collections.abc import Callable
 from typing import Protocol
@@ -17,18 +15,19 @@ from typing import Protocol
 import aiohttp
 from slack_sdk.errors import SlackApiError
 
-from cobito._files_logic import (
+from cobito._download_logic import (
     MAX_DOWNLOAD_ATTEMPTS,
-    FileToFetch,
     download_refusal,
     expected_content_types,
+    is_broken,
     retry_delay_seconds,
+    shape_files,
+    unreachable_message,
 )
+from cobito._file_cache_logic import cache_for
+from cobito._files_logic import FileToFetch
 
 logger = logging.getLogger(__name__)
-
-PDF_MAGIC_PREFIX = b"%PDF-"
-
 
 # What one file download is given. `sock_connect` and `sock_read` are the
 # limits that judge it: how long the socket may take to open, and how long
@@ -50,8 +49,14 @@ _DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=120, sock_connect=10, sock_read=
 MAX_CONCURRENT_DOWNLOADS = 5
 
 
-class _TransientDownloadError(SlackApiError):
-    """A download failure a further attempt could still get past."""
+class _DownloadError(SlackApiError):
+    """A failed download, telling whether another attempt could get past it."""
+
+    def __init__(
+        self, message: str, response: aiohttp.ClientResponse | None, *, passing: bool
+    ) -> None:
+        super().__init__(message, response)
+        self.passing = passing
 
 
 class FileCache(Protocol):
@@ -113,44 +118,94 @@ async def fetch_files[T](
     Returns:
         dict[str, T]: What `build` made of each file, keyed by Slack file ID.
     """
-    if not selections:
-        return {}
+    contents = await _fetch_all(selections, bot_token=bot_token, cache=cache)
+    return shape_files(selections, contents, build)
+
+
+async def _fetch_all(
+    selections: list[FileToFetch], *, bot_token: str, cache: FileCache | None
+) -> list[bytes | None]:
+    """Give what each file holds, None for one to be left out; stop at a failure."""
     slots = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
-    async with aiohttp.ClientSession() as session:
-
-        async def fetch(selection: FileToFetch) -> T | None:
-            keeper = None if selection.editable else cache
-            if keeper is not None and (kept := await keeper.get(selection)) is not None:
-                return build(selection, base64.b64encode(kept).decode("utf-8"))
-            async with slots:
-                content = await _download_slack_file(
-                    session=session,
-                    url=selection.url,
-                    bot_token=bot_token,
-                    expected_content_types=expected_content_types(selection.format),
+    try:
+        async with aiohttp.ClientSession() as session, asyncio.TaskGroup() as group:
+            tasks = [
+                group.create_task(
+                    _fetch_file(
+                        selection,
+                        session=session,
+                        slots=slots,
+                        bot_token=bot_token,
+                        cache=cache_for(selection, cache),
+                    )
                 )
-            if selection.format == "pdf" and not content.startswith(PDF_MAGIC_PREFIX):
-                logger.warning(f"Skipped invalid PDF (url: {selection.url})")
-                return None
-            if keeper is not None:
-                keeper.put(selection, content)
-            return build(selection, base64.b64encode(content).decode("utf-8"))
+                for selection in selections
+            ]
+    except ExceptionGroup as failures:
+        # The downloads are independent, so the first failure is the one the
+        # turn fails on; the group adds only that the rest were cancelled with
+        # it. What caused the failure stays on it.
+        failure = failures.exceptions[0]
+        raise failure from failure.__cause__
+    return [task.result() for task in tasks]
 
-        try:
-            async with asyncio.TaskGroup() as group:
-                tasks = [
-                    group.create_task(fetch(selection)) for selection in selections
-                ]
-        except ExceptionGroup as failures:
-            # The downloads are independent, so the first failure is the
-            # one the turn fails on; the group adds only that the rest were
-            # cancelled with it.
-            raise failures.exceptions[0] from None
-    return {
-        selection.file_id: block
-        for selection, task in zip(selections, tasks, strict=True)
-        if (block := task.result()) is not None
-    }
+
+async def _fetch_file(
+    selection: FileToFetch,
+    *,
+    session: aiohttp.ClientSession,
+    slots: asyncio.Semaphore,
+    bot_token: str,
+    cache: FileCache | None,
+) -> bytes | None:
+    """
+    Give what a file holds, from the copy kept of it if there is one.
+
+    Args:
+        selection (FileToFetch): The file.
+        session (aiohttp.ClientSession): The session to download through.
+        slots (asyncio.Semaphore): What a download waits its turn on.
+        bot_token (str): The bot token authorizing the download.
+        cache (FileCache | None): Where a copy of the file is kept, if it may
+            be.
+
+    Returns:
+        bytes | None: The content, or None for a file to be left out.
+    """
+    if cache is None:
+        return await _download_checked(
+            selection, session=session, slots=slots, bot_token=bot_token
+        )
+    kept = await cache.get(selection)
+    if kept is not None:
+        return kept
+    content = await _download_checked(
+        selection, session=session, slots=slots, bot_token=bot_token
+    )
+    if content is not None:
+        cache.put(selection, content)
+    return content
+
+
+async def _download_checked(
+    selection: FileToFetch,
+    *,
+    session: aiohttp.ClientSession,
+    slots: asyncio.Semaphore,
+    bot_token: str,
+) -> bytes | None:
+    """Download a file in its turn; None for one that is not what it is said to be."""
+    async with slots:
+        content = await _download_slack_file(
+            session=session,
+            url=selection.url,
+            bot_token=bot_token,
+            expected_content_types=expected_content_types(selection.format),
+        )
+    if is_broken(selection, content):
+        logger.warning(f"Skipped invalid PDF (url: {selection.url})")
+        return None
+    return content
 
 
 async def _download_slack_file(
@@ -182,30 +237,29 @@ async def _download_slack_file(
     Raises:
         SlackApiError: If the download fails for good, or keeps failing.
     """
-
-    async def read() -> bytes:
-        return await _read_slack_file(
-            session=session,
-            url=url,
-            bot_token=bot_token,
-            expected_content_types=expected_content_types,
-        )
-
-    for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS):
+    attempt = 1
+    while True:
         try:
-            return await read()
-        except _TransientDownloadError:
-            delay = retry_delay_seconds(attempt)
+            return await _read_slack_file(
+                session=session,
+                url=url,
+                bot_token=bot_token,
+                expected_content_types=expected_content_types,
+            )
+        except _DownloadError as error:
+            delay = retry_delay_seconds(attempt, passing=error.passing)
+            if delay is None:
+                raise
             logger.warning(
-                "Retrying a Slack file download in %ss (attempt %s of %s, url: %s)",
+                "Retrying a Slack file download in %ss (failed %s of %s times, url: %s)",
                 delay,
-                attempt + 1,
+                attempt,
                 MAX_DOWNLOAD_ATTEMPTS,
                 url,
                 exc_info=True,
             )
             await asyncio.sleep(delay)
-    return await read()
+            attempt += 1
 
 
 async def _read_slack_file(
@@ -215,6 +269,7 @@ async def _read_slack_file(
     bot_token: str,
     expected_content_types: list[str],
 ) -> bytes:
+    """Ask Slack for a file once, and take the answer only if it is the file."""
     try:
         async with session.get(
             url,
@@ -228,11 +283,11 @@ async def _read_slack_file(
                 expected_content_types,
             )
             if refusal is not None:
-                failure = _TransientDownloadError if refusal.passing else SlackApiError
-                raise failure(refusal.message, response)
+                raise _DownloadError(refusal.message, response, passing=refusal.passing)
             return await response.read()
     except (aiohttp.ClientError, TimeoutError) as error:
-        # The connection never carried a response to judge, which is the
-        # kind of failure that most often clears on its own.
-        message = f"Request to {url} failed: {error}"
-        raise _TransientDownloadError(message, None) from error
+        # The connection never carried a whole response, which is the kind
+        # of failure that most often clears on its own.
+        raise _DownloadError(
+            unreachable_message(url, error), None, passing=True
+        ) from error

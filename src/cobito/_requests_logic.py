@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from cobito._thread_logic import is_opening_post
+from cobito._replies_logic import is_opening_post
 
 
 class NotARequestError(ValueError):
@@ -87,6 +87,21 @@ def opening_text(request: QueuedRequest) -> str:
             when there is none.
     """
     return request.slack_message or request.prompt
+
+
+def thread_of_answer(request: QueuedRequest, opening_ts: str) -> str:
+    """
+    Tell which thread the answer to a request goes in.
+
+    Args:
+        request (QueuedRequest): The request being answered.
+        opening_ts (str): The timestamp of the opening that was posted.
+
+    Returns:
+        str: The timestamp of the thread the request names, or of the one that
+            the opening starts.
+    """
+    return request.thread_ts or opening_ts
 
 
 def add_request(

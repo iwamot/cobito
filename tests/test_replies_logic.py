@@ -4,14 +4,14 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from itertools import product
 
-from cobito._thread_logic import (
+from cobito._replies_logic import (
     OPENING_METADATA,
     _behind_speaker,
+    _file_line,
     _file_lines,
     _named,
     _said,
     _with_file_names,
-    awaits_file_info,
     build_reply_text,
     collect_user_ids,
     is_bot_reply,
@@ -56,7 +56,7 @@ def test_a_post_of_the_bots_is_an_opening_or_its_own_words_and_no_one_elses_is()
         {},
         {"metadata": OPENING_METADATA},
         {"metadata": {"event_type": "app_history"}},
-        {"metadata": "not a dict"},
+        {"metadata": None},
     )
     for author, place, mark in product(authors, places, marks):
         reply = {"text": "**Issues**", **author, **place, **mark}
@@ -126,26 +126,25 @@ UNTOLD = {
     "user": "",
 }
 # A file, and how it is named.
-FILES: list[tuple[object, str | None]] = [
+FILES: list[tuple[dict, str | None]] = [
     ({"id": "F1", "name": "a.png"}, "[file: a.png]"),
     ({"title": "Plan", "name": "plan.pdf"}, "[file: Plan (plan.pdf)]"),
     ({"title": "plan.pdf", "name": "plan.pdf"}, "[file: plan.pdf]"),
     ({"title": "Plan"}, "[file: Plan]"),
-    ({"title": 42, "name": "a.png"}, "[file: a.png]"),
+    ({"title": None, "name": "a.png"}, "[file: a.png]"),
     # One an app keeps outside Slack, which is never downloaded.
     ({"title": "Spec", "mode": "external", "is_external": True}, "[file: Spec]"),
-    ({"title": "", "name": 42}, None),
+    ({"title": "", "name": None}, None),
     # One deleted since, which the thread shows nothing of.
     ({"id": "F1", "mode": "tombstone"}, None),
     # One an event tells by its ID alone, which could not be looked up.
     (UNTOLD, "[file: F123ABC456]"),
-    ("not a dict", None),
 ]
 
 
 def _replies():
     """Replies, with how each speaks, what it says, and whom that mentions."""
-    attached: list[tuple[object, list[str]]] = [("x", []), (None, [])]
+    attached: list[tuple[list[dict] | None, list[str]]] = [(None, [])]
     for count in range(3):
         for files in product(FILES, repeat=count):
             attached.append(([f for f, _ in files], [n for _, n in files if n]))
@@ -175,6 +174,11 @@ def test_a_thread_mentions_its_speakers_and_those_they_name():
         everyone |= found
         replies.append(reply)
     assert collect_user_ids(replies, bot_user_id=BOT) == everyone
+    # Whom a rewrite mentions is what counts.
+    said = [{"user": BOT, "text": "<@U0AAA>"}]
+    assert collect_user_ids(said, bot_user_id=BOT, rewrite=lambda _: "<@U0BBB>") == {
+        "U0BBB"
+    }
     assert collect_user_ids([], bot_user_id=BOT) == set()
 
 
@@ -191,7 +195,6 @@ def test_a_rewrite_is_given_the_words_and_files_and_changes_nothing_else():
         assert rewritten == speaker + f"{said} @taro [REDACTED]".strip(), reply
         # Mentions are still in Slack's form when it sees them.
         assert [_text({"text": text}, display_names=NAMES) for text in seen] == [said]
-        assert "U0BBB" in collect_user_ids([reply], bot_user_id=BOT, rewrite=rewrite)
 
 
 def test_a_reply_of_whitespace_says_nothing_but_its_speaker():
@@ -212,7 +215,7 @@ def test_a_reply_of_whitespace_says_nothing_but_its_speaker():
 
 
 def test_the_name_shown_is_the_first_there_is_from_the_profile_down():
-    values = (ABSENT, "", 42, "x")
+    values = (ABSENT, "", None, "x")
     for shown in product(values, repeat=4):
         display_name, profile_name, real_name, name = (
             f"{value}{place}" if value == "x" else value
@@ -225,17 +228,12 @@ def test_the_name_shown_is_the_first_there_is_from_the_profile_down():
         assert pick_display_name({**top, "profile": profile}) == (
             usable[0] if usable else None
         ), shown
-        # Without a profile that can be read, from the rest.
+        # Without a profile, from the rest.
         rest = [n for n in usable if n in top.values()]
-        for unreadable in ({}, {"profile": None}, {"profile": "x"}):
+        for unreadable in ({}, {"profile": None}, {"profile": {}}):
             assert pick_display_name({**top, **unreadable}) == (
                 rest[0] if rest else None
             )
-
-
-def test_what_is_not_a_user_has_no_name():
-    for user in (None, "not a dict", ["x"], {}):
-        assert pick_display_name(user) is None
 
 
 def _present(**fields: object) -> dict:
@@ -250,15 +248,8 @@ def test_files_are_named_in_order_and_those_without_a_name_left_out():
         for files in product(FILES, repeat=count):
             lines = _file_lines({"files": [file for file, _ in files]})
             assert lines == [line for _, line in files if line is not None]
-    for reply in ({}, {"files": None}, {"files": "x"}):
+    for reply in ({}, {"files": None}, {"files": []}):
         assert _file_lines(reply) == []
-
-
-def test_only_a_file_told_by_its_id_alone_awaits_its_info():
-    for file, _ in FILES:
-        assert awaits_file_info(file) == (file is UNTOLD), file
-    # Slack also says so of a file it lets the app see.
-    assert not awaits_file_info({**UNTOLD, "mode": "hosted", "file_access": "visible"})
 
 
 def test_the_words_come_first_and_the_files_in_a_paragraph_under_them():
@@ -275,7 +266,7 @@ def test_a_speaker_is_mentioned_by_id_or_named_and_nobody_is_neither():
                 assert _behind_speaker(reply, text) == f"<@{speaker}>: {text}"
         for name in ("some-webhook", "U", "u0aaa", "U0AAA B"):
             assert _behind_speaker({"username": name}, text) == f"@{name}: {text}"
-        for reply in ({}, {"user": None}, {"username": 1}):
+        for reply in ({}, {"user": None}, {"username": None}):
             assert _behind_speaker(reply, text) == text
 
 
@@ -290,19 +281,35 @@ def test_every_mention_is_named_and_none_is_left_to_notify():
             assert _named(_named(said, NAMES), {}) == _named(said, NAMES)
 
 
-def test_what_is_said_keeps_its_mentions_until_they_are_named():
-    for reply, speaker, said, mentions in _replies():
-        whole = _said(reply, BOT, None)
-
-        assert _named(whole, NAMES) == speaker + said
-        for user_id in mentions:
-            assert f"<@{user_id}>" in whole
+def test_what_is_said_keeps_its_mentions_as_slack_writes_them():
+    # What each speaks behind, for `_named` to name.
+    behind = ["", "<@U0AAA>: ", "<@U0123456>: ", "@some-webhook: ", ""]
+    before = {speaker: b for (_, speaker), b in zip(SPEAKERS, behind, strict=True)}
+    read_as = {text: read for text, read, _ in WORDS}
+    for reply, speaker, said, _ in _replies():
+        words = reply["text"] + said.removeprefix(read_as[reply["text"]])
+        assert _said(reply, BOT, None) == before[speaker] + words, reply
+        # A rewrite is given the words alone, without who said them.
         given: list[str] = []
 
         def masked(text: str, given: list[str] = given) -> str:
             given.append(text)
             return "masked"
 
-        assert _said(reply, BOT, masked).endswith("masked")
-        # It is given the words alone, without who said them.
-        assert whole.endswith(given[0])
+        assert _said(reply, BOT, masked) == before[speaker] + "masked"
+        assert given == [words]
+
+
+def test_a_file_is_named_by_title_and_name_or_whichever_there_is():
+    lookup = "check_file_info"
+    for name, title in product(("a.png", "", None), ("A", "a.png", "", None)):
+        for access in ("visible", lookup):
+            file = {"id": "F1", "name": name, "title": title, "file_access": access}
+            line = _file_line(file)
+            names = [text for text in (title, name) if text]
+            if names:
+                assert line is not None
+                assert all(text in line for text in names)
+                assert line.count("a.png") <= 1
+            else:
+                assert line == ("[file: F1]" if access == lookup else None)

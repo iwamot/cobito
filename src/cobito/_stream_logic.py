@@ -1,470 +1,570 @@
-"""Pure logic for the streaming reply: its state, its breaks, and its notes.
+"""Pure logic for streaming a reply: what to ask of Slack next, and what its answer changes.
 
-The SDK helper buffers markdown until its buffer size and only then calls
-the API, so an append that raised — and the buffered appends before it —
-never reached Slack. That tail is kept as `PendingAppend`s until a call
-reports having reached the API, and a rollover replays it into the fresh
-message with nothing lost.
+A reply is written into a message until that is full, or Slack closes it, and
+goes on in a new one. Where it has come to is a `StreamState`. `next_step` says
+what to ask of Slack from there, and `after` where Slack's answer leads.
+Asking for one step after the other until there is none left takes the reply
+to its goal. However Slack answers, the steps come to an end: a close that
+fails is tried again `MAX_CLOSES` times in all, and anything else once.
 
-Where a reply has come to is a `StreamState`, and what a call to Slack did to
-it is a function from one state to the next. The stream I/O itself lives in
-`cobito._stream_service`.
+`finishing`, `given_up` and `stopped` say what a reply is to end with: all of
+it, or a note that says why not. `cobito._stream_service` does the asking.
 """
 
 from __future__ import annotations
 
-import re
-from collections.abc import Container
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 
-from slack_sdk.errors import SlackApiError
+from cobito._errors_logic import error_reason, may_have_gone_through
+from cobito._markdown_logic import (
+    SOFT_MESSAGE_LENGTH,
+    note_after_reply,
+    open_fence,
+    split_point,
+)
+from cobito._texts import SHUTDOWN_TEXT
 
-from cobito._errors_logic import error_reason
+# How often closing one message is tried before giving it up.
+MAX_CLOSES = 3
+
+# What Slack is given to show: Markdown, or a change to a task.
+Chunks = tuple[dict, ...]
 
 
-def is_message_too_long(error: SlackApiError) -> bool:
+class Outcome(Enum):
+    """What came of a call to Slack."""
+
+    TAKEN = auto()
+    # The message takes no more text.
+    FULL = auto()
+    # The message is not streaming any more: an earlier close went through, or
+    # Slack closed it itself, as it does some 10 minutes after it opened.
+    CLOSED = auto()
+    REFUSED = auto()
+    # No answer came, so it may have gone through or not.
+    UNANSWERED = auto()
+
+
+def read_outcome(error: Exception) -> Outcome:
     """
-    Tell whether a stream call failed because the message is full.
+    Read what came of a call to Slack that raised.
 
     Args:
-        error (SlackApiError): The error the chat stream call raised.
+        error (Exception): What the call raised.
 
     Returns:
-        bool: True if Slack answered `msg_too_long`; False for any other
-            failure, including one that never carried a response.
+        Outcome: What came of it; never `TAKEN`.
     """
-    return error_reason(error) == "msg_too_long"
+    if may_have_gone_through(error):
+        return Outcome.UNANSWERED
+    reason = error_reason(error)
+    if reason == "msg_too_long":
+        return Outcome.FULL
+    if reason == "message_not_in_streaming_state":
+        return Outcome.CLOSED
+    return Outcome.REFUSED
 
 
-def is_no_longer_streaming(error: SlackApiError) -> bool:
-    """
-    Tell whether a stream call failed because the message is closed already.
+class Doubt(Enum):
+    """What a close that got no answer may have done."""
 
-    Args:
-        error (SlackApiError): The error the chat stream call raised.
-
-    Returns:
-        bool: True if Slack answered `message_not_in_streaming_state`; False
-            for any other failure, including one that never carried a
-            response.
-    """
-    return error_reason(error) == "message_not_in_streaming_state"
-
-
-def note_after_reply(text: str) -> str:
-    """
-    Set a note off from the reply it is appended to.
-
-    An app's own notes — a failure, a shutdown — are appended to whatever
-    the reply had streamed so far, which is a sentence stopped wherever it
-    was. Without a break the note reads as the next few words of it.
-
-    Args:
-        text (str): The note.
-
-    Returns:
-        str: The note, opening on a line of its own.
-    """
-    return f"\n\n{text}"
+    NONE = auto()
+    # The message may be closed already.
+    CLOSED = auto()
+    # So it may, with the last of the reply in it.
+    WHOLE = auto()
 
 
 @dataclass(frozen=True)
-class PendingAppend:
-    """One append handed to the current stream but possibly not delivered."""
+class Message:
+    """The message a reply is being written into."""
 
-    markdown_text: str | None
-    chunks: list[dict] | None
-
-
-class Message(Enum):
-    """What is known of the message the reply is being written to."""
-
-    NOT_OPENED = auto()
-    # The call that opens it got no answer, so it may be open, with a
-    # timestamp nobody was told.
-    MAYBE_OPENED = auto()
-    OPENED = auto()
-    # It may be closed without what the reply ends with: a close got no
-    # answer, or Slack said it was no longer streaming, having closed it
-    # itself.
-    MAYBE_CLOSED = auto()
+    ts: str
+    # The Markdown in it.
+    text: str = ""
+    # It takes nothing more, and is to be closed as it is.
+    is_full: bool = False
+    # How often closing it has failed.
+    closes: int = 0
+    doubt: Doubt = Doubt.NONE
 
 
-class End(Enum):
-    """Where the last append of the reply, such as a note, has got to."""
+@dataclass(frozen=True)
+class Start:
+    """Open a new message with chunks, leaving the rest for later."""
 
-    # Handed to the current message: Slack has it, or it is still pending.
-    HANDED = auto()
-    # Lost on the way to a new message, which failed before its turn came.
-    NOT_HANDED = auto()
-    # In a close that got no answer, so Slack saying later that the message is
-    # no longer streaming can mean that the close went through.
-    IN_UNANSWERED_CLOSE = auto()
-    # In the call that opened the message and got no answer, so the message
-    # has it if there is one.
-    IN_UNANSWERED_START = auto()
+    chunks: Chunks
+    rest: Chunks
 
 
-class Call(Enum):
-    """What a call to Slack does, and what goes with it."""
+@dataclass(frozen=True)
+class Add:
+    """Add chunks to the open message."""
 
-    # Appends, opening the message if need be, with all that is pending.
-    APPEND = auto()
-    # Closes the message with all that is pending. One not opened yet is opened
-    # by a call of its own first, which carries nothing.
-    CLOSE = auto()
-    # Closes the message as it stands.
-    BARE_CLOSE = auto()
+    message: Message
+    chunks: Chunks
+
+
+@dataclass(frozen=True)
+class Close:
+    """Close the open message with chunks, leaving the rest for the next one."""
+
+    message: Message
+    chunks: Chunks
+    rest: Chunks
+    metadata: dict | None
+
+
+@dataclass(frozen=True)
+class Find:
+    """Look in the thread for a message whose opening got no answer."""
+
+
+@dataclass(frozen=True)
+class Post:
+    """Post the note as a message of its own."""
+
+    text: str
+
+
+Step = Start | Add | Close | Find | Post
+
+
+@dataclass(frozen=True)
+class Writing:
+    """The reply is to get more."""
+
+
+@dataclass(frozen=True)
+class Finishing:
+    """The reply has all it is to have, and its last message is to be closed."""
+
+    # What the last message is to keep.
+    metadata: dict | None = None
+
+
+@dataclass(frozen=True)
+class Telling:
+    """The reply was given up, and the thread is to be told so."""
+
+    note: str
+
+
+@dataclass(frozen=True)
+class Told:
+    """The reply was given up, and nothing is left to tell."""
+
+
+Goal = Writing | Finishing | Telling | Told
 
 
 @dataclass(frozen=True)
 class StreamState:
     """Where a streamed reply has come to."""
 
-    message: Message = Message.NOT_OPENED
-    # The markdown handed to the current message, delivered or not.
-    text: str = ""
-    # The appends handed to the current message that no call has confirmed
-    # reached Slack, oldest first: what a rollover replays.
-    pending: tuple[PendingAppend, ...] = ()
-    end: End = End.HANDED
-    # The reply was given up, and nothing is to be added to it.
-    abandoned: bool = False
+    goal: Goal = Writing()
+    # What Slack is not known to have yet, oldest first.
+    held: Chunks = ()
+    # The message that is open, if one is.
+    message: Message | None = None
+    # What the next message opens with: a code block that goes on.
+    opening: str = ""
+    # A message may be open that nobody was told the timestamp of.
+    is_lost: bool = False
+    # The last step failed, and nothing goes on until the app says how.
+    failed: bool = False
 
 
-def handed(state: StreamState, append: PendingAppend, *, last: bool) -> StreamState:
-    """
-    Take an append as handed to the current message.
-
-    Args:
-        state (StreamState): The state before.
-        append (PendingAppend): The append.
-        last (bool): Whether the reply ends with it: it is given with the
-            close, or is the last to be replayed into a new message.
-
-    Returns:
-        StreamState: The state with the append pending.
-    """
-    return replace(
-        state,
-        text=state.text + (append.markdown_text or ""),
-        pending=(*state.pending, append),
-        end=End.HANDED if last else state.end,
-    )
-
-
-def closing(
-    state: StreamState, append: PendingAppend, *, started: bool
-) -> StreamState | None:
-    """
-    Take the reply as about to be closed, with what it ends with if anything.
-
-    A close with nothing to add leaves the state as it is, so that when a close
-    is tried again, what the reply ends with stays the last to replay.
-
-    Args:
-        state (StreamState): The state before.
-        append (PendingAppend): What the close was given to end the reply with.
-        started (bool): Whether the reply has a stream to close.
-
-    Returns:
-        StreamState | None: The state to close in, or None when there is
-            nothing to close: the reply was given up, or it never started and
-            is given nothing to end with.
-    """
-    if state.abandoned:
-        return None
-    if not append.markdown_text and not append.chunks:
-        return state if started else None
-    return handed(state, append, last=True)
-
-
-def landed(state: StreamState) -> StreamState:
-    """
-    Take all that was pending as having reached Slack.
-
-    Args:
-        state (StreamState): The state before.
-
-    Returns:
-        StreamState: The state with nothing pending and the message opened.
-    """
-    return replace(state, message=_known(state.message, opened=True), pending=())
-
-
-def goes_on_in_a_new_message(state: StreamState, error: SlackApiError) -> bool:
-    """
-    Tell whether what Slack refused is to be sent in a new message.
-
-    It is when the message is full, and when Slack has closed the message
-    itself, as it does some 10 minutes after it opened. Where a close got no
-    answer before, the message being closed can mean that the close went
-    through, with what it carried, so that is not sent again.
-
-    Args:
-        state (StreamState): The state before the call that failed.
-        error (SlackApiError): The error the call raised.
-
-    Returns:
-        bool: True when the reply goes on in a new message.
-    """
-    return is_message_too_long(error) or (
-        is_no_longer_streaming(error) and state.message is not Message.MAYBE_CLOSED
-    )
-
-
-def unanswered(state: StreamState, call: Call, *, opened: bool) -> StreamState:
-    """
-    Take a call as having got no answer: it may have gone through or not.
-
-    Args:
-        state (StreamState): The state before.
-        call (Call): What the call does.
-        opened (bool): Whether the message has a timestamp. Without one, the
-            call that got no answer is the one that opens the message.
-
-    Returns:
-        StreamState: The state with what may have happened.
-    """
-    if not opened:
-        in_start = call is Call.APPEND and state.end is End.HANDED
-        return replace(
-            state,
-            message=Message.MAYBE_OPENED,
-            end=End.IN_UNANSWERED_START if in_start else state.end,
-        )
-    if call is Call.APPEND:
-        return replace(state, message=_known(state.message, opened=True))
-    in_close = call is Call.CLOSE and state.end is End.HANDED
-    return replace(
-        state,
-        message=Message.MAYBE_CLOSED,
-        end=End.IN_UNANSWERED_CLOSE if in_close else state.end,
-    )
-
-
-def refused(
-    state: StreamState, *, opened: bool, no_longer_streaming: bool
+def with_more(
+    state: StreamState, *, markdown_text: str | None, chunks: list[dict] | None
 ) -> StreamState:
     """
-    Take a call as refused by Slack, having changed nothing.
+    Give a reply more to show.
+
+    A message that may be closed already is only closed for sure, and what is
+    held goes in the next one: closing it with that could not tell whether it
+    got there.
 
     Args:
-        state (StreamState): The state before.
-        opened (bool): Whether the message has a timestamp.
-        no_longer_streaming (bool): Whether Slack said that the message is
-            closed already.
+        state (StreamState): Where the reply has come to.
+        markdown_text (str | None): Markdown to show.
+        chunks (list[dict] | None): Task updates to show after it.
 
     Returns:
-        StreamState: The state with what the refusal tells of the message.
+        StreamState: Where it is with that held.
     """
-    if no_longer_streaming:
-        return replace(state, message=Message.MAYBE_CLOSED)
-    return replace(state, message=_known(state.message, opened=opened))
+    more = (*_markdown(markdown_text or ""), *(chunks or ()))
+    if not more:
+        return state
+    return replace(
+        state,
+        goal=Writing(),
+        held=_joined(state.held, more),
+        message=_not_in_doubt(state.message),
+        failed=False,
+    )
 
 
-def moved_on(
+def finishing(
     state: StreamState,
-) -> tuple[StreamState, tuple[PendingAppend, ...], str | None]:
+    *,
+    markdown_text: str | None,
+    chunks: list[dict] | None,
+    metadata: dict | None,
+) -> StreamState:
     """
-    Leave the current message for a new one.
-
-    Slack closes the code block a finalized message ends inside, so the one
-    that what was delivered ends in is opened again in the new message.
+    Have a reply finished, with what it ends with if anything.
 
     Args:
-        state (StreamState): The state before.
+        state (StreamState): Where the reply has come to.
+        markdown_text (str | None): Markdown it ends with.
+        chunks (list[dict] | None): Task updates it ends with.
+        metadata (dict | None): What its last message is to keep.
 
     Returns:
-        tuple[StreamState, tuple[PendingAppend, ...], str | None]: The state
-            of the new message with nothing handed to it, the appends to
-            replay into it, and the fence line to open it with, or None.
+        StreamState: Where it is, to be finished.
     """
-    undelivered = sum(len(item.markdown_text or "") for item in state.pending)
-    return (
-        replace(
-            state,
-            # One that may be open with no timestamp may be so still.
-            message=Message.MAYBE_OPENED
-            if state.message is Message.MAYBE_OPENED
-            else Message.NOT_OPENED,
-            text="",
-            pending=(),
-            end=End.NOT_HANDED if state.pending else End.HANDED,
-        ),
-        state.pending,
-        open_fence(state.text[: len(state.text) - undelivered]),
+    return replace(
+        with_more(state, markdown_text=markdown_text, chunks=chunks),
+        goal=Finishing(metadata),
+        failed=False,
     )
 
 
-class Unfound(Enum):
-    """A message that may be open with a timestamp nobody was told."""
-
-    WITH_NOTE = auto()
-    WITHOUT_NOTE = auto()
-
-
-def note_was_dropped(state: StreamState) -> bool:
+def given_up(state: StreamState, note: str) -> StreamState:
     """
-    Tell whether closing again has to give the note again.
+    Give a reply up, to tell the thread so.
+
+    A message that may be closed already is only closed for sure, and the note
+    is posted: closing it with the note could not tell whether it got there.
 
     Args:
-        state (StreamState): The state after a close with the note failed.
+        state (StreamState): Where the reply has come to.
+        note (str): What to tell.
 
     Returns:
-        bool: True when moving on to a new message failed before the note was
-            handed to it; False when the stream still holds the note.
+        StreamState: Where it is, to be ended with the note.
     """
-    return state.end is End.NOT_HANDED
-
-
-def note_is_left(before: StreamState, after: StreamState, *, closed: bool) -> bool:
-    """
-    Tell whether the message is sure to have been closed with the note.
-
-    Slack saying that the message is no longer streaming, after a close with
-    the note got no answer, means that the close went through, unless the
-    message may have been closed without the note before.
-
-    Args:
-        before (StreamState): The state before the closes with the note.
-        after (StreamState): The state after them.
-        closed (bool): True when one of them closed the message, False when
-            Slack said that it was closed already.
-
-    Returns:
-        bool: True when the note is there.
-    """
-    return closed or (
-        after.end is End.IN_UNANSWERED_CLOSE
-        and before.message is not Message.MAYBE_CLOSED
+    return replace(
+        state,
+        goal=Telling(note),
+        message=_only_to_be_closed(state.message),
+        failed=False,
     )
 
 
-def unfound_message(state: StreamState, *, note_given: bool) -> Unfound | None:
+def stopped(state: StreamState) -> StreamState:
     """
-    Tell whether to look in the thread for a message opened with no answer.
+    Say how a reply ends when the app stops.
 
     Args:
-        state (StreamState): The state the reply failed in.
-        note_given (bool): Whether the stream was given the note.
+        state (StreamState): Where the reply has come to.
 
     Returns:
-        Unfound | None: Whether that message was opened with the note, or None
-            when there is none to look for.
+        StreamState: Where it is, to be ended with `SHUTDOWN_TEXT` when there
+            was more to come, or what there was may be missing. A reply that
+            has all it is to have only goes on to its end, and so does one that
+            was given up, with the note it has.
     """
-    if state.message is not Message.MAYBE_OPENED:
+    match state.goal:
+        case Writing():
+            return given_up(state, SHUTDOWN_TEXT)
+        case Finishing() if state.is_lost:
+            return given_up(state, SHUTDOWN_TEXT)
+    return replace(state, failed=False)
+
+
+def _only_to_be_closed(message: Message | None) -> Message | None:
+    """Have a message closed as it is when it may be closed already."""
+    if message is None or message.doubt is Doubt.NONE:
+        return message
+    return replace(message, is_full=True)
+
+
+def _not_in_doubt(message: Message | None) -> Message | None:
+    """Have a message closed first when it may be, the reply not being whole."""
+    if message is None or message.doubt is Doubt.NONE:
+        return message
+    return replace(message, is_full=True, doubt=Doubt.CLOSED)
+
+
+def next_step(state: StreamState, buffer_size: int) -> Step | None:
+    """
+    Say what to ask of Slack next.
+
+    Args:
+        state (StreamState): Where the reply has come to.
+        buffer_size (int): How much Markdown to gather before it is sent.
+
+    Returns:
+        Step | None: The step, or None when there is nothing to do for now.
+    """
+    if state.failed:
         return None
-    if note_given and state.end is End.IN_UNANSWERED_START:
-        return Unfound.WITH_NOTE
-    return Unfound.WITHOUT_NOTE
+    if state.message is not None and state.message.is_full:
+        return Close(state.message, (), state.held, None)
+    match state.goal:
+        case Writing():
+            return _step_to_write(state, buffer_size)
+        case Finishing(metadata):
+            return _step_to_finish(state, metadata)
+        case Telling(note):
+            return _step_to_tell(state, note)
+        case Told():
+            return None
 
 
-def _known(message: Message, *, opened: bool) -> Message:
-    """What is known of the message, given whether it has a timestamp."""
-    if opened and message in (Message.NOT_OPENED, Message.MAYBE_OPENED):
-        return Message.OPENED
-    return message
+def _step_to_write(state: StreamState, buffer_size: int) -> Step | None:
+    """The next step of a reply that is to get more."""
+    now, rest = _until_break(state)
+    if rest:
+        return _step_past_break(state, now, rest)
+    if not _is_due(state.held, buffer_size):
+        return None
+    if state.message is None:
+        return _start(state, state.held, ())
+    return Add(state.message, state.held)
 
 
-# How long a streamed message may grow before the reply moves on to the next
-# one at its next paragraph break. Slack refuses a streamed message past about
-# 12,000 characters (measured 2026-11-27, English and Japanese alike, so the
-# limit counts characters rather than bytes). The margin is what a paragraph
-# already under way when the mark is passed has left to finish in.
-SOFT_MESSAGE_LENGTH = 10_000
-
-# A code fence as CommonMark has it, and what follows it on its line. A line
-# with more backticks after the first ones is inline code.
-_FENCE = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})(.*)")
+def _step_to_finish(state: StreamState, metadata: dict | None) -> Step | None:
+    """The next step of a reply that has all it is to have."""
+    now, rest = _until_break(state)
+    if rest:
+        return _step_past_break(state, now, rest)
+    if state.message is not None:
+        return Close(state.message, state.held, (), metadata)
+    return _start(state, state.held, ()) if state.held else None
 
 
-def open_fence(text: str) -> str | None:
+def _step_to_tell(state: StreamState, note: str) -> Step:
+    """The next step of a reply that was given up."""
+    if state.message is not None:
+        told = _markdown(note_after_reply(note))
+        return Close(state.message, _joined(state.held, told), (), None)
+    return Find() if state.is_lost else Post(note)
+
+
+def _step_past_break(state: StreamState, now: Chunks, rest: Chunks) -> Step:
+    """End the message at a break, the rest going in the next one."""
+    if state.message is None:
+        return _start(state, now, rest)
+    return Close(state.message, now, rest, None)
+
+
+def after(
+    state: StreamState, step: Step, outcome: Outcome, *, ts: str | None = None
+) -> StreamState:
     """
-    Tell whether text ends inside a fenced code block.
-
-    Only whole lines count: a last line without its line break may still be
-    on its way. A block opens on a line that starts with three or more
-    backticks or tildes, indented by up to three spaces, and closes on a line
-    of only the same character, at least as many as it opened with.
+    Say where a step leads.
 
     Args:
-        text (str): Markdown streamed so far.
+        state (StreamState): Where the reply was before the step.
+        step (Step): The step.
+        outcome (Outcome): What came of it.
+        ts (str | None): The message that was opened or found.
 
     Returns:
-        str | None: The line that opened the block, as written after its
-            indentation, or None outside one.
+        StreamState: Where the reply is after it.
     """
-    opener: str | None = None
-    opened_with = ""
-    for line in text.split("\n")[:-1]:
-        match = _FENCE.fullmatch(line)
-        if match is None:
-            continue
-        fence, rest = match.groups()
-        if opener is None:
-            opener, opened_with = fence + rest, fence
-        elif fence.startswith(opened_with) and not rest.strip(" \t"):
-            opener = None
-    return opener
+    match step:
+        case Start():
+            return _after_start(state, step, outcome, ts)
+        case Add():
+            return _after_add(state, step, outcome)
+        case Close():
+            return _after_close(state, step, outcome)
+        case Find():
+            found = None if ts is None else Message(ts)
+            return replace(state, is_lost=False, message=found)
+        case Post():
+            # The note is the last that can be done.
+            return replace(state, goal=Told(), failed=outcome is not Outcome.TAKEN)
 
 
-def split_point(
-    sent: str, incoming: str, soft_limit: int
-) -> tuple[int, str | None] | None:
+def _after_start(
+    state: StreamState, step: Start, outcome: Outcome, ts: str | None
+) -> StreamState:
+    if outcome is Outcome.TAKEN and ts is not None:
+        opened = Message(ts, text=_text_of(step.chunks))
+        return replace(state, message=opened, opening="", held=step.rest)
+    if outcome is Outcome.UNANSWERED:
+        return replace(_failed(state, step.rest), is_lost=True)
+    return _failed(state, state.held)
+
+
+def _after_add(state: StreamState, step: Add, outcome: Outcome) -> StreamState:
+    message = step.message
+    match outcome:
+        case Outcome.TAKEN:
+            text = message.text + _text_of(step.chunks)
+            return replace(state, message=replace(message, text=text), held=())
+        case Outcome.FULL:
+            return replace(state, message=replace(message, is_full=True))
+        case Outcome.CLOSED:
+            return _moved_on(state, message.text)
+        case Outcome.REFUSED:
+            return _failed(state, state.held)
+        case Outcome.UNANSWERED:
+            # It may be there already, so it is not sent again.
+            return _failed(state, ())
+
+
+def _after_close(state: StreamState, step: Close, outcome: Outcome) -> StreamState:
+    message = step.message
+    match outcome:
+        case Outcome.TAKEN:
+            return _closed_with(state, step)
+        case Outcome.CLOSED if message.doubt is Doubt.NONE:
+            # It was closed before, without what it was to end with.
+            return _moved_on(state, message.text)
+        case Outcome.CLOSED if message.is_full and message.doubt is Doubt.WHOLE:
+            # The reply is whole after all, so there is nothing to tell.
+            return replace(_moved_on(state, message.text), goal=Told())
+        case Outcome.CLOSED:
+            return _closed_with(state, step)
+        case Outcome.FULL if not message.is_full:
+            # Only an open message can be too long, so no close went through.
+            full = replace(message, is_full=True, doubt=Doubt.NONE)
+            return replace(state, message=full)
+    return _after_failed_close(state, step, outcome)
+
+
+def _closed_with(state: StreamState, step: Close) -> StreamState:
+    """Where the reply is when its message closed with what it was to end with."""
+    message = step.message
+    closed = _moved_on(state, message.text + _text_of(step.chunks))
+    # A full message is closed without the note.
+    told = isinstance(state.goal, Telling) and not message.is_full
+    return replace(closed, held=step.rest, goal=Told() if told else state.goal)
+
+
+def _after_failed_close(
+    state: StreamState, step: Close, outcome: Outcome
+) -> StreamState:
+    """Where the reply is when its message could not be closed."""
+    message = step.message
+    tried = replace(
+        message,
+        closes=message.closes + 1,
+        doubt=_doubt_after(state, step, outcome),
+    )
+    if tried.closes < MAX_CLOSES:
+        return replace(state, message=tried)
+    if isinstance(state.goal, Telling):
+        # The note goes in a post.
+        return _moved_on(state, tried.text)
+    if tried.doubt is Doubt.NONE:
+        return _failed(replace(state, message=replace(tried, closes=0)), state.held)
+    # What the message was to end with may be there, so only the rest is held.
+    is_full = tried.is_full or bool(step.rest)
+    return _failed(
+        replace(state, message=replace(tried, closes=0, is_full=is_full)), step.rest
+    )
+
+
+def _doubt_after(state: StreamState, step: Close, outcome: Outcome) -> Doubt:
     """
-    Find where the current message should end within incoming.
+    What is in doubt of a message after a close of it failed.
 
-    Once the message holds at least soft_limit characters it ends at the
-    first break that keeps the reply's blocks whole: the end of a blank line
-    outside a code block, or the end of any line inside one. A table ends at
-    a blank line, so no table is cut in two. A code block can run past any
-    paragraph, so it is cut between two of its lines: Slack closes the block
-    the finished message ends inside, and the next message opens it again.
-
-    Args:
-        sent (str): Markdown already handed to the current message.
-        incoming (str): Markdown about to be appended.
-        soft_limit (int): The length past which the message may end.
-
-    Returns:
-        tuple[int, str | None] | None: How much of incoming belongs to the
-            current message, the rest opening the next one, and the fence
-            line the next message opens with when the break falls inside a
-            code block; None when the message does not end within incoming.
+    The reply may be whole only while every close that got no answer had the
+    last of it.
     """
-    text = sent + incoming
-    start = len(sent)
-    for end in range(max(start, soft_limit, 1), len(text) + 1):
-        if text[end - 1] != "\n":
-            continue
-        fence = open_fence(text[:end])
-        if fence is not None or text[end - 2 : end] == "\n\n":
-            return end - start, fence
-    return None
+    message = step.message
+    if outcome is not Outcome.UNANSWERED:
+        return message.doubt
+    ends = isinstance(state.goal, Finishing) and not (step.rest or message.is_full)
+    return Doubt.WHOLE if ends and message.doubt is not Doubt.CLOSED else Doubt.CLOSED
+
+
+def _failed(state: StreamState, held: Chunks) -> StreamState:
+    """
+    Stop at a step that failed.
+
+    A task update that Slack refused is not held any longer, since it would
+    have the note refused too.
+    """
+    return replace(state, failed=True, held=_markdown(_text_of(held)))
+
+
+def _moved_on(state: StreamState, text: str) -> StreamState:
+    """
+    Leave the message, which holds this text, for a new one to follow.
+
+    Slack closes the code block a message ends inside, so the next one opens
+    it again.
+    """
+    fence = open_fence(text)
+    opening = "" if fence is None else f"{fence}\n"
+    return replace(state, message=None, opening=opening)
+
+
+def _start(state: StreamState, chunks: Chunks, rest: Chunks) -> Start:
+    return Start(_joined(_markdown(state.opening), chunks), rest)
+
+
+def _until_break(state: StreamState) -> tuple[Chunks, Chunks]:
+    """
+    Part what is held at the break where the message ends, if there is one.
+
+    Nothing is left for the next message when it does not end yet, also when
+    the break comes last: no new message is needed until there is more.
+    """
+    if not state.held or state.held[0]["type"] != "markdown_text":
+        return state.held, ()
+    first, *others = state.held
+    sent = state.opening if state.message is None else state.message.text
+    at = split_point(sent, first["text"], SOFT_MESSAGE_LENGTH)
+    if at is None:
+        return state.held, ()
+    return _markdown(first["text"][:at]), (*_markdown(first["text"][at:]), *others)
+
+
+def _is_due(held: Chunks, buffer_size: int) -> bool:
+    """Whether what is held is sent now: a task update is, and enough Markdown."""
+    return bool(held) and (
+        len(_text_of(held)) >= buffer_size
+        or any(chunk["type"] != "markdown_text" for chunk in held)
+    )
+
+
+def _markdown(text: str) -> Chunks:
+    """Markdown as chunks; none for no text."""
+    return ({"type": "markdown_text", "text": text},) if text else ()
+
+
+def _text_of(chunks: Chunks) -> str:
+    """The Markdown that chunks carry."""
+    return "".join(
+        chunk["text"] for chunk in chunks if chunk["type"] == "markdown_text"
+    )
+
+
+def _joined(chunks: Chunks, more: Chunks) -> Chunks:
+    """Chunks with more after them, Markdown that meets being made one."""
+    if chunks and more and {chunks[-1]["type"], more[0]["type"]} == {"markdown_text"}:
+        met = _markdown(chunks[-1]["text"] + more[0]["text"])
+        return (*chunks[:-1], *met, *more[1:])
+    return (*chunks, *more)
 
 
 def unheld_streaming_message(
-    messages: list[dict], held: Container[str | None]
+    messages: list[dict], states: Iterable[StreamState]
 ) -> str | None:
     """
-    Find the newest message of a thread still streaming that no stream holds.
+    Find the newest message of a thread still streaming that no reply is written into.
 
     Args:
         messages (list[dict]): The thread's messages, oldest first.
-        held (Container[str | None]): The timestamps of the messages open streams
-            are writing.
+        states (Iterable[StreamState]): Where every reply has come to.
 
     Returns:
         str | None: The message's timestamp, or None when there is none.
     """
+    held = {state.message.ts for state in states if state.message is not None}
     for message in reversed(messages):
-        ts = message.get("ts")
-        if (
-            message.get("streaming_state") == "in_progress"
-            and isinstance(ts, str)
-            and ts not in held
-        ):
-            return ts
+        is_streaming = message.get("streaming_state") == "in_progress"
+        if is_streaming and message["ts"] not in held:
+            return message["ts"]
     return None

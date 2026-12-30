@@ -1,19 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from decimal import Decimal
 from itertools import product
 
+from cobito._replies_logic import OPENING_METADATA
 from cobito._resend_logic import (
-    _is_ts,
     _latest_cut,
+    _possible_starts,
     _ts_key,
     apply_history_cut,
     drop_older_replies,
     history_cut_metadata,
-    next_try,
+    starts_reply,
+    try_after_failure,
 )
-from cobito._thread_logic import OPENING_METADATA
 
 BOT = "UBOT000001"
 EVENT = "app_history"
@@ -30,13 +32,10 @@ def _reply(ts: str, user: str = PERSON, **extra) -> dict:
 TIMES = [f"{n}.500000" for n in range(8, 12)]
 
 # Metadata a reply of the bot's can carry that is no cut of this app's.
-NOT_CUTS: list[object] = [
-    "not a dict",
-    {"event_type": EVENT},
-    {"event_type": EVENT, "event_payload": "x"},
-    {"event_type": EVENT, "event_payload": {}},
-    history_cut_metadata("not-a-ts", event_type=EVENT),
-    history_cut_metadata("", event_type=EVENT),
+NOT_CUTS: list[dict | None] = [
+    None,
+    {},
+    OPENING_METADATA,
     history_cut_metadata("9.500000", event_type="other"),
 ]
 
@@ -210,15 +209,34 @@ def test_among_people_the_tries_drop_the_fibonacci_numbers_in_all():
         assert dropped == (expected[: expected.index(older) + 1] if older else [])
 
 
-# --- next_try -----------------------------------------------------------------
+# --- try_after_failure ----------------------------------------------------------
+
+
+def _next(
+    replies: list[dict],
+    failed: int,
+    *,
+    error: Exception | None = None,
+    arrived: bool = False,
+    resendable: Callable[[Exception], bool] | None = None,
+) -> tuple[list[dict], dict | None] | None:
+    return try_after_failure(
+        error or RuntimeError("too long"),
+        replies,
+        failed=failed,
+        arrived=arrived,
+        resendable=resendable,
+        bot_user_id=BOT,
+        event_type=EVENT,
+    )
 
 
 def _sent(replies: list[dict]) -> list[tuple[list[dict], dict | None]]:
-    """What each try sends when all of them fail."""
+    """What each try after the first sends when all of them fail."""
     results = []
     before = deepcopy(replies)
-    for failed in range(50):
-        result = next_try(replies, bot_user_id=BOT, event_type=EVENT, failed=failed)
+    for failed in range(1, 50):
+        result = _next(replies, failed)
         assert replies == before
         if result is None:
             return results
@@ -226,41 +244,24 @@ def _sent(replies: list[dict]) -> list[tuple[list[dict], dict | None]]:
     raise AssertionError("the tries never ended")
 
 
-def test_a_conversation_is_sent_whole_twice_and_then_by_every_dropping_try():
+def test_a_conversation_is_sent_whole_again_and_then_by_every_dropping_try():
     for replies, kinds in _threads():
-        sent = _sent(replies)
+        again, *shorter = _sent(replies)
 
-        assert sent[:2] == [(replies, None)] * 2
-        assert [kept for kept, _ in sent[2:]] == _tries(replies), kinds
+        assert again == (replies, None)
+        assert [kept for kept, _ in shorter] == _tries(replies), kinds
 
 
-def test_the_next_turn_starts_from_what_a_shortened_try_sent():
+def test_a_shortened_try_records_the_reply_it_opens_on():
     for replies, kinds in _threads():
-        for kept, metadata in _sent(replies)[2:]:
-            answer = _reply("20.0", BOT, metadata=metadata)
-            following = apply_history_cut(
-                [*replies, answer], bot_user_id=BOT, event_type=EVENT
-            )
-            assert following == [*kept, answer], kinds
+        for kept, metadata in _sent(replies)[1:]:
+            assert metadata == {
+                "event_type": EVENT,
+                "event_payload": {"oldest_ts": kept[0]["ts"]},
+            }, kinds
 
 
 # --- the parts of reading a cut, each on its own ----------------------------------
-
-
-def test_only_digits_around_one_dot_are_a_timestamp():
-    for seconds, fraction in product(("0", "9", "1796208575"), ("0", "5", "627849")):
-        assert _is_ts(seconds)
-        assert _is_ts(f"{seconds}.{fraction}")
-        for text in (
-            f"{seconds}.",
-            f".{fraction}",
-            f"{seconds}.{fraction}.1",
-            f"-{seconds}.{fraction}",
-            f"{seconds}. {fraction}",
-            f"p{seconds}{fraction}",
-        ):
-            assert not _is_ts(text)
-    assert not _is_ts("")
 
 
 def test_timestamps_are_in_the_order_of_the_moments_they_name():
@@ -280,8 +281,16 @@ def test_timestamps_are_in_the_order_of_the_moments_they_name():
         assert (_ts_key(one) == _ts_key(other)) is (Decimal(one) == Decimal(other))
 
 
+def test_a_cut_is_recorded_as_slack_takes_metadata():
+    for ts, event_type in product(("8.500000", "1796208575.627849"), (EVENT, "other")):
+        assert history_cut_metadata(ts, event_type=event_type) == {
+            "event_type": event_type,
+            "event_payload": {"oldest_ts": ts},
+        }
+
+
 def test_the_latest_cut_is_that_of_the_bots_newest_reply_with_one():
-    def said(user: str, metadata: object) -> dict:
+    def said(user: str, metadata: dict | None) -> dict:
         return _reply("1.0", user, metadata=metadata)
 
     cuts = {at: history_cut_metadata(f"{at}.000000", event_type=EVENT) for at in (3, 7)}
@@ -297,3 +306,35 @@ def test_the_latest_cut_is_that_of_the_bots_newest_reply_with_one():
             latest = _latest_cut(replies, BOT, EVENT)
             assert latest == ((found[-1], 0) if found else None)
             assert _latest_cut(replies, None, EVENT) is None
+
+
+def test_a_reply_starts_with_what_the_app_counts_or_else_with_anything():
+    for event in ("text", "error", None):
+        assert starts_reply(event, None)
+        assert starts_reply(event, lambda event: event != "error") == (event != "error")
+
+
+def test_a_try_is_followed_by_another_only_before_a_reply_and_when_worth_it():
+    def is_no_timeout(error: Exception) -> bool:
+        return not isinstance(error, TimeoutError)
+
+    replies = [_reply("1.0"), _reply("2.0")]
+    for error, failed in product((TimeoutError(), RuntimeError("too long")), (1, 2)):
+        for resendable in (None, is_no_timeout):
+            worth_it = resendable is None or is_no_timeout(error)
+            for arrived in (False, True):
+                following = _next(
+                    replies,
+                    failed,
+                    error=error,
+                    arrived=arrived,
+                    resendable=resendable,
+                )
+                assert (following is not None) == (worth_it and not arrived)
+
+
+def test_a_shortened_conversation_opens_on_a_person_and_keeps_what_is_asked():
+    for replies, kinds in _threads():
+        starts = _possible_starts(replies, BOT)
+        newest = kinds.rfind("P") if "P" in kinds else len(kinds) - 1
+        assert starts == [i for i in range(1, newest + 1) if kinds[i] != "B"]

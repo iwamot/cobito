@@ -9,9 +9,9 @@ for one thread in order.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Protocol
 
 from slack_sdk.web.async_client import AsyncWebClient
@@ -23,6 +23,7 @@ from cobito._queue_logic import (
     WAIT_SECONDS,
     ReceivedMessage,
     ReceiveMessageResponse,
+    messages_to_receive,
     receive_backoff_seconds,
 )
 from cobito._requests_logic import NotARequestError, QueuedRequest, parse_queued_request
@@ -61,8 +62,9 @@ async def answer_queued_message(
 
     It is done with unless the opening post could not be made: a body that is
     not a request never will be, and once the opening is posted, delivering
-    the message again would answer it twice. Only a failure before anything
-    was posted leaves it to be delivered again.
+    the message again would answer it twice. A post that got no answer from
+    Slack counts as not made, so that no request is lost, and its opening may
+    show twice.
 
     Args:
         client (AsyncWebClient): The Slack Web API client.
@@ -80,6 +82,13 @@ async def answer_queued_message(
     except NotARequestError:
         logger.exception("Dropping a queued message that is not a request")
         return True
+    return await _open_and_answer(client, request, answer)
+
+
+async def _open_and_answer(
+    client: AsyncWebClient, request: QueuedRequest, answer: Answer
+) -> bool:
+    """Answer a request under its opening post, and tell whether that was made."""
     try:
         thread_ts = await post_opening(client, request)
     except Exception:
@@ -87,11 +96,16 @@ async def answer_queued_message(
             "Could not open the answer to a queued request; it will be delivered again"
         )
         return False
+    await _answer_once(request, thread_ts, answer)
+    return True
+
+
+async def _answer_once(request: QueuedRequest, thread_ts: str, answer: Answer) -> None:
+    """Answer a request in its thread; a failed answer is not tried again."""
     try:
         await answer(request, thread_ts)
     except Exception:
         logger.exception("The answer to a queued request failed")
-    return True
 
 
 async def poll_queue(
@@ -113,9 +127,11 @@ async def poll_queue(
     with (`answer_queued_message`). Receives that fail are tried again after
     a wait that doubles up to a minute.
 
-    Cancelling stops the receiving and the answers under way. Their messages
-    are not taken off the queue, so it delivers them again once their hidden
-    time runs out, and an answer that had begun is begun again.
+    Cancelling stops the receiving and the answers under way, and waits for
+    what those still do as they stop. Their messages are not taken off the
+    queue, so it delivers them again once their hidden time runs out, and an
+    answer that had begun is begun again. A receive under way cannot be
+    stopped: what it still brings stays hidden for that time too.
 
     Args:
         sqs (QueueClient): An SQS client, such as boto3's.
@@ -125,40 +141,63 @@ async def poll_queue(
             (see `answer_queued_message`).
         max_in_flight (int): The most messages answered at once.
     """
-    in_flight: set[asyncio.Task[None]] = set()
-    failures = 0
-    try:
+    in_flight: list[asyncio.Task[None]] = []
+    async with asyncio.TaskGroup() as answers:
         while True:
-            room = max_in_flight - len(in_flight)
-            if room <= 0:
-                await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
-                continue
-            try:
-                response = await asyncio.to_thread(
-                    sqs.receive_message,
-                    QueueUrl=queue_url,
-                    MaxNumberOfMessages=min(room, MAX_MESSAGES_PER_RECEIVE),
-                    WaitTimeSeconds=WAIT_SECONDS,
-                    VisibilityTimeout=VISIBILITY_SECONDS,
-                )
-            except Exception:
-                failures += 1
-                delay = receive_backoff_seconds(failures)
-                logger.exception(
-                    "Could not receive from the queue; trying again in %ds", delay
-                )
-                await asyncio.sleep(delay)
-                continue
-            failures = 0
-            for message in response.get("Messages", []):
-                task = asyncio.create_task(
+            in_flight = await _with_room(in_flight, max_in_flight)
+            messages = await _receive_until_answered(
+                sqs, queue_url, messages_to_receive(len(in_flight), max_in_flight)
+            )
+            in_flight += [
+                answers.create_task(
                     _answer_and_settle(sqs, queue_url, client, answer, message)
                 )
-                in_flight.add(task)
-                task.add_done_callback(in_flight.discard)
-    finally:
-        for task in in_flight:
-            task.cancel()
+                for message in messages
+            ]
+
+
+async def _with_room(
+    tasks: list[asyncio.Task[None]], limit: int
+) -> list[asyncio.Task[None]]:
+    """Wait until fewer than so many tasks run, and give those that do."""
+    running = [task for task in tasks if not task.done()]
+    while messages_to_receive(len(running), limit) == 0:
+        await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+        running = [task for task in running if not task.done()]
+    return running
+
+
+async def _receive_until_answered(
+    sqs: QueueClient, queue_url: str, count: int
+) -> list[ReceivedMessage]:
+    """Receive messages, trying again after a growing wait while that fails."""
+    failures = 0
+    while True:
+        try:
+            return await _receive(sqs, queue_url, count)
+        except Exception:
+            failures += 1
+            delay = receive_backoff_seconds(failures)
+            logger.exception(
+                "Could not receive from the queue; trying again in %ds", delay
+            )
+            await asyncio.sleep(delay)
+
+
+async def _receive(
+    sqs: QueueClient, queue_url: str, count: int
+) -> list[ReceivedMessage]:
+    """Wait for messages, up to so many, and hide them while they are answered."""
+    # Cancelling leaves the thread to finish, and nothing answers what it then
+    # receives: the queue delivers that again once its hidden time runs out.
+    response = await asyncio.to_thread(
+        sqs.receive_message,
+        QueueUrl=queue_url,
+        MaxNumberOfMessages=count,
+        WaitTimeSeconds=WAIT_SECONDS,
+        VisibilityTimeout=VISIBILITY_SECONDS,
+    )
+    return response.get("Messages", [])
 
 
 async def _answer_and_settle(
@@ -170,15 +209,14 @@ async def _answer_and_settle(
 ) -> None:
     """Answer one message, keeping it hidden meanwhile, then settle it."""
     receipt = message["ReceiptHandle"]
-    renewing = asyncio.create_task(_keep_hidden(sqs, queue_url, receipt))
-    try:
+    async with _kept_hidden(sqs, queue_url, receipt):
         done = await answer_queued_message(client, message["Body"], answer)
-    finally:
-        renewing.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await renewing
-    if not done:
-        return
+    if done:
+        await _take_off(sqs, queue_url, receipt)
+
+
+async def _take_off(sqs: QueueClient, queue_url: str, receipt: str) -> None:
+    """Take an answered message off the queue."""
     try:
         await asyncio.to_thread(
             sqs.delete_message, QueueUrl=queue_url, ReceiptHandle=receipt
@@ -187,6 +225,18 @@ async def _answer_and_settle(
         # It comes back once its hidden time runs out, and would be answered
         # twice; nothing more can be done about that from here.
         logger.exception("Could not take an answered message off the queue")
+
+
+@asynccontextmanager
+async def _kept_hidden(
+    sqs: QueueClient, queue_url: str, receipt: str
+) -> AsyncGenerator[None]:
+    """Have a message kept hidden while the body runs."""
+    renewing = asyncio.create_task(_keep_hidden(sqs, queue_url, receipt))
+    try:
+        yield
+    finally:
+        renewing.cancel()
 
 
 async def _keep_hidden(sqs: QueueClient, queue_url: str, receipt: str) -> None:
