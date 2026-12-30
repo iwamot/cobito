@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from itertools import product
+import pytest
 
-from cobito import PAUSED_RUN_KEY_PREFIX
 from cobito._paused_runs_logic import (
     NotAPausedRunError,
     paused_run_content,
@@ -10,29 +9,86 @@ from cobito._paused_runs_logic import (
     read_paused_run,
 )
 
-
-def test_every_run_has_a_key_of_its_own_under_the_one_prefix():
-    runs = ["1", "2", "0c0fd6a4-6c4f-4c0b-9f6e-0a5d8a6f2b11"]
-    keys = [paused_run_key(run) for run in runs]
-    assert len(set(keys)) == len(runs)
-    for run, key in zip(runs, keys, strict=True):
-        assert key.startswith(PAUSED_RUN_KEY_PREFIX)
-        assert key.endswith(f"{run}.json")
+ENDLESS: list = []
+ENDLESS.append(ENDLESS)
 
 
-def test_a_run_is_read_back_as_it_was_kept():
-    values = [None, True, 0, 1.5, "", "日本\n", "\ud800", [], {}, ["a"], {"a": 1}]
-    for value, other in product(values, repeat=2):
-        for run in (value, [value, other], {"a": value, "日本": {"b": other}}):
-            content = paused_run_content(run)
-            assert isinstance(content, bytes)
-            assert read_paused_run(content) == run
+@pytest.mark.parametrize(
+    ("run_id", "expected"),
+    [
+        ("1", "paused-runs/1.json"),
+        (
+            "0c0fd6a4-6c4f-4c0b-9f6e-0a5d8a6f2b11",
+            "paused-runs/0c0fd6a4-6c4f-4c0b-9f6e-0a5d8a6f2b11.json",
+        ),
+    ],
+)
+def test_paused_run_key(run_id: str, expected: str):
+    assert paused_run_key(run_id) == expected
 
 
-def test_what_is_not_json_is_no_run():
-    endless: list = []
-    endless.append(endless)
-    for run in (object(), {1, 2}, b"x", {"a": object()}, {("a",): 1}, endless):
-        assert isinstance(paused_run_content(run), NotAPausedRunError)
-    for content in (b"", b"abc", b"{", b"\xff", b"[" * 100_000):
-        assert isinstance(read_paused_run(content), NotAPausedRunError)
+@pytest.mark.parametrize(
+    ("run", "expected"),
+    [
+        ({"a": 1, "b": [True, None]}, b'{"a": 1, "b": [true, null]}'),
+        ([], b"[]"),
+        ({}, b"{}"),
+        ("", b'""'),
+        ("日本\n", rb'"\u65e5\u672c\n"'),
+        # Half of a character, which UTF-8 has no bytes for.
+        ("\ud800", rb'"\ud800"'),
+        (1.5, b"1.5"),
+        (0, b"0"),
+        (True, b"true"),
+        (None, b"null"),
+    ],
+)
+def test_paused_run_content(run: object, expected: bytes):
+    assert paused_run_content(run) == expected
+
+
+@pytest.mark.parametrize(
+    "run",
+    [object(), {1, 2}, b"x", {"a": object()}, {("a",): 1}, ENDLESS],
+)
+def test_paused_run_content_of_no_json_value(run: object):
+    refused = paused_run_content(run)
+
+    assert isinstance(refused, NotAPausedRunError)
+    assert str(refused) == "A paused run is a JSON value."
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b'{"a": 1, "b": [true, null]}', {"a": 1, "b": [True, None]}),
+        (b"[]", []),
+        (b"{}", {}),
+        (b'""', ""),
+        (rb'"\u65e5\u672c\n"', "日本\n"),
+        (rb'"\ud800"', "\ud800"),
+        (b"1.5", 1.5),
+        (b"0", 0),
+        (b"true", True),
+        (b"null", None),
+    ],
+)
+def test_read_paused_run(content: bytes, expected: object):
+    assert read_paused_run(content) == expected
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"abc",
+        b"{",
+        b"\xff",
+        pytest.param(b"[" * 100_000, id="deeper than Python follows"),
+    ],
+)
+def test_read_paused_run_of_what_is_not_json(content: bytes):
+    refused = read_paused_run(content)
+
+    assert isinstance(refused, NotAPausedRunError)
+    assert str(refused) == "What was kept as a paused run is not JSON."

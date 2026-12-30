@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from itertools import product
+import pytest
 
 from cobito._render_logic import (
     Append,
     FileOutput,
     LeftOut,
+    ReplyEvent,
+    Show,
+    Task,
     TextDelta,
     ToolResult,
     Upload,
@@ -15,150 +18,146 @@ from cobito._render_logic import (
 )
 from cobito._tools_logic import Thinking, ToolUse
 
-EVENTS = [
-    Thinking(thinking_id="r1"),
-    Thinking(thinking_id="r2"),
-    Thinking(thinking_id=None),
-    ToolUse(name="search", tool_use_id="t1"),
-    ToolUse(name=None, tool_use_id="t1"),
-    ToolUse(name="other", tool_use_id="t1"),
-    ToolUse(name="fetch", tool_use_id="t2"),
-    ToolUse(name=None, tool_use_id=None),
-    ToolUse(name="search", tool_use_id=None),
-    ToolResult(tool_use_id="t1", error=False),
-    ToolResult(tool_use_id="t1", error=True),
-    ToolResult(tool_use_id="t2", error=False),
-    ToolResult(tool_use_id=None, error=False),
-    TextDelta(text="x"),
-]
+
+def _task(task_id: str, title: str, status: str) -> dict:
+    return {"type": "task_update", "id": task_id, "title": title, "status": status}
 
 
-def _task_updates(append: Append) -> list[tuple[str, str]]:
-    return [
-        (chunk["id"], chunk["status"])
-        for chunk in append.chunks or []
-        if chunk["type"] == "task_update"
-    ]
+STEPS = {"type": "plan_update", "title": "Steps"}
+SEARCH = ToolUse(name="search", tool_use_id="t1")
+UNNAMED = ToolUse(name=None, tool_use_id="t1")
+FETCH = ToolUse(name="fetch", tool_use_id="t2")
+NO_ID = ToolUse(name=None, tool_use_id=None)
+THINKING = Thinking(thinking_id="r1")
+AGAIN = Thinking(thinking_id="r2")
+SEARCH_STARTED = _task("t1", "Using search", "in_progress")
+SEARCH_DONE = _task("t1", "Using search", "complete")
+SEARCH_FAILED = _task("t1", "Using search", "error")
+FETCH_STARTED = _task("t2", "Using fetch", "in_progress")
+NO_ID_DONE = _task("tool", "Using a tool", "complete")
+THINKING_STARTED = _task("r1", "Thinking", "in_progress")
+THINKING_DONE = _task("r1", "Thinking", "complete")
+AGAIN_STARTED = _task("r2", "Thinking", "in_progress")
 
 
-TASKS = [event for event in EVENTS if isinstance(event, ToolUse | Thinking)]
-
-
-def _id(task: ToolUse | Thinking | None) -> str | None:
-    if isinstance(task, ToolUse):
-        return task.tool_use_id or "tool"
-    return (task.thinking_id or "thinking") if task else None
-
-
-def test_one_task_shows_at_a_time_and_text_with_none():
-    for active, event in product((None, *TASKS), EVENTS):
-        after, shows = plan_event(active, event)
-        showing = _id(active)
-        for show in shows:
-            assert isinstance(show, Append)
-            if show.markdown_text is not None:
-                assert showing is None, (active, event)
-            for task_id, status in _task_updates(show):
-                # Only the one that shows is closed, before another opens; one
-                # that opens again is only named.
-                assert showing in (None, task_id), (active, event)
-                showing = task_id if status == "in_progress" else None
-        assert showing == _id(after), (active, event)
-        written = [
-            show.markdown_text
-            for show in shows
-            if isinstance(show, Append) and show.markdown_text is not None
-        ]
-        assert written == ([event.text] if isinstance(event, TextDelta) else [])
-
-
-def test_an_event_changes_the_task_showing_and_no_other():
-    search = ToolUse(name="search", tool_use_id="t1")
-    fetch = ToolUse(name="fetch", tool_use_id="t2")
-    unnamed = ToolUse(name=None, tool_use_id="t1")
-    no_id = ToolUse(name=None, tool_use_id=None)
-    thinking = Thinking(thinking_id="r1")
-    # The task showing, the event, the task after it, and the updates shown.
-    for active, event, after, updates in (
-        (None, search, search, ["Using search: in_progress"]),
-        (None, thinking, thinking, ["Thinking: in_progress"]),
-        (search, fetch, fetch, ["Using search: complete", "Using fetch: in_progress"]),
-        (thinking, search, search, ["Thinking: complete", "Using search: in_progress"]),
-        (search, TextDelta("x"), None, ["Using search: complete"]),
-        (None, TextDelta("x"), None, []),
-        (search, ToolResult("t1", error=False), None, ["Using search: complete"]),
-        (search, ToolResult("t1", error=True), None, ["Using search: error"]),
-        # The result of another call says nothing of this one.
-        (search, ToolResult("t2", error=False), search, []),
-        (thinking, ToolResult("t1", error=False), thinking, []),
-        # Nor does one without an ID say anything of thinking without one.
-        (Thinking(None), ToolResult(None, error=True), Thinking(None), []),
+@pytest.mark.parametrize(
+    ("active", "event", "expected"),
+    [
+        # A task starts, and closes the one that showed.
+        (None, SEARCH, (SEARCH, [Append(chunks=[STEPS, SEARCH_STARTED])])),
+        (None, THINKING, (THINKING, [Append(chunks=[STEPS, THINKING_STARTED])])),
         (
-            thinking,
-            Thinking("r2"),
-            Thinking("r2"),
-            ["Thinking: complete", "Thinking: in_progress"],
+            SEARCH,
+            FETCH,
+            (FETCH, [Append(chunks=[STEPS, SEARCH_DONE, FETCH_STARTED])]),
         ),
-        # The same again, with a name this time or with nothing new.
-        (unnamed, search, search, ["Using search: in_progress"]),
-        (search, unnamed, search, []),
-        (thinking, thinking, thinking, []),
+        (
+            THINKING,
+            SEARCH,
+            (SEARCH, [Append(chunks=[STEPS, THINKING_DONE, SEARCH_STARTED])]),
+        ),
+        (
+            SEARCH,
+            THINKING,
+            (THINKING, [Append(chunks=[STEPS, SEARCH_DONE, THINKING_STARTED])]),
+        ),
+        (
+            THINKING,
+            AGAIN,
+            (AGAIN, [Append(chunks=[STEPS, THINKING_DONE, AGAIN_STARTED])]),
+        ),
+        # The same again shows already.
+        (THINKING, THINKING, (THINKING, [])),
+        (Thinking(None), Thinking(None), (Thinking(None), [])),
+        (SEARCH, SEARCH, (SEARCH, [])),
+        (SEARCH, UNNAMED, (SEARCH, [])),
+        (SEARCH, ToolUse(name="other", tool_use_id="t1"), (SEARCH, [])),
+        # But for a name that comes only now.
+        (UNNAMED, SEARCH, (SEARCH, [Append(chunks=[STEPS, SEARCH_STARTED])])),
         # Calls without IDs look the same, so one is not renamed into the other.
-        (no_id, ToolUse(name="fetch", tool_use_id=None), no_id, []),
-    ):
-        then, shows = plan_event(active, event)
-        shown = [
-            f"{chunk['title']}: {chunk['status']}"
-            for show in shows
-            if isinstance(show, Append)
-            for chunk in show.chunks or []
-            if chunk["type"] == "task_update"
-        ]
-        assert (then, shown) == (after, updates), (active, event)
+        (NO_ID, ToolUse(name="fetch", tool_use_id=None), (NO_ID, [])),
+        # The call ends.
+        (
+            SEARCH,
+            ToolResult("t1", error=False),
+            (None, [Append(chunks=[STEPS, SEARCH_DONE])]),
+        ),
+        (
+            SEARCH,
+            ToolResult("t1", error=True),
+            (None, [Append(chunks=[STEPS, SEARCH_FAILED])]),
+        ),
+        (
+            NO_ID,
+            ToolResult(None, error=False),
+            (None, [Append(chunks=[STEPS, NO_ID_DONE])]),
+        ),
+        # The result of another call says nothing of this one.
+        (SEARCH, ToolResult("t2", error=False), (SEARCH, [])),
+        (SEARCH, ToolResult(None, error=False), (SEARCH, [])),
+        (THINKING, ToolResult("t1", error=False), (THINKING, [])),
+        (Thinking(None), ToolResult(None, error=True), (Thinking(None), [])),
+        (None, ToolResult("t1", error=False), (None, [])),
+        # Text goes after the task it closes.
+        (None, TextDelta("x"), (None, [Append(markdown_text="x")])),
+        (
+            SEARCH,
+            TextDelta("x"),
+            (None, [Append(chunks=[STEPS, SEARCH_DONE]), Append(markdown_text="x")]),
+        ),
+        (
+            THINKING,
+            TextDelta("x"),
+            (None, [Append(chunks=[STEPS, THINKING_DONE]), Append(markdown_text="x")]),
+        ),
+        # A file goes beside the reply, and an empty one nowhere.
+        (None, FileOutput("a.csv", b"1,2"), (None, [Upload("a.csv", b"1,2")])),
+        (SEARCH, FileOutput("a.csv", b"1,2"), (SEARCH, [Upload("a.csv", b"1,2")])),
+        (THINKING, FileOutput("a.csv", b"1"), (THINKING, [Upload("a.csv", b"1")])),
+        (
+            SEARCH,
+            FileOutput("b.csv", b""),
+            (SEARCH, [LeftOut("Skipped an empty file (name: b.csv)")]),
+        ),
+    ],
+)
+def test_plan_event(
+    active: Task | None, event: ReplyEvent, expected: tuple[Task | None, list[Show]]
+):
+    assert plan_event(active, event) == expected
 
 
-def test_a_file_goes_beside_the_reply_and_an_empty_one_is_left_out():
-    for active in (None, *TASKS):
-        file = FileOutput(name="a.csv", data=b"1,2")
-        assert plan_event(active, file) == (active, [Upload("a.csv", b"1,2")])
-        after, [left_out] = plan_event(active, FileOutput(name="b.csv", data=b""))
-        assert after == active
-        assert isinstance(left_out, LeftOut)
-        assert "b.csv" in left_out.reason
+@pytest.mark.parametrize(
+    ("active", "expected"),
+    [
+        (None, None),
+        (SEARCH, [STEPS, SEARCH_DONE]),
+        (THINKING, [STEPS, THINKING_DONE]),
+        (NO_ID, [STEPS, NO_ID_DONE]),
+        (Thinking(None), [STEPS, _task("thinking", "Thinking", "complete")]),
+    ],
+)
+def test_plan_finish(active: Task | None, expected: list[dict] | None):
+    assert plan_finish(active) == expected
 
 
-def _title(task: object) -> str:
-    if isinstance(task, ToolUse):
-        return f"Using {task.name or 'a tool'}"
-    return "Thinking"
-
-
-def test_a_name_is_filled_in_once_and_only_for_a_call_known_by_its_id():
-    # The name showing, the call's ID, the name that comes, and whether it is new.
-    for showing, call, comes, fills in (
-        (None, "t1", "search", True),
-        ("", "t1", "search", True),
-        # Calls without an ID look the same, and need not be.
-        (None, None, "search", False),
-        (None, "t1", None, False),
-        (None, "t1", "", False),
-        ("search", "t1", "search", False),
-        ("search", "t1", "fetch", False),
-        ("search", "t1", None, False),
-    ):
-        active = ToolUse(name=showing, tool_use_id=call)
-        event = ToolUse(name=comes, tool_use_id=call)
-        assert _fills_in_name(active=active, event=event) == fills, (active, event)
+@pytest.mark.parametrize(
+    ("active", "event", "expected"),
+    [
+        (UNNAMED, SEARCH, True),
+        (ToolUse(name="", tool_use_id="t1"), SEARCH, True),
         # Another call's name is not this one's.
-        other = ToolUse(name=comes, tool_use_id="t2")
-        assert not _fills_in_name(active=active, event=other)
-
-
-def test_the_task_still_showing_is_complete_when_the_reply_ends():
-    assert plan_finish(None) is None
-    for task in TASKS:
-        closing = plan_finish(task)
-        assert closing is not None
-        [(_, status)] = _task_updates(Append(chunks=closing))
-        assert status == "complete"
-        assert [c["title"] for c in closing if "status" in c] == [_title(task)]
+        (UNNAMED, FETCH, False),
+        # Calls without an ID look the same, and need not be.
+        (NO_ID, ToolUse(name="search", tool_use_id=None), False),
+        # There is no name in it.
+        (UNNAMED, UNNAMED, False),
+        (UNNAMED, ToolUse(name="", tool_use_id="t1"), False),
+        # The task has one already.
+        (SEARCH, SEARCH, False),
+        (SEARCH, ToolUse(name="fetch", tool_use_id="t1"), False),
+        (SEARCH, UNNAMED, False),
+    ],
+)
+def test_fills_in_name(active: ToolUse, event: ToolUse, expected: bool):
+    assert _fills_in_name(active=active, event=event) is expected

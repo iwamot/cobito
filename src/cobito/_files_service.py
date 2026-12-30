@@ -24,7 +24,7 @@ from cobito._download_logic import (
     first_failure,
     is_broken,
     retry_delay_seconds,
-    unreachable_message,
+    unreachable,
 )
 from cobito._file_cache_logic import cache_for
 from cobito._files_logic import FileToFetch
@@ -289,8 +289,5 @@ async def _read_slack_file(
                 raise _DownloadError(refusal.message, response, passing=refusal.passing)
             return await response.read()
     except (aiohttp.ClientError, TimeoutError) as error:
-        # The connection never carried a whole response, which is the kind
-        # of failure that most often clears on its own.
-        raise _DownloadError(
-            unreachable_message(url, error), None, passing=True
-        ) from error
+        failure = unreachable(url, error)
+        raise _DownloadError(failure.message, None, passing=failure.passing) from error

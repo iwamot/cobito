@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta, timezone
-from itertools import product
-
-from form_samples import LIMITS, field_of
+import pytest
 
 from cobito._form_schema_logic import (
-    FieldKind,
     Form,
     FormChoice,
     FormField,
@@ -27,389 +23,735 @@ from cobito._form_schema_logic import (
     unix_time,
 )
 
-# A value of every kind that JSON has.
-JSON: list[object] = [
-    None,
-    True,
-    False,
-    0,
-    1,
-    -3,
-    2.0,
-    2.5,
-    "",
-    "a",
-    "1",
-    [],
-    ["a"],
-    {},
-]
 
-
-ABSENT = object()
-
-
-UNASKABLE: list[tuple[object, str]] = [
-    ("string", "it is not a schema"),
-    (None, "it is not a schema"),
-    ({"type": "object"}, "its type 'object' cannot be asked"),
-    ({}, "its type None cannot be asked"),
-    ({"type": "string", "enum": []}, "it has no options"),
-    ({"type": "string", "oneOf": []}, "it has no options"),
-    ({"type": "string", "enum": "ab"}, "its options are not a list of strings"),
-    ({"type": "string", "enum": ["a", 2]}, "its options are not a list of strings"),
-    ({"type": "string", "oneOf": "a"}, "its options are not a list"),
-    ({"type": "string", "oneOf": ["a"]}, "an option has no string value"),
-    (
-        {"type": "string", "oneOf": [{"const": "a"}, {"const": 1, "title": "One"}]},
-        "an option has no string value",
-    ),
-    ({"type": "array"}, "its items are not a schema"),
-    (
-        {"type": "array", "items": {"type": "string"}},
-        "its items are not a list of options",
-    ),
-    ({"type": "array", "items": {"enum": []}}, "it has no options"),
-]
-
-
-def _why(refused: Form | ValueError) -> str:
-    assert isinstance(refused, ValueError)
-    return str(refused)
-
-
-def test_one_field_that_cannot_be_asked_refuses_the_whole_form_saying_why():
-    good = {"type": "string"}
-    for (bad, reason), before, after in product(UNASKABLE, range(3), range(3)):
-        properties = {
-            **{f"before{n}": good for n in range(before)},
-            "bad": bad,
-            **{f"after{n}": good for n in range(after)},
-        }
-
-        refused = parse_form({"type": "object", "properties": properties})
-        assert _why(refused) == f"field 'bad': {reason}"
-
-
-def test_a_schema_that_is_no_object_of_fields_is_refused():
-    not_an_object = "the answer it asks for is not an object of fields"
-    for schema in (
-        None,
-        "object",
-        [],
-        {},
-        {"type": "array"},
-        {"properties": {"f": {}}},
-    ):
-        assert _why(parse_form(schema)) == not_an_object
-    for properties in ({}, {"properties": {}}, {"properties": None}):
-        refused = parse_form({"type": "object", **properties})
-        assert _why(refused) == "it asks for no fields"
-    for required in ("f", {"f": True}, 1):
-        fields = {"f": {"type": "string"}}
-        schema = {"type": "object", "properties": fields, "required": required}
-        assert _why(parse_form(schema)) == "its required fields are not a list"
-
-
-def test_a_form_has_the_fields_of_its_schema_in_order_with_those_required():
-    names = ("c", "a", "b")
-    for needed in product((False, True), repeat=3):
-        required = [name for name, need in zip(names, needed, strict=True) if need]
-        form = parse_form(
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (
             {
                 "type": "object",
-                "properties": {name: {"type": "string"} for name in names},
+                "properties": {
+                    "name": {"type": "string", "title": "Your name"},
+                    "age": {"type": "integer", "minimum": 0},
+                    "ok": {"type": "boolean"},
+                },
                 # A name of no field is left alone.
-                "required": [*required, "z"],
-            }
-        )
-        assert isinstance(form, Form)
-        assert [field.name for field in form.fields] == list(names)
-        assert tuple(field.required for field in form.fields) == needed
-
-
-def test_a_number_and_a_count_are_read_as_given_and_nothing_else_is_one():
-    # A count is an integer as JSON Schema has it: 2.0 is one.
-    numbers = {"0": 0, "1": 1, "-3": -3, "2.0": 2, "2.5": None}
-    for value in JSON:
-        is_number = str(value) in numbers and not isinstance(value, str)
-        assert _number(value) is (value if is_number else None)
-        count = _count(value)
-        assert count == (numbers[str(value)] if is_number else None)
-        assert count is None or type(count) is int
-
-
-def test_a_date_is_a_day_of_the_calendar():
-    for year, month, day in product((1999, 2000, 2026), range(14), range(33)):
-        try:
-            date(year, month, day)
-        except ValueError:
-            there = False
-        else:
-            there = True
-        assert _is_date(f"{year}-{month:02}-{day:02}") is there
-    # Other ways of ISO 8601 to write a day, which Slack does not take.
-    others = ("20260101", "2026-W01-1", "2026-001", "2026-01-01T00:00:00")
-    for value in (*JSON, *others, "tomorrow"):
-        assert not _is_date(value)
-
-
-def test_a_moment_is_the_same_in_whatever_offset_it_is_written():
-    for moment in (10**9, 1_796_208_575, 10**10 - 1):
-        for hours in (-11, 0, 9, 5.5):
-            zone = timezone(timedelta(hours=hours))
-            assert unix_time(datetime.fromtimestamp(moment, zone).isoformat()) == (
-                moment
-            )
-        utc = datetime.fromtimestamp(moment, UTC).isoformat().removesuffix("+00:00")
-        assert unix_time(utc) == unix_time(f"{utc}Z") == moment
-        assert unix_time(f"{utc}Z".lower()) == moment
-        assert unix_time(f"{utc}.999Z") == moment
-    for value in (*JSON, "2026-13-01T00:00:00Z", "tomorrow"):
-        assert unix_time(value) is None
-    # A date alone is its midnight.
-    assert unix_time("2026-12-23") == unix_time("2026-12-23T00:00:00Z") == 1_797_984_000
-    # Slack's picker takes ten digits and no other number of them.
-    for moment in (-(10**9), 0, 10**9 - 1, 10**10):
-        assert unix_time(datetime.fromtimestamp(moment, UTC).isoformat()) is None
-
-
-def test_options_are_checked_by_how_many_there_are_alone():
-    for count in (0, 1, 2, 100, 101, 300):
-        choices = [FormChoice(value=str(n), label="same") for n in range(count)]
-        checked = _checked_choices(choices)
-        if 1 <= count <= 100:
-            assert checked == tuple(choices)
-        else:
-            assert isinstance(checked, str)
-            assert count == 0 or str(count) in checked
-
-
-# Options as their value and title, and what cannot be one of them.
-TITLED = [
-    ("a", "A"),
-    ("b", ABSENT),
-    ("c", ""),
-    ("d", 1),
-    ("e", " "),
-    ("", "Empty"),
-    ("", ABSENT),
-    (" ", ""),
-]
-
-
-NO_OPTIONS: list[object] = ["a", {}, {"title": "A"}, {"const": 1, "title": "One"}]
-
-
-def test_a_titled_option_shows_its_title_or_else_its_value():
-    for count in range(1, 4):
-        for pairs in product(TITLED, repeat=count):
-            options: list[object] = [
-                {"const": value} | ({} if title is ABSENT else {"title": title})
-                for value, title in pairs
-            ]
-            choices = _titled_choices(options)
-
-            assert isinstance(choices, tuple)
-            assert [choice.value for choice in choices] == [v for v, _ in pairs]
-            for choice, (value, title) in zip(choices, pairs, strict=True):
-                named = title in ("A", "Empty")
-                assert choice.label == (title if named else _legible(value))
-            for bad, at in product(NO_OPTIONS, range(count + 1)):
-                assert isinstance(
-                    _titled_choices([*options[:at], bad, *options[at:]]), str
+                "required": ["ok", "name", "other"],
+            },
+            Form(
+                (
+                    FormField("name", "Your name", "text", required=True),
+                    FormField("age", "age", "integer", required=False, minimum=0),
+                    FormField("ok", "ok", "boolean", required=True),
                 )
-    for value in JSON:
-        assert isinstance(_titled_choices(value), str)
+            ),
+        ),
+        (
+            {"type": "object", "properties": {"b": {"type": "string"}}},
+            Form((FormField("b", "b", "text", required=False),)),
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"b": {"type": "string"}},
+                "required": None,
+            },
+            Form((FormField("b", "b", "text", required=False),)),
+        ),
+    ],
+)
+def test_parse_form(schema: object, expected: Form):
+    assert parse_form(schema) == expected
 
 
-# Text with nothing in it to read, and how it is written to be told apart.
-BLANK = {"": '""', " ": '" "', "\n": '"\\n"', "\u3000": '"\u3000"'}
+@pytest.mark.parametrize(
+    ("schema", "message"),
+    [
+        (None, "the answer it asks for is not an object of fields"),
+        ("object", "the answer it asks for is not an object of fields"),
+        ([], "the answer it asks for is not an object of fields"),
+        ({}, "the answer it asks for is not an object of fields"),
+        ({"type": "array"}, "the answer it asks for is not an object of fields"),
+        (
+            {"properties": {"f": {"type": "string"}}},
+            "the answer it asks for is not an object of fields",
+        ),
+        ({"type": "object"}, "it asks for no fields"),
+        ({"type": "object", "properties": {}}, "it asks for no fields"),
+        ({"type": "object", "properties": None}, "it asks for no fields"),
+        (
+            {
+                "type": "object",
+                "properties": {"f": {"type": "string"}},
+                "required": "f",
+            },
+            "its required fields are not a list",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"f": {"type": "string"}},
+                "required": {"f": True},
+            },
+            "its required fields are not a list",
+        ),
+        (
+            {"type": "object", "properties": {"f": {"type": "string"}}, "required": 1},
+            "its required fields are not a list",
+        ),
+        # One field that cannot be asked refuses the whole form.
+        (
+            {"type": "object", "properties": {"bad": {"type": "object"}}},
+            "field 'bad': its type 'object' cannot be asked",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "before": {"type": "string"},
+                    "bad": {"type": "string", "enum": []},
+                    "after": {"type": "string"},
+                },
+            },
+            "field 'bad': it has no options",
+        ),
+        # The first of them is told.
+        (
+            {"type": "object", "properties": {"bad": "string", "worse": {}}},
+            "field 'bad': it is not a schema",
+        ),
+    ],
+)
+def test_parse_form_that_cannot_be_asked(schema: object, message: str):
+    refused = parse_form(schema)
+
+    assert isinstance(refused, ValueError)
+    assert str(refused) == message
 
 
-def test_text_is_legible_when_there_is_anything_in_it_to_read():
-    for blank, text in product(BLANK, ("a", '"', "表", "0")):
-        assert not _is_legible(blank)
-        assert _legible(blank) == BLANK[blank]
-        for legible in (text, blank + text, text + blank):
-            assert _is_legible(legible)
-            assert _legible(legible) == legible
-    for value in (None, True, 1, ["a"], {}):
-        assert not _is_legible(value)
+AB = (FormChoice("a", "a"), FormChoice("b", "b"))
 
 
-def test_an_untitled_option_shows_its_name_only_when_every_option_has_one():
-    for count in range(1, 4):
-        values = ["a", "b", "c"][:count]
-        for size in range(4):
-            for names in product(["A", "B", "", " ", 1], repeat=size):
-                choices = _untitled_choices(values, list(names))
-
-                assert isinstance(choices, tuple)
-                assert [choice.value for choice in choices] == values
-                whole = size == count and not {"", " ", 1} & set(names)
-                assert [choice.label for choice in choices] == (
-                    list(names) if whole else values
-                )
-        assert _untitled_choices(values, None) == _untitled_choices(values, [])
-        for bad in (None, 1, ["a"]):
-            assert isinstance(_untitled_choices([*values, bad], None), str)
-
-
-def test_a_string_and_an_array_have_their_options_where_the_schema_puts_them():
-    titled = [{"const": "a", "title": "A"}, {"const": "b", "title": "B"}]
-    named = (FormChoice("a", "A"), FormChoice("b", "B"))
-    plain = (FormChoice("a", "a"), FormChoice("b", "b"))
-    # Titles win over a bare list beside them.
-    assert _string_choices({"oneOf": titled, "enum": ["z"]}) == named
-    assert _array_choices({"anyOf": titled, "enum": ["z"]}) == named
-    assert _string_choices({"enum": ["a", "b"], "enumNames": ["A", "B"]}) == named
-    for options in ({"enum": ["a", "b"]}, {"enum": ["a", "b"], "enumNames": "AB"}):
-        assert _string_choices(options) == plain
-        assert _array_choices(options) == plain
-    for bad in (None, [], "a", ["a"], [{"title": "A"}]):
-        assert isinstance(_string_choices({"oneOf": bad}), str)
-        assert isinstance(_array_choices({"anyOf": bad}), str)
-    for bad in (None, [], "a", ["a", 1]):
-        assert isinstance(_string_choices({"enum": bad}), str)
-        assert isinstance(_array_choices({"enum": bad}), str)
-    # A string need not be a choice, and an array has nothing else to be.
-    assert _string_choices({"type": "string"}) is None
-    for items in (*JSON, {"type": "string"}):
-        assert isinstance(_array_choices(items), str)
-
-
-# A schema of each kind.
-KINDS: list[tuple[FieldKind, dict]] = [
-    ("boolean", {"type": "boolean"}),
-    ("choice", {"type": "string", "enum": ["a", "b"]}),
-    ("choices", {"type": "array", "items": {"enum": ["a", "b"]}}),
-    ("date", {"type": "string", "format": "date"}),
-    ("date_time", {"type": "string", "format": "date-time"}),
-    ("text", {"type": "string"}),
-    ("number", {"type": "number"}),
-    ("integer", {"type": "integer"}),
-]
-
-
-def test_a_field_is_of_its_kind_and_named_by_a_title_that_can_be_read():
-    for (kind, spec), title, about, required in product(
-        KINDS, ("Title", "", 1, None), ("About", 1, None), (False, True)
-    ):
-        told = {**spec, "title": title, "description": about}
-        read = _parse_field("f", told, required=required)
-
-        assert isinstance(read, FormField)
-        assert (read.name, read.kind, read.required) == ("f", kind, required)
-        assert read.title == ("Title" if title == "Title" else "f")
-        assert read.description == ("About" if about == "About" else None)
-    for value in (*JSON, {"type": "object"}, {"type": None}):
-        assert isinstance(_parse_field("f", value, required=True), str)
-    # A name with nothing to read is quoted.
-    unreadable = _parse_field(" ", {"type": "string"}, required=False)
-    assert isinstance(unreadable, FormField)
-    assert (unreadable.name, unreadable.title) == (" ", '" "')
-
-
-# Defaults a schema can name, and which of them each kind of field starts with.
-DEFAULTS: list[object] = [
-    True,
-    False,
-    0,
-    -3,
-    2.0,
-    2.5,
-    "",
-    " ",
-    "a",
-    "c",
-    "日本",
-    "2026-12-23",
-    "2026-02-29",
-    "2026-12-23T21:00:00-03:30",
-    "2026-13-01T00:00:00Z",
-    [],
-    ["a"],
-    ["c", "a"],
-    ["a", "a"],
-    ["d"],
-    [1],
-    [["a"]],
-    {"a": 1},
-    None,
-]
-NUMBERS: list[object] = [0, -3, 2.0, 2.5]
-STARTS: list[tuple[dict, list[object]]] = [
-    ({"type": "boolean"}, [True, False]),
-    ({"type": "string", "enum": ["a", "b", "c"]}, ["a", "c"]),
-    ({"type": "string", "enum": ["", "日本"]}, ["", "日本"]),
-    ({"type": "string", "oneOf": [{"const": "a"}]}, ["a"]),
-    (
-        {"type": "array", "items": {"enum": ["a", "b", "c"]}},
-        [[], ["a"], ["c", "a"], ["a", "a"]],
-    ),
-    ({"type": "string", "format": "date"}, ["2026-12-23"]),
-    (
-        {"type": "string", "format": "date-time"},
-        ["2026-12-23", "2026-12-23T21:00:00-03:30"],
-    ),
-    ({"type": "string"}, [d for d in DEFAULTS if isinstance(d, str)]),
-    ({"type": "integer"}, NUMBERS),
-    ({"type": "number"}, NUMBERS),
-]
-
-
-def test_a_field_starts_with_a_default_it_can_hold_and_else_empty():
-    for (spec, starts), default in product(STARTS, DEFAULTS):
-        read = _parse_field("f", {**spec, "default": default}, required=False)
-        assert isinstance(read, FormField)
-        # A bool is no number, though Python has it equal one.
-        held = any(type(default) is type(s) and default == s for s in starts)
-        kept = tuple(default) if isinstance(default, list) else default
-        assert read.default == (kept if held else None), (spec, default)
+@pytest.mark.parametrize(
+    ("name", "spec", "required", "expected"),
+    [
+        (
+            "f",
+            {"type": "boolean", "title": "Title", "description": "About"},
+            True,
+            FormField("f", "Title", "boolean", required=True, description="About"),
+        ),
+        (
+            "f",
+            {"type": "string", "title": "Title", "description": "About"},
+            False,
+            FormField("f", "Title", "text", required=False, description="About"),
+        ),
+        (
+            "f",
+            {"type": "string", "enum": ["a", "b"]},
+            False,
+            FormField("f", "f", "choice", required=False, choices=AB),
+        ),
+        (
+            "f",
+            {"type": "string", "format": "date"},
+            True,
+            FormField("f", "f", "date", required=True),
+        ),
+        (
+            "f",
+            {"type": "string", "format": "date-time"},
+            False,
+            FormField("f", "f", "date_time", required=False),
+        ),
+        (
+            "f",
+            {"type": "array", "items": {"enum": ["a", "b"]}, "title": "Title"},
+            True,
+            FormField("f", "Title", "choices", required=True, choices=AB),
+        ),
+        (
+            "f",
+            {"type": "number", "minimum": -1.5, "maximum": 10, "default": 2.5},
+            False,
+            FormField(
+                "f",
+                "f",
+                "number",
+                required=False,
+                minimum=-1.5,
+                maximum=10,
+                default=2.5,
+            ),
+        ),
+        (
+            "f",
+            {"type": "integer", "minimum": "1", "maximum": True, "default": 0},
+            False,
+            FormField("f", "f", "integer", required=False, default=0),
+        ),
+        # What is no number, or no boolean, is no default of one.
+        (
+            "f",
+            {"type": "number", "default": True},
+            False,
+            FormField("f", "f", "number", required=False),
+        ),
+        (
+            "f",
+            {"type": "integer", "default": "3"},
+            False,
+            FormField("f", "f", "integer", required=False),
+        ),
+        (
+            "f",
+            {"type": "boolean", "default": True},
+            False,
+            FormField("f", "f", "boolean", required=False, default=True),
+        ),
+        (
+            "f",
+            {"type": "boolean", "default": False},
+            False,
+            FormField("f", "f", "boolean", required=False, default=False),
+        ),
+        (
+            "f",
+            {"type": "boolean", "default": 0},
+            False,
+            FormField("f", "f", "boolean", required=False),
+        ),
+        (
+            "f",
+            {"type": "boolean", "default": "true"},
+            False,
+            FormField("f", "f", "boolean", required=False),
+        ),
+        # A title or description that cannot be read is none.
+        (
+            "f",
+            {"type": "string", "title": "", "description": 1},
+            False,
+            FormField("f", "f", "text", required=False),
+        ),
+        (
+            "f",
+            {"type": "string", "title": 1, "description": None},
+            False,
+            FormField("f", "f", "text", required=False),
+        ),
+        # So a name with nothing to read is quoted.
+        (
+            " ",
+            {"type": "string"},
+            False,
+            FormField(" ", '" "', "text", required=False),
+        ),
+    ],
+)
+def test_parse_field(name: str, spec: object, required: bool, expected: FormField):
+    assert _parse_field(name, spec, required=required) == expected
 
 
-def test_a_string_is_a_choice_before_a_date_and_a_date_before_text():
-    base = field_of("number", title="Kept", required=True, description="Kept too")
-    for choice, form in product((False, True), ("date", "date-time", "email", None)):
-        spec = {"format": form, "minLength": 1, "maxLength": 9}
-        if choice:
-            spec["enum"] = ["a"]
-        read = _parse_string_field(spec, base)
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ("string", "it is not a schema"),
+        (None, "it is not a schema"),
+        (True, "it is not a schema"),
+        (1, "it is not a schema"),
+        (["string"], "it is not a schema"),
+        ({}, "its type None cannot be asked"),
+        ({"type": None}, "its type None cannot be asked"),
+        ({"type": "object"}, "its type 'object' cannot be asked"),
+        ({"type": ["string", "null"]}, "its type ['string', 'null'] cannot be asked"),
+        ({"type": "string", "oneOf": ["a"]}, "an option has no string value"),
+        ({"type": "array"}, "its items are not a schema"),
+    ],
+)
+def test_parse_field_that_cannot_be_asked(spec: object, expected: str):
+    assert _parse_field("f", spec, required=False) == expected
 
-        assert isinstance(read, FormField)
-        kinds = {"date": "date", "date-time": "date_time"}
-        assert read.kind == ("choice" if choice else kinds.get(str(form), "text"))
-        limits = (1, 9) if read.kind == "text" else (None, None)
-        assert (read.min_length, read.max_length) == limits
-        assert (read.title, read.required) == ("Kept", True)
-        assert read.description == "Kept too"
-    assert isinstance(_parse_string_field({"enum": [], "format": "date"}, base), str)
+
+BASE = FormField("f", "Kept", "number", required=True, description="Kept too")
 
 
-def test_an_array_is_a_choice_of_several_starting_at_options_it_has():
-    base = field_of("text", title="Colors")
-    items = {"enum": ["a", "b"]}
-    for default, start in (
-        (["a"], ("a",)),
-        (["b", "a"], ("b", "a")),
-        ([], ()),
-        (["a", "c"], None),
-        (["a", 1], None),
-        ("a", None),
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        (
+            {
+                "items": {"enum": ["a", "b"]},
+                "minItems": 1,
+                "maxItems": 2.0,
+                "default": ["b", "a"],
+            },
+            FormField(
+                "f",
+                "Kept",
+                "choices",
+                required=True,
+                description="Kept too",
+                choices=AB,
+                min_items=1,
+                max_items=2,
+                default=("b", "a"),
+            ),
+        ),
+        (
+            {"items": {"anyOf": [{"const": "a", "title": "A"}]}, "minItems": 0},
+            FormField(
+                "f",
+                "Kept",
+                "choices",
+                required=True,
+                description="Kept too",
+                choices=(FormChoice("a", "A"),),
+                min_items=0,
+            ),
+        ),
+        (
+            {"items": {"enum": ["a", "b"]}, "minItems": "1", "maxItems": 1.5},
+            FormField(
+                "f",
+                "Kept",
+                "choices",
+                required=True,
+                description="Kept too",
+                choices=AB,
+            ),
+        ),
+        ({}, "its items are not a schema"),
+        ({"items": {}}, "its items are not a list of options"),
+        ({"items": {"enum": []}}, "it has no options"),
+        ({"items": {"enum": [1]}}, "its options are not a list of strings"),
+    ],
+)
+def test_parse_array_field(spec: dict, expected: FormField | str):
+    assert _parse_array_field(spec, BASE) == expected
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ({"items": {"enum": ["a", "b"]}, "default": ["a"]}, ("a",)),
+        ({"items": {"enum": ["a", "b"]}, "default": ["b", "a"]}, ("b", "a")),
+        ({"items": {"enum": ["a", "b"]}, "default": ["a", "a"]}, ("a", "a")),
+        ({"items": {"enum": ["a", "b"]}, "default": []}, ()),
+        # One that is no option leaves none.
+        ({"items": {"enum": ["a", "b"]}, "default": ["a", "c"]}, None),
+        ({"items": {"enum": ["a", "b"]}, "default": ["a", 1]}, None),
+        ({"items": {"enum": ["a", "b"]}, "default": [["a"]]}, None),
+        ({"items": {"enum": ["a", "b"]}, "default": "a"}, None),
+        ({"items": {"enum": ["a", "b"]}, "default": {"a": 1}}, None),
+        ({"items": {"enum": ["a", "b"]}, "default": None}, None),
+    ],
+)
+def test_parse_array_field_with_a_default(spec: dict, expected: tuple[str, ...] | None):
+    read = _parse_array_field(spec, BASE)
+
+    assert isinstance(read, FormField)
+    assert read.default == expected
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        (
+            {"minLength": 1, "maxLength": 9, "default": "a"},
+            FormField(
+                "f",
+                "Kept",
+                "text",
+                required=True,
+                description="Kept too",
+                min_length=1,
+                max_length=9,
+                default="a",
+            ),
+        ),
+        # A format Slack has no input for is text.
+        (
+            {"format": "email", "minLength": 0, "maxLength": "9"},
+            FormField(
+                "f",
+                "Kept",
+                "text",
+                required=True,
+                description="Kept too",
+                min_length=0,
+            ),
+        ),
+        # A date has no length.
+        (
+            {"format": "date", "minLength": 1, "maxLength": 9},
+            FormField("f", "Kept", "date", required=True, description="Kept too"),
+        ),
+        (
+            {"format": "date-time", "minLength": 1, "maxLength": 9},
+            FormField("f", "Kept", "date_time", required=True, description="Kept too"),
+        ),
+        # Options come before a format.
+        (
+            {"enum": ["a", "b"], "format": "date", "minLength": 1, "maxLength": 9},
+            FormField(
+                "f",
+                "Kept",
+                "choice",
+                required=True,
+                description="Kept too",
+                choices=AB,
+            ),
+        ),
+        ({"enum": [], "format": "date"}, "it has no options"),
+        ({"oneOf": "a"}, "its options are not a list"),
+    ],
+)
+def test_parse_string_field(spec: dict, expected: FormField | str):
+    assert _parse_string_field(spec, BASE) == expected
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ({"default": "a"}, "a"),
+        ({"default": "日本"}, "日本"),
+        ({"default": ""}, ""),
+        ({"default": " "}, " "),
+        ({"default": 1}, None),
+        ({"default": ["a"]}, None),
+        ({"default": None}, None),
+        ({"enum": ["a", "b"], "default": "b"}, "b"),
+        ({"enum": ["", "b"], "default": ""}, ""),
+        ({"oneOf": [{"const": "a", "title": "A"}], "default": "a"}, "a"),
+        # The label of an option is not its value.
+        ({"oneOf": [{"const": "a", "title": "A"}], "default": "A"}, None),
+        ({"enum": ["a", "b"], "default": "c"}, None),
+        ({"enum": ["a", "b"], "default": ["a"]}, None),
+        ({"format": "date", "default": "2026-12-23"}, "2026-12-23"),
+        ({"format": "date", "default": "2026-02-29"}, None),
+        ({"format": "date", "default": "2026-12-23T21:00:00Z"}, None),
+        ({"format": "date", "default": 1}, None),
+        (
+            {"format": "date-time", "default": "2026-12-23T21:00:00-03:30"},
+            "2026-12-23T21:00:00-03:30",
+        ),
+        ({"format": "date-time", "default": "2026-12-23"}, "2026-12-23"),
+        ({"format": "date-time", "default": "2026-13-01T00:00:00Z"}, None),
+        ({"format": "date-time", "default": 1_796_208_575}, None),
+    ],
+)
+def test_parse_string_field_with_a_default(spec: dict, expected: str | None):
+    read = _parse_string_field(spec, BASE)
+
+    assert isinstance(read, FormField)
+    assert read.default == expected
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ({"enum": ["a", "b"]}, AB),
+        (
+            {"enum": ["a", "b"], "enumNames": ["A", "B"]},
+            (FormChoice("a", "A"), FormChoice("b", "B")),
+        ),
+        ({"enum": ["a", "b"], "enumNames": "AB"}, AB),
+        # Titles win over a bare list beside them.
+        (
+            {"oneOf": [{"const": "a", "title": "A"}], "enum": ["z"]},
+            (FormChoice("a", "A"),),
+        ),
+        # A string need not be a choice.
+        ({"type": "string"}, None),
+        ({"anyOf": [{"const": "a"}]}, None),
+        ({"oneOf": None}, "its options are not a list"),
+        ({"oneOf": "a"}, "its options are not a list"),
+        ({"oneOf": []}, "it has no options"),
+        ({"oneOf": [{"title": "A"}]}, "an option has no string value"),
+        ({"enum": None}, "its options are not a list of strings"),
+        ({"enum": "a"}, "its options are not a list of strings"),
+        ({"enum": []}, "it has no options"),
+        ({"enum": ["a", 1]}, "its options are not a list of strings"),
+    ],
+)
+def test_string_choices(spec: dict, expected: tuple[FormChoice, ...] | str | None):
+    assert _string_choices(spec) == expected
+
+
+@pytest.mark.parametrize(
+    ("items", "expected"),
+    [
+        ({"enum": ["a", "b"]}, AB),
+        # `enumNames` goes with a single choice alone.
+        ({"enum": ["a", "b"], "enumNames": ["A", "B"]}, AB),
+        # Titles win over a bare list beside them.
+        (
+            {"anyOf": [{"const": "a", "title": "A"}], "enum": ["z"]},
+            (FormChoice("a", "A"),),
+        ),
+        ({"anyOf": None}, "its options are not a list"),
+        ({"anyOf": []}, "it has no options"),
+        ({"anyOf": ["a"]}, "an option has no string value"),
+        ({"enum": None}, "its options are not a list of strings"),
+        ({"enum": []}, "it has no options"),
+        ({"enum": ["a", 1]}, "its options are not a list of strings"),
+        # An array has nothing else to be.
+        ({}, "its items are not a list of options"),
+        ({"type": "string"}, "its items are not a list of options"),
+        (None, "its items are not a schema"),
+        (True, "its items are not a schema"),
+        (1, "its items are not a schema"),
+        ("a", "its items are not a schema"),
+        (["a"], "its items are not a schema"),
+    ],
+)
+def test_array_choices(items: object, expected: tuple[FormChoice, ...] | str):
+    assert _array_choices(items) == expected
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (
+            [{"const": "b", "title": "B"}, {"const": "a", "title": "A"}],
+            (FormChoice("b", "B"), FormChoice("a", "A")),
+        ),
+        # One whose title cannot be read shows its value.
+        (
+            [
+                {"const": "a"},
+                {"const": "b", "title": ""},
+                {"const": "c", "title": " "},
+                {"const": "d", "title": 1},
+            ],
+            (
+                FormChoice("a", "a"),
+                FormChoice("b", "b"),
+                FormChoice("c", "c"),
+                FormChoice("d", "d"),
+            ),
+        ),
+        # And a value with nothing to read is quoted.
+        (
+            [{"const": "", "title": "Empty"}, {"const": ""}, {"const": " "}],
+            (FormChoice("", "Empty"), FormChoice("", '""'), FormChoice(" ", '" "')),
+        ),
+        ([], "it has no options"),
+        ([{"const": "a"}, "b"], "an option has no string value"),
+        ([{"title": "A"}, {"const": "b"}], "an option has no string value"),
+        ([{"const": 1, "title": "One"}], "an option has no string value"),
+        ([{}], "an option has no string value"),
+        ("a", "its options are not a list"),
+        ({"const": "a"}, "its options are not a list"),
+        (None, "its options are not a list"),
+        (1, "its options are not a list"),
+    ],
+)
+def test_titled_choices(options: object, expected: tuple[FormChoice, ...] | str):
+    assert _titled_choices(options) == expected
+
+
+@pytest.mark.parametrize(
+    ("values", "names", "expected"),
+    [
+        (["a", "b"], None, AB),
+        (["a", "b"], ["A", "B"], (FormChoice("a", "A"), FormChoice("b", "B"))),
+        # The names show only when every option has one that can be read.
+        (["a", "b"], [], AB),
+        (["a", "b"], ["A"], AB),
+        (["a", "b"], ["A", "B", "C"], AB),
+        (["a", "b"], ["A", ""], AB),
+        (["a", "b"], [" ", "B"], AB),
+        (["a", "b"], ["A", 1], AB),
+        (["", "b"], None, (FormChoice("", '""'), FormChoice("b", "b"))),
+        ([], None, "it has no options"),
+        (["a", None], None, "its options are not a list of strings"),
+        (["a", 1], None, "its options are not a list of strings"),
+        (["a", ["a"]], None, "its options are not a list of strings"),
+        ("ab", None, "its options are not a list of strings"),
+        (None, None, "its options are not a list of strings"),
+    ],
+)
+def test_untitled_choices(
+    values: object, names: list | None, expected: tuple[FormChoice, ...] | str
+):
+    assert _untitled_choices(values, names) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a", True),
+        ('"', True),
+        ("0", True),
+        ("表", True),
+        (" a\n", True),
+        ("", False),
+        (" ", False),
+        ("\n", False),
+        # A space as wide as a Japanese character.
+        ("\u3000", False),
+        (None, False),
+        (True, False),
+        (1, False),
+        (["a"], False),
+        ({}, False),
+    ],
+)
+def test_is_legible(text: object, expected: bool):
+    assert _is_legible(text) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a", "a"),
+        ('"', '"'),
+        ("表", "表"),
+        (" a\n", " a\n"),
+        ("", '""'),
+        (" ", '" "'),
+        ("\n", '"\\n"'),
+        ("\u3000", '"\u3000"'),
+    ],
+)
+def test_legible(text: str, expected: str):
+    assert _legible(text) == expected
+
+
+A = FormChoice("a", "same")
+
+
+@pytest.mark.parametrize(
+    ("choices", "expected"),
+    [
+        ([A], (A,)),
+        # Options may look the same.
+        ([A, A], (A, A)),
+        ([A] * 100, (A,) * 100),
+        ([], "it has no options"),
+        ([A] * 101, "it has 101 options, over the 100 Slack can show"),
+        ([A] * 300, "it has 300 options, over the 100 Slack can show"),
+    ],
+)
+def test_checked_choices(
+    choices: list[FormChoice], expected: tuple[FormChoice, ...] | str
+):
+    assert _checked_choices(choices) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0),
+        (1, 1),
+        (-3, -3),
+        (2.0, 2.0),
+        (2.5, 2.5),
+        (True, None),
+        (False, None),
+        ("1", None),
         (None, None),
-    ):
-        for low, high in LIMITS:
-            spec = {
-                "items": items,
-                "minItems": low,
-                "maxItems": high,
-                "default": default,
-            }
-            read = _parse_array_field(spec, base)
-            assert isinstance(read, FormField)
-            assert (read.kind, read.title, read.default) == ("choices", "Colors", start)
-            assert (read.min_items, read.max_items) == (low, high)
-            assert [choice.value for choice in read.choices] == ["a", "b"]
-    for refused in (None, {}, {"enum": []}, {"enum": [1]}):
-        assert isinstance(_parse_array_field({"items": refused}, base), str)
+        ([1], None),
+        ({}, None),
+    ],
+)
+def test_number(value: object, expected: float | None):
+    assert _number(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0),
+        (1, 1),
+        (-3, -3),
+        # A whole number is an integer in JSON Schema, a zero fraction or not.
+        (2.0, 2),
+        (2.5, None),
+        (True, None),
+        (False, None),
+        ("1", None),
+        (None, None),
+        ([1], None),
+        ({}, None),
+    ],
+)
+def test_count(value: object, expected: int | None):
+    count = _count(value)
+
+    assert count == expected
+    # As Python has it, 2.0 equals 2.
+    assert type(count) is type(expected)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2026-12-23", True),
+        ("2026-01-01", True),
+        ("2026-12-31", True),
+        ("2026-02-28", True),
+        ("2000-02-29", True),
+        # No day of the calendar.
+        ("2026-02-29", False),
+        ("2026-04-31", False),
+        ("2026-01-00", False),
+        ("2026-01-32", False),
+        ("2026-00-01", False),
+        ("2026-13-01", False),
+        # Other ways of ISO 8601 to write a day, which Slack does not take.
+        ("20260101", False),
+        ("2026-W01-1", False),
+        ("2026-001", False),
+        ("2026-01-01T00:00:00", False),
+        ("tomorrow", False),
+        ("", False),
+        (20260101, False),
+        (True, False),
+        (None, False),
+        (["2026-01-01"], False),
+        ({}, False),
+    ],
+)
+def test_is_date(value: object, expected: bool):
+    assert _is_date(value) is expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # One moment, in whatever offset it is written.
+        ("2026-12-02T10:49:35Z", 1_796_208_575),
+        ("2026-12-02T10:49:35+00:00", 1_796_208_575),
+        ("2026-12-02T19:49:35+09:00", 1_796_208_575),
+        ("2026-12-02T16:19:35+05:30", 1_796_208_575),
+        ("2026-12-01T23:49:35-11:00", 1_796_208_575),
+        ("2026-12-02t10:49:35z", 1_796_208_575),
+        ("2026-12-02T10:49:35.999Z", 1_796_208_575),
+        # Without an offset it is in UTC, and a date alone is its midnight.
+        ("2026-12-02T10:49:35", 1_796_208_575),
+        ("2026-12-23", 1_797_984_000),
+        # Slack's picker takes ten digits and no other number of them.
+        ("2001-09-09T01:46:39Z", None),
+        ("2001-09-09T01:46:40Z", 1_000_000_000),
+        ("2286-11-20T17:46:39Z", 9_999_999_999),
+        ("2286-11-20T17:46:40Z", None),
+        ("1970-01-01T00:00:00Z", None),
+        ("1938-04-24T22:13:20Z", None),
+        ("2026-13-01T00:00:00Z", None),
+        ("tomorrow", None),
+        ("1", None),
+        ("", None),
+        (1_796_208_575, None),
+        (2.5, None),
+        (True, None),
+        (None, None),
+        (["2026-12-23"], None),
+        ({}, None),
+    ],
+)
+def test_unix_time(value: object, expected: int | None):
+    assert unix_time(value) == expected

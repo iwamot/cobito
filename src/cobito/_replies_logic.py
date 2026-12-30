@@ -180,11 +180,11 @@ def _said(reply: dict, bot_user_id: str | None, masks: Masks) -> str:
     """Say what a reply contributes, with its mentions still in Slack's form."""
     spoken = _with_file_names(reply, message_as_markdown(reply))
     spoken = _masked(spoken, masks)
-    if is_own_post(bot_user_id, reply):
-        # Whitespace alone says nothing, and Anthropic's models refuse a
-        # text block that holds nothing else.
-        return spoken if spoken.strip() else ""
-    return _behind_speaker(reply, spoken)
+    if not is_own_post(bot_user_id, reply):
+        spoken = _behind_speaker(reply, spoken)
+    # Whitespace alone says nothing, and Anthropic's models refuse a text
+    # block that holds nothing else.
+    return spoken if spoken.strip() else ""
 
 
 def _behind_speaker(reply: dict, text: str) -> str:

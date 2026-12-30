@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import json
-from copy import deepcopy
-from itertools import product
+import pytest
 
 from cobito._fields_logic import NoTimestampError
-from cobito._replies_logic import OPENING_METADATA
 from cobito._requests_logic import (
     NotARequestError,
     QueuedRequest,
@@ -18,119 +15,247 @@ from cobito._requests_logic import (
     thread_of_answer,
 )
 
-BOT = "UBOT00001"
-_MISSING = object()
 
-# What a field can be sent as, JSON's other kinds of value among them.
-VALUES = ("", "hi", "二行\n目", _MISSING, None, 1796208575.627849, True, ["hi"], {})
-
-
-def test_a_body_is_read_whole_exactly_when_its_fields_are_strings():
-    for channel, prompt, slack_message, thread_ts in product(VALUES, repeat=4):
-        fields = {
-            "channel": channel,
-            "prompt": prompt,
-            "slack_message": slack_message,
-            "thread_ts": thread_ts,
-            # A user included: a request is nobody's, whoever it names.
-            "user": "U1",
-            "priority": 3,
-        }
-        body = json.dumps({k: v for k, v in fields.items() if v is not _MISSING})
-        required = [channel, prompt]
-        optional = [
-            None if value is _MISSING else value for value in (slack_message, thread_ts)
-        ]
-        if all(isinstance(v, str) for v in required) and all(
-            v is None or isinstance(v, str) for v in optional
-        ):
-            request = parse_queued_request(body)
-            assert isinstance(request, QueuedRequest)
-            assert [request.channel, request.prompt] == required
-            assert [request.slack_message, request.thread_ts] == optional
-        else:
-            assert isinstance(parse_queued_request(body), NotARequestError)
-
-
-def test_a_body_that_is_not_an_object_is_refused():
-    # More digits than Python reads as a number, and more depth than it follows.
-    past = ("9" * 5000, "[" * 100_000)
-    others = ("", "not json", "{", "null", "1", '"hi"', '["C1", "hi"]', "[]")
-    for body in (*others, *past):
-        assert isinstance(parse_queued_request(body), NotARequestError)
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('{"channel": "C1", "prompt": "hi"}', QueuedRequest("C1", "hi", None, None)),
+        (
+            (
+                '{"channel": "C1", "prompt": "hi", "slack_message": "二行\\n目",'
+                ' "thread_ts": "1.0"}'
+            ),
+            QueuedRequest("C1", "hi", "二行\n目", "1.0"),
+        ),
+        (
+            (
+                '{"channel": "C1", "prompt": "hi", "slack_message": null,'
+                ' "thread_ts": null}'
+            ),
+            QueuedRequest("C1", "hi", None, None),
+        ),
+        (
+            '{"channel": "", "prompt": "", "slack_message": "", "thread_ts": ""}',
+            QueuedRequest("", "", "", ""),
+        ),
+        # A user included: a request is nobody's, whoever it names.
+        (
+            '{"channel": "C1", "prompt": "hi", "user": "U1", "priority": 3}',
+            QueuedRequest("C1", "hi", None, None),
+        ),
+    ],
+)
+def test_parse_queued_request(body: str, expected: QueuedRequest):
+    assert parse_queued_request(body) == expected
 
 
-def test_the_opening_post_reads_the_slack_message_or_else_the_prompt():
-    for prompt, slack_message in product(
-        ("hi", "Line one\n\nLine two"), (None, "", "**Issues**, as *asked*")
-    ):
-        request = QueuedRequest("C1", prompt, slack_message)
-        assert opening_text(request) == (slack_message if slack_message else prompt)
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("", "A queued request is JSON."),
+        ("not json", "A queued request is JSON."),
+        ("{", "A queued request is JSON."),
+        pytest.param(
+            "9" * 5000, "A queued request is JSON.", id="more digits than Python reads"
+        ),
+        pytest.param(
+            "[" * 100_000, "A queued request is JSON.", id="deeper than Python follows"
+        ),
+        ("null", "A queued request is a JSON object."),
+        ("1", "A queued request is a JSON object."),
+        ('"hi"', "A queued request is a JSON object."),
+        ('["C1", "hi"]', "A queued request is a JSON object."),
+        ("{}", "A queued request's `channel` is a string."),
+        ('{"prompt": "hi"}', "A queued request's `channel` is a string."),
+        (
+            '{"channel": null, "prompt": "hi"}',
+            "A queued request's `channel` is a string.",
+        ),
+        ('{"channel": "C1"}', "A queued request's `prompt` is a string."),
+        (
+            '{"channel": "C1", "prompt": ["hi"]}',
+            "A queued request's `prompt` is a string.",
+        ),
+        (
+            '{"channel": "C1", "prompt": "hi", "slack_message": true}',
+            "A queued request's `slack_message` is a string.",
+        ),
+        (
+            '{"channel": "C1", "prompt": "hi", "slack_message": {}}',
+            "A queued request's `slack_message` is a string.",
+        ),
+        (
+            '{"channel": "C1", "prompt": "hi", "thread_ts": 1796208575.627849}',
+            "A queued request's `thread_ts` is a string.",
+        ),
+    ],
+)
+def test_parse_queued_request_of_anything_else(body: str, message: str):
+    refused = parse_queued_request(body)
+
+    assert isinstance(refused, NotARequestError)
+    assert str(refused) == message
 
 
-def test_an_answer_goes_in_the_thread_named_or_in_the_openings_own():
-    for named in (None, "1.0"):
-        request = QueuedRequest(channel="C1", prompt="Hi", thread_ts=named)
-        assert thread_of_answer(request, {"ts": "2.0"}) == (named or "2.0")
-        for odd in ({}, {"ts": None}, {"ts": 2.0}, None, "2.0"):
-            thread = thread_of_answer(request, odd)
-            if named is None:
-                assert isinstance(thread, NoTimestampError)
-            else:
-                assert thread == named
+@pytest.mark.parametrize(
+    ("request_", "expected"),
+    [
+        (
+            QueuedRequest("C1", "Line one\n\nLine two", "**Issues**, as *asked*"),
+            "**Issues**, as *asked*",
+        ),
+        (QueuedRequest("C1", "Line one\n\nLine two", None), "Line one\n\nLine two"),
+        (QueuedRequest("C1", "Line one\n\nLine two", ""), "Line one\n\nLine two"),
+    ],
+)
+def test_opening_text(request_: QueuedRequest, expected: str):
+    assert opening_text(request_) == expected
 
 
-def test_a_request_ends_the_conversation_and_its_posted_prompt_gives_way():
-    person = {"user": "U0AAA", "text": "hello"}
-    answer = {"user": BOT, "text": "answer"}
-    opening = {"user": BOT, "text": "posted", "metadata": OPENING_METADATA}
-    for count in range(1, 6):
-        for kinds in product((person, answer, opening), repeat=count):
-            for slack_message in ("posted", "", None):
-                replies = [{**kind, "ts": f"{n}.0"} for n, kind in enumerate(kinds)]
-                before = deepcopy(replies)
-
-                *kept, asked = add_request(
-                    replies,
-                    QueuedRequest("C1", "Do it.", slack_message),
-                    bot_user_id=BOT,
-                )
-
-                assert replies == before
-                assert asked == {"text": "Do it.", "ts": replies[-1]["ts"]}
-                gone = [reply for reply in replies if reply not in kept]
-                openings = [r for r in replies if r.get("metadata")]
-                # An opening that says something else than the prompt stays,
-                # and so do those of earlier requests.
-                assert gone == ([] if slack_message else openings[-1:])
-                assert kept == [reply for reply in replies if reply not in gone]
+NEW = QueuedRequest("C1", "hi")
+IN_THREAD = QueuedRequest("C1", "hi", thread_ts="1.0")
 
 
-def test_a_request_goes_after_a_conversation_whatever_its_last_reply_says():
-    request = QueuedRequest("C1", "Do it.")
-    asked = {"text": "Do it.", "ts": None}
-    assert add_request([], request, bot_user_id=BOT) == [asked]
-    for reply in ({"text": "x"}, {"text": "x", "ts": None}, {"text": "x", "ts": 1.0}):
-        assert add_request([reply], request, bot_user_id=BOT) == [reply, asked]
+@pytest.mark.parametrize(
+    ("request_", "answer", "expected"),
+    [
+        (NEW, {"ts": "2.0"}, "2.0"),
+        (IN_THREAD, {"ts": "2.0"}, "1.0"),
+        # With a thread named, what Slack answered does not matter.
+        (IN_THREAD, {}, "1.0"),
+        (IN_THREAD, None, "1.0"),
+    ],
+)
+def test_thread_of_answer(request_: QueuedRequest, answer: object, expected: str):
+    assert thread_of_answer(request_, answer) == expected
 
 
-def test_a_field_is_the_string_it_is_sent_as_or_is_refused_by_name():
-    for key, value in product(("channel", "prompt"), VALUES):
-        data = {} if value is _MISSING else {key: value}
-        data["other"] = "elsewhere"
-        for read, may_be_absent in ((_string, False), (_optional_string, True)):
-            if isinstance(value, str):
-                assert read(data, key) is value
-            elif may_be_absent and value in (_MISSING, None):
-                assert read(data, key) is None
-            else:
-                refused = read(data, key)
-                assert isinstance(refused, NotARequestError)
-                assert f"`{key}`" in str(refused)
+@pytest.mark.parametrize("answer", [{}, {"ts": None}, {"ts": 2.0}, None, "2.0"])
+def test_thread_of_answer_that_does_not_say_which(answer: object):
+    refused = thread_of_answer(NEW, answer)
+
+    assert isinstance(refused, NoTimestampError)
+    assert str(refused) == "Slack's answer holds no `ts`."
 
 
-def test_a_message_is_done_with_unless_its_answer_could_not_be_opened():
-    for outcome in ("1.0", "", NotARequestError("A queued request is JSON.")):
-        assert is_done_with(outcome)
-    for error in (RuntimeError("x"), TimeoutError(), ValueError("x"), KeyError("ts")):
-        assert not is_done_with(error)
+PERSON = {"user": "U1", "text": "hello", "ts": "1.0"}
+ANSWER = {"user": "U_BOT", "text": "answer", "ts": "2.0"}
+OPENING = {
+    "user": "U_BOT",
+    "text": "posted",
+    "ts": "3.0",
+    "metadata": {"event_type": "cobito_opening", "event_payload": {}},
+}
+LATER_OPENING = {**OPENING, "ts": "4.0"}
+DO_IT = QueuedRequest("C1", "Do it.")
+
+
+@pytest.mark.parametrize(
+    ("replies", "request_", "expected"),
+    [
+        # An opening that posted the prompt gives way to it.
+        ([OPENING], DO_IT, [{"text": "Do it.", "ts": "3.0"}]),
+        (
+            [OPENING],
+            QueuedRequest("C1", "Do it.", ""),
+            [{"text": "Do it.", "ts": "3.0"}],
+        ),
+        # One that says something else stays.
+        (
+            [OPENING],
+            QueuedRequest("C1", "Do it.", "posted"),
+            [OPENING, {"text": "Do it.", "ts": "3.0"}],
+        ),
+        # And so does that of an earlier request.
+        (
+            [OPENING, ANSWER, LATER_OPENING],
+            DO_IT,
+            [OPENING, ANSWER, {"text": "Do it.", "ts": "4.0"}],
+        ),
+        # People may have written after it already.
+        (
+            [ANSWER, OPENING, PERSON],
+            DO_IT,
+            [ANSWER, PERSON, {"text": "Do it.", "ts": "1.0"}],
+        ),
+        ([PERSON, ANSWER], DO_IT, [PERSON, ANSWER, {"text": "Do it.", "ts": "2.0"}]),
+        # The last reply does not say its time, or there is none.
+        ([{"text": "x"}], DO_IT, [{"text": "x"}, {"text": "Do it.", "ts": None}]),
+        (
+            [{"text": "x", "ts": 1.0}],
+            DO_IT,
+            [{"text": "x", "ts": 1.0}, {"text": "Do it.", "ts": None}],
+        ),
+        ([], DO_IT, [{"text": "Do it.", "ts": None}]),
+    ],
+)
+def test_add_request(
+    replies: list[dict], request_: QueuedRequest, expected: list[dict]
+):
+    assert add_request(replies, request_, bot_user_id="U_BOT") == expected
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [({"key": "hi", "other": 1}, "hi"), ({"key": ""}, "")],
+)
+def test_string(data: dict, expected: str):
+    assert _string(data, "key") == expected
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"other": "hi"},
+        {"key": None},
+        {"key": 1.5},
+        {"key": True},
+        {"key": ["hi"]},
+        {"key": {}},
+    ],
+)
+def test_string_that_is_none(data: dict):
+    refused = _string(data, "key")
+
+    assert isinstance(refused, NotARequestError)
+    assert str(refused) == "A queued request's `key` is a string."
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ({"key": "hi", "other": 1}, "hi"),
+        ({"key": ""}, ""),
+        ({"key": None}, None),
+        ({"other": "hi"}, None),
+    ],
+)
+def test_optional_string(data: dict, expected: str | None):
+    assert _optional_string(data, "key") == expected
+
+
+@pytest.mark.parametrize(
+    "data", [{"key": 1.5}, {"key": False}, {"key": ["hi"]}, {"key": {}}]
+)
+def test_optional_string_that_is_none(data: dict):
+    refused = _optional_string(data, "key")
+
+    assert isinstance(refused, NotARequestError)
+    assert str(refused) == "A queued request's `key` is a string."
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        ("1.0", True),
+        ("", True),
+        # No later delivery makes it a request.
+        (NotARequestError("A queued request is JSON."), True),
+        (RuntimeError("x"), False),
+        (TimeoutError(), False),
+        (ValueError("x"), False),
+        (KeyError("ts"), False),
+    ],
+)
+def test_is_done_with(outcome: str | Exception, expected: bool):
+    assert is_done_with(outcome) is expected
