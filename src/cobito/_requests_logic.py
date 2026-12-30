@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from cobito._fields_logic import NoTimestampError, text_in, ts_of_message
 from cobito._replies_logic import is_opening_post
 
 
@@ -43,7 +44,7 @@ class QueuedRequest:
     thread_ts: str | None = None
 
 
-def parse_queued_request(body: str) -> QueuedRequest:
+def parse_queued_request(body: str) -> QueuedRequest | NotARequestError:
     """
     Read a queued message's body as a request.
 
@@ -56,23 +57,28 @@ def parse_queued_request(body: str) -> QueuedRequest:
         body (str): The message body.
 
     Returns:
-        QueuedRequest: The request it carries.
-
-    Raises:
-        NotARequestError: If the body is not such an object.
+        QueuedRequest | NotARequestError: The request it carries; or the
+            error, returned rather than raised, when it is not such an object.
     """
     try:
         data = json.loads(body)
-    except json.JSONDecodeError as error:
-        raise NotARequestError("A queued request is JSON.") from error
+    except (ValueError, RecursionError):
+        return NotARequestError("A queued request is JSON.")
     if not isinstance(data, dict):
-        raise NotARequestError("A queued request is a JSON object.")
-    return QueuedRequest(
-        channel=_string(data, "channel"),
-        prompt=_string(data, "prompt"),
-        slack_message=_optional_string(data, "slack_message"),
-        thread_ts=_optional_string(data, "thread_ts"),
-    )
+        return NotARequestError("A queued request is a JSON object.")
+    channel = _string(data, "channel")
+    if isinstance(channel, NotARequestError):
+        return channel
+    prompt = _string(data, "prompt")
+    if isinstance(prompt, NotARequestError):
+        return prompt
+    slack_message = _optional_string(data, "slack_message")
+    if isinstance(slack_message, NotARequestError):
+        return slack_message
+    thread_ts = _optional_string(data, "thread_ts")
+    if isinstance(thread_ts, NotARequestError):
+        return thread_ts
+    return QueuedRequest(channel, prompt, slack_message, thread_ts)
 
 
 def opening_text(request: QueuedRequest) -> str:
@@ -89,19 +95,20 @@ def opening_text(request: QueuedRequest) -> str:
     return request.slack_message or request.prompt
 
 
-def thread_of_answer(request: QueuedRequest, opening_ts: str) -> str:
+def thread_of_answer(request: QueuedRequest, answer: object) -> str | NoTimestampError:
     """
     Tell which thread the answer to a request goes in.
 
     Args:
         request (QueuedRequest): The request being answered.
-        opening_ts (str): The timestamp of the opening that was posted.
+        answer (object): What Slack answered to posting the opening.
 
     Returns:
-        str: The timestamp of the thread the request names, or of the one that
-            the opening starts.
+        str | NoTimestampError: The timestamp of the thread the request names,
+            or of the one that the opening starts; or, returned rather than
+            raised, that Slack did not say which that is.
     """
-    return request.thread_ts or opening_ts
+    return request.thread_ts or ts_of_message(answer)
 
 
 def add_request(
@@ -130,15 +137,31 @@ def add_request(
     ]
     repeated = openings[-1:] if not request.slack_message else []
     kept = [reply for index, reply in enumerate(replies) if index not in repeated]
-    return [*kept, {"text": request.prompt, "ts": replies[-1]["ts"]}]
+    ts = text_in(replies[-1], "ts") if replies else None
+    return [*kept, {"text": request.prompt, "ts": ts}]
 
 
-def _string(data: dict, key: str) -> str:
+def _string(data: dict, key: str) -> str | NotARequestError:
     value = data.get(key)
     if not isinstance(value, str):
-        raise NotARequestError(f"A queued request's `{key}` is a string.")
+        return NotARequestError(f"A queued request's `{key}` is a string.")
     return value
 
 
-def _optional_string(data: dict, key: str) -> str | None:
+def _optional_string(data: dict, key: str) -> str | NotARequestError | None:
     return None if data.get(key) is None else _string(data, key)
+
+
+def is_done_with(outcome: str | Exception) -> bool:
+    """
+    Tell whether a queued message is done with by what came of it.
+
+    Args:
+        outcome (str | Exception): The thread its answer was opened in, what
+            opening it failed with, or that it is not a request.
+
+    Returns:
+        bool: True when it comes off the queue: its answer was opened, or no
+            later delivery makes it a request.
+    """
+    return isinstance(outcome, (str, NotARequestError))

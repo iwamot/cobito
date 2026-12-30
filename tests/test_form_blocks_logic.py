@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from itertools import product
+from typing import Never, cast
 
 from form_samples import MARKUP, as_slack_shows, field_of
 from slack_sdk.models.blocks import (
@@ -23,6 +24,7 @@ from cobito._form_blocks_logic import (
     _field_block,
     _is_of_form,
     _option,
+    _plain_input,
     _plain_text,
     _plural,
     _range_text,
@@ -275,6 +277,8 @@ def test_a_block_is_a_forms_when_its_id_says_so():
         ({"block_id": "q1"}, False),
         ({"block_id": "xq1.0"}, False),
         ({"type": "divider"}, False),
+        ({"block_id": None}, False),
+        ({"block_id": 1}, False),
     ):
         assert _is_of_form(block, "q1") == ours, block
 
@@ -296,6 +300,13 @@ def _messages():
                     for n, size in enumerate(sizes, 1)
                 ]
                 yield head, parts, foot
+
+
+def test_problems_go_at_the_end_of_a_message_without_the_form():
+    for blocks in ([], [{"type": "divider"}], [{"block_id": "q2.0"}, {"block_id": 1}]):
+        *kept, note = show_form_problems(blocks, form_id="q1", problems=["Too long."])
+        assert kept == blocks
+        assert note == _note("q1.problems", ":warning: Too long.")
 
 
 def _note(block_id: str, text: str) -> dict:
@@ -351,3 +362,10 @@ def test_a_problem_shows_whatever_markup_it_holds():
         *_, told = show_form_problems(blocks, form_id="q1", problems=[problem])
         text = told["elements"][0]["text"]
         assert as_slack_shows(text) == f":warning: {problem}"
+
+
+def test_a_field_of_no_kind_there_is_gets_a_bare_input():
+    for unknown, default in product(("x", "Number", "", None), (None, 1, "a", [])):
+        kind = cast("Never", unknown)
+        assert _plain_input(kind) == {"type": "plain_text_input"}
+        assert _element(field_of(kind, default=default)) == _plain_input(kind)

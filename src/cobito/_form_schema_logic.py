@@ -58,7 +58,7 @@ class Form:
     fields: tuple[FormField, ...] = field(default_factory=tuple)
 
 
-def parse_form(schema: object) -> Form | str:
+def parse_form(schema: object) -> Form | ValueError:
     """
     Read a schema as a form that a Slack message can ask.
 
@@ -67,21 +67,22 @@ def parse_form(schema: object) -> Form | str:
             elicitation's `requestedSchema`.
 
     Returns:
-        Form | str: The form, or why it cannot be asked in a message.
+        Form | ValueError: The form; or why it cannot be asked in a message,
+            as an error returned rather than raised.
     """
     if not isinstance(schema, Mapping) or schema.get("type") != "object":
-        return "the answer it asks for is not an object of fields"
+        return ValueError("the answer it asks for is not an object of fields")
     properties = schema.get("properties")
     if not isinstance(properties, Mapping) or not properties:
-        return "it asks for no fields"
+        return ValueError("it asks for no fields")
     required = schema.get("required") or []
     if not isinstance(required, list):
-        return "its required fields are not a list"
+        return ValueError("its required fields are not a list")
     fields: list[FormField] = []
     for name, spec in properties.items():
         parsed = _parse_field(str(name), spec, required=name in required)
         if isinstance(parsed, str):
-            return f"field {name!r}: {parsed}"
+            return ValueError(f"field {name!r}: {parsed}")
         fields.append(parsed)
     return Form(fields=tuple(fields))
 

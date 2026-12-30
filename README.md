@@ -43,6 +43,8 @@ if not await is_addressed_to_bot(
 ):
     return
 thread_ts = determine_thread_ts_to_reply(payload)
+if thread_ts is None:
+    return
 replies = await get_replies(client, payload, channel_id=channel_id, user_id=user_id)
 ```
 
@@ -132,16 +134,14 @@ texts = [
 ]
 ```
 
-A `rewrite` function changes a reply's words before the speaker and names are put in, with mentions still in Slack's form (`<@U0123>`), for example to mask what the model should not see:
+`masks` puts something else in place of what the model should not see: compiled patterns, each with what stands in for what it finds. They are applied to a reply's words before the speaker and names are put in, with mentions still in Slack's form (`<@U0123>`):
 
 ```python
 import re
 
-def mask_emails(text: str) -> str:
-    return re.sub(r"\S+@\S+", "[EMAIL]", text)
-
+masks = [(re.compile(r"\S+@\S+"), "[EMAIL]")]
 text = build_reply_text(
-    reply, bot_user_id=bot_user_id, display_names=names, rewrite=mask_emails
+    reply, bot_user_id=bot_user_id, display_names=names, masks=masks
 )
 ```
 
@@ -153,6 +153,8 @@ text = build_reply_text(
 from cobito import fetch_files, parse_file_input_modalities, select_files
 
 allowed = parse_file_input_modalities("image,document")  # e.g. from FILE_INPUT_MODALITIES
+if isinstance(allowed, ValueError):
+    raise allowed
 
 selections = select_files(
     replies,
@@ -209,7 +211,7 @@ replies, selections = compact_to_payload_budget(
 )
 ```
 
-The ceiling is `MAX_PAYLOAD_BYTES` (30,000,000), a little under what Amazon Bedrock Converse takes in one request; pass `max_payload_bytes` to change it, and `rewrite` if you pass one to `build_reply_text`. `reply_payload_bytes` and `file_payload_bytes` give the estimates it adds up.
+The ceiling is `MAX_PAYLOAD_BYTES` (30,000,000), a little under what Amazon Bedrock Converse takes in one request; pass `max_payload_bytes` to change it, and `masks` if you pass them to `build_reply_text`. `reply_payload_bytes` and `file_payload_bytes` give the estimates it adds up.
 
 ### Resending a conversation that is too long
 
@@ -247,12 +249,20 @@ The metadata is `history_cut_metadata`; put it on the reply's last message (`sto
 
 ### Answering a request from outside Slack
 
-A request can reach the bot without anyone mentioning it, as a message on a queue: a JSON object with `channel` and `prompt`, and optionally `slack_message` and `thread_ts`. `parse_queued_request` reads it as a `QueuedRequest`, and raises `NotARequestError` (a `ValueError`) for a body that is not one, which no later try reads differently. `post_opening` posts the answer's opening — `slack_message` as Markdown, or the prompt when there is none — at the top of the channel, or into the thread the request names, and returns the thread to stream the reply into. Stream it there as you would a reply to a mention. `add_request` puts the prompt after the thread's replies, as a message from nobody in particular: whoever sends it is no Slack user anything can verify, so a request names none.
+A request can reach the bot without anyone mentioning it, as a message on a queue: a JSON object with `channel` and `prompt`, and optionally `slack_message` and `thread_ts`. `parse_queued_request` reads it as a `QueuedRequest`, and returns a `NotARequestError` (a `ValueError`) for a body that is not one, which no later try reads differently. `post_opening` posts the answer's opening — `slack_message` as Markdown, or the prompt when there is none — at the top of the channel, or into the thread the request names, and returns the thread to stream the reply into. Stream it there as you would a reply to a mention. `add_request` puts the prompt after the thread's replies, as a message from nobody in particular: whoever sends it is no Slack user anything can verify, so a request names none.
 
 ```python
-from cobito import add_request, get_replies, parse_queued_request, post_opening
+from cobito import (
+    NotARequestError,
+    add_request,
+    get_replies,
+    parse_queued_request,
+    post_opening,
+)
 
 request = parse_queued_request(body)
+if isinstance(request, NotARequestError):
+    return
 thread_ts = await post_opening(client, request)
 replies = await get_replies(
     client, {"thread_ts": thread_ts}, channel_id=request.channel, user_id=bot_user_id
@@ -275,24 +285,27 @@ async def answer(request, thread_ts):
     ...  # stream the reply into thread_ts, the request added with add_request
 
 
-sqs = boto3.client("sqs", region_name=queue_region(queue_url))
+region = queue_region(queue_url)
+if isinstance(region, ValueError):
+    raise region
+sqs = boto3.client("sqs", region_name=region)
 # asyncio.run cancels it as the app stops, and waits for it.
 polling = asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
 ```
 
-`queue_region` reads the region from the queue URL, so the client reaches the queue wherever it is, and refuses a URL that is not an SQS queue's. A queued request comes with none of the context a Slack event carries, so read what the answer needs once, before polling: `scopes_from_header` reads the bot's scopes from the `x-oauth-scopes` header of a call such as `auth.test`.
+`queue_region` reads the region from the queue URL, so the client reaches the queue wherever it is, and returns a `ValueError` for a URL that is not an SQS queue's. A queued request comes with none of the context a Slack event carries, so read what the answer needs once, before polling: `scopes_from_header` reads the bot's scopes from the `x-oauth-scopes` header of a call such as `auth.test`.
 
 A receive waits up to 20 seconds, so a request is taken up as soon as it arrives. A message stays hidden while it is answered, renewed for as long as that takes, so the requests in one FIFO message group are answered in the order they were sent. It comes off the queue once the opening is posted and the answer has run, whether or not the answer succeeded, so a failed answer is not tried again; a message whose opening could not be posted is left for the queue to deliver again, as is one being answered when polling is cancelled, and one that is not a request is dropped. Give the queue a dead-letter queue (`maxReceiveCount`) for messages that keep failing. Where the messages arrive some other way, such as an AWS Lambda SQS trigger, `answer_queued_message` does the same for one message and tells whether it is done with.
 
 ### Asking a form
 
-An agent can stop to ask for an answer in a given shape: an MCP server's elicitation asks with a JSON Schema object (`requestedSchema`), and so can an AG-UI interrupt (`responseSchema`). `parse_form` reads such a schema as a `Form`, or returns why a message cannot ask it, such as a field with more than `MAX_FORM_CHOICES` (100) options or of a type with no input. A form that cannot be asked whole is not asked in part, so give the reason back to the agent instead.
+An agent can stop to ask for an answer in a given shape: an MCP server's elicitation asks with a JSON Schema object (`requestedSchema`), and so can an AG-UI interrupt (`responseSchema`). `parse_form` reads such a schema as a `Form`, or returns a `ValueError` saying why a message cannot ask it, such as a field with more than `MAX_FORM_CHOICES` (100) options or of a type with no input. A form that cannot be asked whole is not asked in part, so give the reason back to the agent instead.
 
 ```python
 from cobito import FormButton, build_form_blocks, parse_form
 
 form = parse_form(schema)
-if isinstance(form, str):
+if isinstance(form, ValueError):
     ...  # tell the agent why it cannot be asked
 blocks = build_form_blocks(
     form,
@@ -307,12 +320,19 @@ blocks = build_form_blocks(
 
 Each field becomes one input block, and your buttons go under them. A boolean is a pair of radio buttons, a string with options a select, an array of options a multi-select, a date or date-time string a picker, and any other string or a number a text input. A required field's label says so, and the hint under a field says what it accepts. `form_id` starts every block_id of the form, so one message can hold several. Slack sends an action when some inputs change, so acknowledge `field_action_id` and do nothing else with it.
 
-A button press carries what every input in the message holds, so the person can change any field until they press. `read_form` reads the press's `state` as the answer, typed as the schema says, or as the problems to fix: a required field left empty, a number that is not one, or a count, length or value outside the schema's range. Slack's picker shows a date-time in the viewer's own time zone, so pass the presser's (`users.info`'s `tz`) as `time_zone`, and the answer is written in it with its offset, as the person picked it; without one, it is written in UTC. Show the problems with `show_form_problems` and wait for the next press. Once the answer is sent, `replace_form_blocks` puts a receipt in the form's place, which `describe_answer` can write. Titles, labels and what people typed show as they are, in the receipt and in the problems: `describe_answer` and `show_form_problems` escape them, so escape only what you add to the receipt yourself.
+A button press carries what every input in the message holds, so the person can change any field until they press. `read_form` reads the press's `state` as the answer, typed as the schema says, or as the problems to fix: a required field left empty, a number that is not one, or a count, length or value outside the schema's range. Slack's picker shows a date-time in the viewer's own time zone, so pass the presser's as `time_zone` (`find_time_zone` finds it by `users.info`'s `tz`), and the answer is written in it with its offset, as the person picked it; without one, it is written in UTC. Show the problems with `show_form_problems` and wait for the next press. Once the answer is sent, `replace_form_blocks` puts a receipt in the form's place, which `describe_answer` can write. Titles, labels and what people typed show as they are, in the receipt and in the problems: `describe_answer` and `show_form_problems` escape them, so escape only what you add to the receipt yourself.
 
 ```python
-from cobito import describe_answer, read_form, replace_form_blocks, show_form_problems
+from cobito import (
+    describe_answer,
+    find_time_zone,
+    read_form,
+    replace_form_blocks,
+    show_form_problems,
+)
 
-answer = read_form(form, form_id="q1", state=body["state"], time_zone=user["tz"])
+zone = find_time_zone(user["tz"])
+answer = read_form(form, form_id="q1", state=body["state"], time_zone=zone)
 if isinstance(answer, list):
     blocks = show_form_problems(message["blocks"], form_id="q1", problems=answer)
 else:
@@ -322,7 +342,7 @@ else:
 
 ### Keeping a paused run
 
-An app that keeps no state of its own can keep what a paused run needs to go on in the metadata of the message that asks its question. Slack keeps at most `METADATA_MAX_BYTES` (4,000) there, and posts a message whose metadata is over it without any; `metadata_bytes` measures metadata the way Slack counts it. What does not fit can go to an Amazon S3 bucket with `S3PausedRuns`, through an S3 client you make, and the metadata names the key it gives. Nothing in cobito deletes a run: give the bucket a lifecycle rule on `PAUSED_RUN_KEY_PREFIX` (`paused-runs/`), which also clears the runs nobody answers.
+An app that keeps no state of its own can keep what a paused run needs to go on in the metadata of the message that asks its question. Slack keeps at most `METADATA_MAX_BYTES` (4,000) there, and posts a message whose metadata is over it without any; `metadata_bytes` measures metadata the way Slack counts it. What does not fit can go to an Amazon S3 bucket with `S3PausedRuns`, through an S3 client you make, and the metadata names the key it gives. `store` raises a `ValueError` for a run that is no JSON value, and `load` for an object that holds none. Nothing in cobito deletes a run: give the bucket a lifecycle rule on `PAUSED_RUN_KEY_PREFIX` (`paused-runs/`), which also clears the runs nobody answers.
 
 ```python
 from cobito import METADATA_MAX_BYTES, S3PausedRuns, metadata_bytes
@@ -344,7 +364,7 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `is_post_mentioned(bot_user_id, post)` | Tell whether a post mentions the bot |
 | `is_post_in_dm(payload)` | Tell whether a post was made in a direct message with the bot |
 | `ParentMentions` | Remember which threads' parent posts make them the bot's |
-| `determine_thread_ts_to_reply(payload)` | Say which thread to reply in |
+| `determine_thread_ts_to_reply(payload)` | Say which thread to reply in, or None when the post names neither its thread nor its own timestamp |
 | `get_replies(client, payload, channel_id=, user_id=)` | Read the conversation a post belongs to |
 | `build_reply_from_post(payload, user_id)` | Take a post outside a thread as the reply that opens a conversation |
 | `streamed_reply(client, channel=, thread_ts=, recipient_team_id=, recipient_user_id=, buffer_size=, note_for=)` | Stream a reply into a thread, and have it end whole or with a note |
@@ -354,8 +374,8 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `ToolUse`, `Thinking`, `tool_chunks(completed=, started=, error=)` | The chunks that show a tool call, or the model thinking, starting and finishing |
 | `PLAN_TITLE` | The heading over the tasks |
 | `waiting_reaction(client, channel_id=, message_ts=)`, `WAITING_REACTION` | Have the post being worked on marked with a reaction |
-| `build_reply_text(reply, bot_user_id=, display_names=, rewrite=)` | Read a reply as the text the model is given |
-| `collect_user_ids(replies, bot_user_id=, rewrite=)` | Find the people and apps a thread mentions |
+| `build_reply_text(reply, bot_user_id=, display_names=, masks=)`, `Masks` | Read a reply as the text the model is given |
+| `collect_user_ids(replies, bot_user_id=, masks=)` | Find the people and apps a thread mentions |
 | `DisplayNames`, `DisplayNames.fetch(client, user_ids)` | Look up what they are called, remembering what was found |
 | `pick_display_name(user)` | Pick a name from a `users.info` user |
 | `is_bot_reply(reply, bot_user_id)` | Tell whether a reply is what the bot itself said, which an opening post is not |
@@ -365,8 +385,8 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `s3_file_cache(s3, bucket=, team_id=)`, `S3FileCache`, `S3Client`, `GetObjectResponse`, `FILE_KEY_PREFIX` | Copies kept in an S3 bucket |
 | `parse_file_input_modalities(value)` | Read a comma-separated list of modalities |
 | `FileToFetch`, `Modality`, `CONVERSE_FORMATS`, `MAX_SLOTS_BY_MODALITY`, `MAX_BYTES_BY_MODALITY` | The selection and its limits |
-| `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, rewrite=, max_payload_bytes=, max_slots_by_modality=)` | Cut a thread down to one request |
-| `reply_payload_bytes(reply, bot_user_id=, display_names=, rewrite=)`, `file_payload_bytes(size, overhead_bytes=)`, `MAX_PAYLOAD_BYTES` | The estimates it adds up, and its default ceiling |
+| `compact_to_payload_budget(replies, selections, bot_user_id=, display_names=, file_overhead_bytes=, masks=, max_payload_bytes=, max_slots_by_modality=)` | Cut a thread down to one request |
+| `reply_payload_bytes(reply, bot_user_id=, display_names=, masks=)`, `file_payload_bytes(size, overhead_bytes=)`, `MAX_PAYLOAD_BYTES` | The estimates it adds up, and its default ceiling |
 | `REPLY_FAILURE_TEXT`, `TIMEOUT_TEXT`, `SHUTDOWN_TEXT` | The fixed notes for a reply that does not finish |
 | `send_with_resend(replies, send, bot_user_id=, event_type=, resendable=, counts=, log_suffix=)` | Send a conversation, and again smaller each time it fails before replying |
 | `Arrival` | Notes whether a reply's events have started arriving |
@@ -382,6 +402,7 @@ if metadata_bytes(metadata) > METADATA_MAX_BYTES:
 | `parse_form(schema)`, `Form`, `FormField`, `FormChoice`, `MAX_FORM_CHOICES` | Read a JSON Schema object as a form a message can ask |
 | `build_form_blocks(form, form_id=, field_action_id=, buttons=)`, `FormButton` | Build the blocks that ask a form |
 | `read_form(form, form_id=, state=, time_zone=)`, `FormValue` | Read a button press as the form's answer, or as the problems to fix |
+| `find_time_zone(name)` | Find a time zone by its name, or UTC when there is none |
 | `show_form_problems(blocks, form_id=, problems=)` | Show the problems under the form's buttons |
 | `describe_answer(form, answer)`, `replace_form_blocks(blocks, form_id=, receipt=)` | Put a receipt of the answer in the form's place |
 | `may_have_gone_through(error)` | Tell whether a failed call to Slack may have done what it was to do all the same, so that it is sent again only where repeating it does no harm |

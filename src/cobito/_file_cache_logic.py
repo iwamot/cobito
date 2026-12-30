@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from cobito._fields_logic import fields_in
 from cobito._files_logic import CONVERSE_FORMATS, FileToFetch
 
 # The one prefix an `S3FileCache` keeps files under, for its permissions to
@@ -38,9 +39,12 @@ def file_content_type(selection: FileToFetch) -> str:
         selection (FileToFetch): The file.
 
     Returns:
-        str: The file's MIME type.
+        str: The file's MIME type; the one of plain bytes for a format that is
+            not in `CONVERSE_FORMATS`.
     """
-    _, mime_types = CONVERSE_FORMATS[selection.format]
+    _, mime_types = CONVERSE_FORMATS.get(
+        selection.format, (None, ("application/octet-stream",))
+    )
     return mime_types[0]
 
 
@@ -61,7 +65,7 @@ def s3_error_code(error: BaseException) -> object:
     response = getattr(error, "response", None)
     if not isinstance(response, dict):
         return None
-    return response.get("Error", {}).get("Code")
+    return fields_in(response, "Error").get("Code")
 
 
 def is_not_kept(error: BaseException) -> bool:

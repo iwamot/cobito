@@ -25,8 +25,14 @@ from cobito._queue_logic import (
     ReceiveMessageResponse,
     messages_to_receive,
     receive_backoff_seconds,
+    received_messages,
 )
-from cobito._requests_logic import NotARequestError, QueuedRequest, parse_queued_request
+from cobito._requests_logic import (
+    NotARequestError,
+    QueuedRequest,
+    is_done_with,
+    parse_queued_request,
+)
 from cobito._requests_service import post_opening
 
 logger = logging.getLogger(__name__)
@@ -77,27 +83,27 @@ async def answer_queued_message(
         bool: True when the message is done with and comes off the queue;
             False when it is to be delivered again.
     """
-    try:
-        request = parse_queued_request(body)
-    except NotARequestError:
-        logger.exception("Dropping a queued message that is not a request")
-        return True
-    return await _open_and_answer(client, request, answer)
+    request = parse_queued_request(body)
+    if isinstance(request, NotARequestError):
+        logger.error("Dropping a queued message that is not a request: %s", request)
+        return is_done_with(request)
+    return is_done_with(await _open_and_answer(client, request, answer))
 
 
 async def _open_and_answer(
     client: AsyncWebClient, request: QueuedRequest, answer: Answer
-) -> bool:
-    """Answer a request under its opening post, and tell whether that was made."""
+) -> str | Exception:
+    """Answer a request under its opening post, and give that post's thread or
+    what posting it failed with."""
     try:
         thread_ts = await post_opening(client, request)
-    except Exception:
+    except Exception as error:
         logger.exception(
             "Could not open the answer to a queued request; it will be delivered again"
         )
-        return False
+        return error
     await _answer_once(request, thread_ts, answer)
-    return True
+    return thread_ts
 
 
 async def _answer_once(request: QueuedRequest, thread_ts: str, answer: Answer) -> None:
@@ -139,32 +145,26 @@ async def poll_queue(
         client (AsyncWebClient): The Slack Web API client.
         answer (Answer): Streams the reply into the thread
             (see `answer_queued_message`).
-        max_in_flight (int): The most messages answered at once.
+        max_in_flight (int): The most messages answered at once; below one
+            counts as one.
     """
-    in_flight: list[asyncio.Task[None]] = []
+    in_flight: set[asyncio.Task[None]] = set()
     async with asyncio.TaskGroup() as answers:
         while True:
-            in_flight = await _with_room(in_flight, max_in_flight)
-            messages = await _receive_until_answered(
-                sqs, queue_url, messages_to_receive(len(in_flight), max_in_flight)
-            )
-            in_flight += [
-                answers.create_task(
+            count = await _wait_for_room(in_flight, max_in_flight)
+            for message in await _receive_until_answered(sqs, queue_url, count):
+                answering = answers.create_task(
                     _answer_and_settle(sqs, queue_url, client, answer, message)
                 )
-                for message in messages
-            ]
+                in_flight.add(answering)
+                answering.add_done_callback(in_flight.discard)
 
 
-async def _with_room(
-    tasks: list[asyncio.Task[None]], limit: int
-) -> list[asyncio.Task[None]]:
-    """Wait until fewer than so many tasks run, and give those that do."""
-    running = [task for task in tasks if not task.done()]
-    while messages_to_receive(len(running), limit) == 0:
-        await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
-        running = [task for task in running if not task.done()]
-    return running
+async def _wait_for_room(in_flight: set[asyncio.Task[None]], limit: int) -> int:
+    """Wait until another message can be answered, and say how many can."""
+    while (count := messages_to_receive(len(in_flight), limit)) == 0:
+        await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+    return count
 
 
 async def _receive_until_answered(
@@ -197,7 +197,7 @@ async def _receive(
         WaitTimeSeconds=WAIT_SECONDS,
         VisibilityTimeout=VISIBILITY_SECONDS,
     )
-    return response.get("Messages", [])
+    return received_messages(response)
 
 
 async def _answer_and_settle(

@@ -10,10 +10,14 @@ runs nobody answers too.
 
 from __future__ import annotations
 
-import json
 from uuid import uuid4
 
-from cobito._paused_runs_logic import paused_run_key
+from cobito._paused_runs_logic import (
+    NotAPausedRunError,
+    paused_run_content,
+    paused_run_key,
+    read_paused_run,
+)
 from cobito._s3_service import S3Client, read_object, write_object
 
 
@@ -40,13 +44,19 @@ class S3PausedRuns:
 
         Returns:
             str: The key it is kept under.
+
+        Raises:
+            ValueError: If the run is no JSON value.
         """
+        content = paused_run_content(run)
+        if isinstance(content, NotAPausedRunError):
+            raise content
         key = paused_run_key(str(uuid4()))
         await write_object(
             self._s3,
             bucket=self._bucket,
             key=key,
-            content=json.dumps(run).encode("utf-8"),
+            content=content,
             content_type="application/json",
         )
         return key
@@ -60,5 +70,11 @@ class S3PausedRuns:
 
         Returns:
             object: The run, as it was kept.
+
+        Raises:
+            ValueError: If what is kept there cannot be read as a run.
         """
-        return json.loads(await read_object(self._s3, bucket=self._bucket, key=key))
+        run = read_paused_run(await read_object(self._s3, bucket=self._bucket, key=key))
+        if isinstance(run, NotAPausedRunError):
+            raise run
+        return run

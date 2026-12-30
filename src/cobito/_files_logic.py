@@ -15,6 +15,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from cobito._events_logic import is_own_post, is_post_from_bot
+from cobito._fields_logic import files_of, text_in
 
 Modality = Literal["image", "document", "video"]
 # Converse format -> (content-block modality, Slack `mimetype` values that
@@ -83,7 +84,7 @@ MAX_BYTES_BY_MODALITY: dict[Modality, int] = {
 _FILE_HOST = "files.slack.com"
 
 
-def parse_file_input_modalities(value: str) -> tuple[Modality, ...]:
+def parse_file_input_modalities(value: str) -> tuple[Modality, ...] | ValueError:
     """
     Parse the FILE_INPUT_MODALITIES environment variable (CSV of modalities).
 
@@ -94,11 +95,10 @@ def parse_file_input_modalities(value: str) -> tuple[Modality, ...]:
         value (str): The raw CSV value, e.g. ``"image,document"``.
 
     Returns:
-        tuple[Modality, ...]: The allowed modalities, in input order.
-
-    Raises:
-        ValueError: If the value names anything other than a Converse
-            content-block modality (image, document, video).
+        tuple[Modality, ...] | ValueError: The allowed modalities, in input
+            order; or the error, returned rather than raised, when the value
+            names anything other than a Converse content-block modality
+            (image, document, video).
     """
     modalities: list[Modality] = []
     for token in value.split(","):
@@ -108,7 +108,7 @@ def parse_file_input_modalities(value: str) -> tuple[Modality, ...]:
         modality = _MODALITY_BY_NAME.get(name)
         if modality is None:
             supported = ", ".join(_MODALITY_BY_NAME)
-            raise ValueError(
+            return ValueError(
                 f"FILE_INPUT_MODALITIES contains an unsupported modality "
                 f"{name!r} (supported: {supported})"
             )
@@ -194,7 +194,7 @@ def _files_from_people(replies: list[dict], bot_user_id: str | None) -> list[dic
         file
         for reply in reversed(replies)
         if not is_post_from_bot(reply) and not is_own_post(bot_user_id, reply)
-        for file in reply.get("files") or []
+        for file in files_of(reply)
     ]
 
 
@@ -204,9 +204,10 @@ def _select_file(
     allowed_modalities: Collection[Modality],
     max_bytes_by_modality: Mapping[Modality, int],
 ) -> FileToFetch | None:
+    file_id = text_in(file, "id")
     # A deleted file is listed without a URL, among other things.
-    url = file.get("url_private")
-    if url is None or not _is_kept_by_slack(file, url):
+    url = text_in(file, "url_private")
+    if file_id is None or url is None or not _is_kept_by_slack(file, url):
         return None
     resolved = _resolve_format(file.get("mimetype"), allowed_modalities)
     if resolved is None:
@@ -215,14 +216,15 @@ def _select_file(
     max_bytes = max_bytes_by_modality.get(modality, 0)
     # An entry that names no size is skipped here instead of downloaded to
     # find out.
-    if not 0 < file.get("size", 0) <= max_bytes:
+    size = file.get("size")
+    if not isinstance(size, int) or not 0 < size <= max_bytes:
         return None
     return FileToFetch(
-        file_id=file["id"],
+        file_id=file_id,
         url=url,
         modality=modality,
         format=file_format,
-        name=file.get("name"),
+        name=text_in(file, "name"),
         # Only a file Slack marks as not editable is taken as fixed.
         editable=file.get("editable") is not False,
     )
@@ -238,7 +240,10 @@ def _is_kept_by_slack(file: Mapping, url: str) -> bool:
     """
     if file.get("is_external") is True or file.get("mode") == "external":
         return False
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
     return parts.scheme == "https" and parts.hostname == _FILE_HOST
 
 

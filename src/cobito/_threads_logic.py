@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import TypeGuard
 
 from cobito._events_logic import is_own_post, is_post_mentioned
+from cobito._fields_logic import text_in
 
 # The page asked of conversations.replies. 1000 is the cap it accepts, and a
 # page is taken from the thread's newest end, so this is also the most
@@ -47,7 +49,7 @@ def build_reply_from_post(payload: dict, user_id: str) -> dict:
         dict: The post in the shape of a reply from the thread.
     """
     return {
-        "text": payload["text"],
+        "text": payload.get("text"),
         "blocks": payload.get("blocks"),
         "attachments": payload.get("attachments"),
         "user": user_id,
@@ -70,6 +72,20 @@ def with_files(reply: dict, files: list[dict]) -> dict:
     return {**reply, "files": files}
 
 
+def file_as_told(file: dict, told: object) -> dict:
+    """
+    Take a file by what Slack told of it when asked.
+
+    Args:
+        file (dict): The file, as it came.
+        told (object): What Slack told of it; None when it could not be asked.
+
+    Returns:
+        dict: The file as told, or as it came when nothing was.
+    """
+    return told if isinstance(told, dict) else file
+
+
 def with_newest[K, V](
     kept: Mapping[K, V], key: K, value: V, *, size: int
 ) -> dict[K, V]:
@@ -90,7 +106,7 @@ def with_newest[K, V](
     return dict(list(more.items())[-size:])
 
 
-def awaits_file_info(file: dict) -> bool:
+def awaits_file_info(file: object) -> TypeGuard[dict]:
     """
     Tell whether a file is known by its ID alone until it is looked up.
 
@@ -99,9 +115,14 @@ def awaits_file_info(file: dict) -> bool:
     `files.info` for the rest. A thread read from Slack has it all.
 
     Args:
-        file (dict): An entry of a post's `files`.
+        file (object): An entry of a post's `files`.
 
     Returns:
-        bool: True if `files.info` is to be asked about it.
+        bool: True if `files.info` is to be asked about it. One without an ID
+            cannot be asked about.
     """
-    return file.get("file_access") == "check_file_info"
+    return (
+        isinstance(file, dict)
+        and file.get("file_access") == "check_file_info"
+        and text_in(file, "id") is not None
+    )

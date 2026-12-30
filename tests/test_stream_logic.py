@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 from itertools import product
+from typing import Never, cast
 
 import aiohttp
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from test_errors_logic import _error
 
+from cobito._fields_logic import NoTimestampError
 from cobito._markdown_logic import SOFT_MESSAGE_LENGTH, note_after_reply
 from cobito._stream_logic import (
     MAX_CLOSES,
@@ -28,18 +30,21 @@ from cobito._stream_logic import (
     _after_close,
     _after_failed_close,
     _after_start,
+    _after_unknown,
     _closed_with,
     _doubt_after,
     _failed,
     _is_due,
     _joined,
     _markdown,
+    _markdown_in,
     _moved_on,
     _not_in_doubt,
     _only_to_be_closed,
     _start,
     _step_past_break,
     _step_to_finish,
+    _step_to_nowhere,
     _step_to_tell,
     _step_to_write,
     _text_of,
@@ -258,6 +263,7 @@ def test_what_came_of_a_call_is_read_from_its_error():
     for reason, outcome in expected.items():
         assert read_outcome(_error({"ok": False, "error": reason})) is outcome
     for error in (
+        NoTimestampError(),
         aiohttp.ServerDisconnectedError(),
         TimeoutError(),
         SlackApiError("A gateway's page", _error({}).response),
@@ -542,6 +548,11 @@ def test_the_newest_message_streaming_that_no_stream_holds_is_found():
                 {"ts": f"{n}.0", **({"streaming_state": state} if state else {})}
                 for n, state in enumerate(states)
             ]
+            # One that does not say its time cannot be told apart.
+            odd: list[dict] = [
+                {"streaming_state": "in_progress"},
+                {"streaming_state": "in_progress", "ts": 9.0},
+            ]
             for held_by in product((False, True), repeat=count):
                 held = [
                     StreamState(message=Message(f"{n}.0"))
@@ -554,6 +565,60 @@ def test_the_newest_message_streaming_that_no_stream_holds_is_found():
                     if states[n] == "in_progress" and not held_by[n]
                 ]
 
-                assert unheld_streaming_message(messages, held) == (
-                    f"{max(candidates)}.0" if candidates else None
-                ), (states, held)
+                for given in (messages, [*messages, *odd]):
+                    assert unheld_streaming_message(given, held) == (
+                        f"{max(candidates)}.0" if candidates else None
+                    ), (states, held)
+
+
+# What is no Markdown to read, however like it.
+ODD_CHUNKS: list[dict] = [
+    {},
+    {"type": "markdown_text"},
+    {"text": "a"},
+    *({"type": "markdown_text", "text": odd} for odd in (None, 1, ["a"], {"a": 1})),
+    *({"type": odd, "text": "a"} for odd in (None, 1, ["markdown_text"], {}, "x")),
+]
+
+
+def test_a_chunk_is_markdown_only_when_it_says_so_and_holds_text():
+    for text in ("", "a", "二行\n目"):
+        assert _markdown_in({"type": "markdown_text", "text": text}) == text
+    for odd in [TASK, *ODD_CHUNKS]:
+        assert _markdown_in(odd) is None
+
+
+def test_an_odd_chunk_goes_to_slack_as_it_came():
+    for state, odd in product(STATES, ODD_CHUNKS):
+        more = with_more(state, markdown_text="a", chunks=[odd])
+        assert more.held[-1] == odd
+        assert text_of(more.held[:-1]) == text_of(state.held) + "a"
+    for odd, message in product(ODD_CHUNKS, (None, Message("1.0"))):
+        held = (*_markdown("a"), odd, *_markdown("b"))
+        # It is sent right away, however little there is.
+        for goal in (Writing(), Finishing(None), Telling("n")):
+            step = next_step(StreamState(goal=goal, held=held, message=message), 1000)
+            if message is None and isinstance(goal, Telling):
+                # Nothing was shown yet, so the note is all that is.
+                assert step == Post("n")
+                continue
+            assert isinstance(step, (Start, Add, Close))
+            rest = () if isinstance(step, Add) else step.rest
+            assert (*step.chunks, *rest).count(odd) == 1
+
+
+def test_what_is_none_of_the_kinds_there_are_ends_the_reply_as_failed():
+    for state, unknown in product(STATES, (None, "x", 1, {})):
+        odd = cast("Never", unknown)
+        assert _step_to_nowhere(odd) is None
+        for then in (
+            _after_unknown(state, odd),
+            after(state, odd, Outcome.TAKEN),
+            _after_add(state, Add(OPEN, HELLO), odd),
+        ):
+            assert then.failed
+            assert then.held == ()
+            assert next_step(then, BUFFER) is None
+        full = state.message is not None and state.message.is_full
+        if not (state.failed or full):
+            assert next_step(replace(state, goal=odd), BUFFER) is None

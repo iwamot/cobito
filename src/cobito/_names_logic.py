@@ -55,14 +55,14 @@ def is_worth_looking_up(known: KnownNames, user_id: str) -> bool:
     )
 
 
-def with_user(known: KnownNames, user_id: str, user: dict) -> KnownNames:
+def with_user(known: KnownNames, user_id: str, user: object) -> KnownNames:
     """
     Remember what a lookup found.
 
     Args:
         known (KnownNames): What was looked up so far.
         user_id (str): The Slack ID looked up.
-        user (dict): The user `users.info` gave.
+        user (object): The user `users.info` gave.
 
     Returns:
         KnownNames: That with the user's name, or with the ID as one that has

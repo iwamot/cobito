@@ -3,6 +3,7 @@ from __future__ import annotations
 from itertools import product
 
 from cobito._events_logic import (
+    addressed_or_thread_to_ask,
     determine_thread_ts_to_reply,
     is_addressed_directly,
     is_own_post,
@@ -57,6 +58,8 @@ def test_no_post_is_nobodys_and_mentions_nobody():
     for bot_user_id in (BOT, None):
         assert not is_own_post(bot_user_id, None)
         assert not is_post_mentioned(bot_user_id, None)
+        for text in (None, 1, [f"<@{bot_user_id}>"]):
+            assert not is_post_mentioned(bot_user_id, {"text": text})
         assert not is_post_mentioned(bot_user_id, {})
 
 
@@ -70,16 +73,25 @@ def test_only_a_delivery_numbered_above_zero_is_a_retry():
 
 def test_a_reply_goes_in_the_posts_thread_or_starts_one_under_it():
     for place, thread_ts, ts in product(
-        PLACES.values(), (None, "1.1", "2.2"), ("2.2", "3.3")
+        PLACES.values(), (None, "1.1", "2.2", 1.1, ["1.1"]), ("2.2", "3.3")
     ):
         post = {**place, "ts": ts}
         assert determine_thread_ts_to_reply(post) == ts
         in_thread = {**post, "thread_ts": thread_ts}
-        assert determine_thread_ts_to_reply(in_thread) == (thread_ts or ts)
+        assert determine_thread_ts_to_reply(in_thread) == (
+            thread_ts if isinstance(thread_ts, str) else ts
+        )
+
+
+def test_there_is_nowhere_to_reply_to_a_post_that_says_no_time():
+    for ts, thread_ts in product((None, 1.1, ["1.1"]), (None, 2.2)):
+        assert determine_thread_ts_to_reply({"ts": ts, "thread_ts": thread_ts}) is None
+        assert determine_thread_ts_to_reply({"ts": ts, "thread_ts": "1.0"}) == "1.0"
+    assert determine_thread_ts_to_reply({}) is None
 
 
 def test_a_post_is_in_the_thread_slack_names():
-    for thread_ts, thread in (("1.0", "1.0"), (None, None)):
+    for thread_ts, thread in (("1.0", "1.0"), (None, None), (1.0, None), ({}, None)):
         assert thread_of({"ts": "2.0", "thread_ts": thread_ts}) == thread
     assert thread_of({"ts": "2.0"}) is None
 
@@ -91,3 +103,16 @@ def test_a_mention_or_a_dm_turns_to_the_bot_directly():
         assert is_addressed_directly("UBOT", payload) == direct, payload
         # Nobody is mentioned when the bot's ID is unknown.
         assert is_addressed_directly(None, payload) == (channel_type == "im")
+
+
+def test_a_post_that_does_not_address_the_bot_is_judged_by_its_thread_if_any():
+    for place, text, thread_ts in product(PLACES, TEXTS, (None, "1.1", 1.1)):
+        payload = {**PLACES[place], "text": text, "ts": "2.2", "thread_ts": thread_ts}
+        told = addressed_or_thread_to_ask(BOT, payload)
+        if place == "a DM" or TEXTS[text]:
+            assert told is True, payload
+        elif thread_ts == "1.1":
+            assert told == "1.1", payload
+        else:
+            assert told is False, payload
+    assert addressed_or_thread_to_ask(None, {}) is False

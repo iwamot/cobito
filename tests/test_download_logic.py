@@ -4,12 +4,14 @@ import base64
 from itertools import product
 
 from cobito._download_logic import (
+    download_headers,
     download_refusal,
     expected_content_types,
+    files_as_base64,
+    first_failure,
     is_broken,
     is_retryable_status,
     retry_delay_seconds,
-    shape_files,
     unreachable_message,
 )
 from cobito._files_logic import CONVERSE_FORMATS, FileToFetch
@@ -23,6 +25,8 @@ def test_a_download_may_come_as_its_formats_types_or_as_slack_serves_some():
 
         assert expected[: len(mime_types)] == list(mime_types)
         assert expected[len(mime_types) :] == served.get(name, [])
+    for name in ("", "PNG", "xyz"):
+        assert expected_content_types(name) == []
 
 
 def test_only_slowing_down_and_server_failures_are_worth_another_attempt():
@@ -66,9 +70,21 @@ def test_a_download_answered_with_anything_else_is_refused_for_good_saying_why()
             assert "permission" not in refusal.message
 
 
+def test_a_download_of_no_type_is_refused_for_good():
+    for name in CONVERSE_FORMATS:
+        refusal = download_refusal(_URL, 200, None, expected_content_types(name))
+        assert refusal is not None
+        assert not refusal.passing
+
+
+def test_a_download_carries_the_token_as_a_bearer():
+    for token in ("xoxb-1", "xoxb-2-ab"):
+        assert download_headers(token) == {"Authorization": f"Bearer {token}"}
+
+
 def test_a_failed_download_is_refused_by_its_status_whatever_it_carries():
     for status, content_type in product(
-        range(100, 600), ["", "text/html", "image/png"]
+        range(100, 600), [None, "", "text/html", "image/png"]
     ):
         if status == 200:
             continue
@@ -115,16 +131,23 @@ def test_only_a_pdf_is_looked_into_and_starts_as_one():
             assert broken == (file_format == "pdf" and not opens)
 
 
-def test_each_file_is_shaped_from_its_content_and_one_without_is_left_out():
+def test_each_file_is_written_from_its_content_and_one_without_is_left_out():
     contents = (b"", b"one", b"\x00\xff", None)
     for count in range(4):
         files = [_to_fetch(f"F{n}", "png") for n in range(count)]
         for given in product(contents, repeat=count):
-            shaped = shape_files(
-                files, given, lambda file, data: (file.file_id, base64.b64decode(data))
-            )
-            assert shaped == {
-                file.file_id: (file.file_id, content)
+            written = files_as_base64(zip(files, given, strict=True))
+            assert [(file, base64.b64decode(data)) for file, data in written] == [
+                (file, content)
                 for file, content in zip(files, given, strict=True)
                 if content is not None
-            }
+            ]
+
+
+def test_the_first_failure_is_picked_however_deep_it_is_wrapped():
+    first, other = TimeoutError(), RuntimeError("x")
+    for depth, others in product(range(4), ([], [other], [other, other])):
+        failures = ExceptionGroup("unhandled errors", [first, *others])
+        for _ in range(depth):
+            failures = ExceptionGroup("unhandled errors", [failures, other])
+        assert first_failure(failures) is first

@@ -11,7 +11,7 @@ import itertools
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 
-from cobito._resend_logic import starts_reply, try_after_failure
+from cobito._resend_logic import try_after_failure
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +24,12 @@ class Arrival:
     effect.
     """
 
-    def __init__(self, counts: Callable[[object], bool] | None = None) -> None:
+    def __init__(self, counts: Callable[[object], bool] = lambda _: True) -> None:
         """
         Start with nothing arrived.
 
         Args:
-            counts (Callable[[object], bool] | None): Whether an event counts
+            counts (Callable[[object], bool]): Whether an event counts
                 as the reply having started. Every event does when omitted;
                 an app whose stream reports its own failure as an event
                 passes one that leaves that event out.
@@ -51,7 +51,7 @@ class Arrival:
             T: The same events.
         """
         async for event in events:
-            if starts_reply(event, self._counts):
+            if self._counts(event):
                 self.arrived = True
             yield event
 
@@ -62,8 +62,8 @@ async def send_with_resend(
     *,
     bot_user_id: str | None,
     event_type: str,
-    resendable: Callable[[Exception], bool] | None = None,
-    counts: Callable[[object], bool] | None = None,
+    resendable: Callable[[Exception], bool] = lambda _: True,
+    counts: Callable[[object], bool] = lambda _: True,
     log_suffix: str = "",
 ) -> None:
     """
@@ -87,10 +87,10 @@ async def send_with_resend(
             events through. It raises when the reply fails.
         bot_user_id (str | None): The bot's own user ID.
         event_type (str): The app's metadata event type for cuts.
-        resendable (Callable[[Exception], bool] | None): Whether a failure is
+        resendable (Callable[[Exception], bool]): Whether a failure is
             worth another try; every one is when omitted. A failure no
             shorter conversation can avoid — a timeout, say — is not.
-        counts (Callable[[object], bool] | None): Which events count as the
+        counts (Callable[[object], bool]): Which events count as the
             reply having started (see `Arrival`).
         log_suffix (str): Appended to the warning logged for each resend, so
             that it carries what the app's other log lines carry (a session
@@ -109,11 +109,10 @@ async def send_with_resend(
             return
         except Exception as error:
             following = try_after_failure(
-                error,
                 replies,
                 failed=failed,
                 arrived=arrival.arrived,
-                resendable=resendable,
+                resendable=resendable(error),
                 bot_user_id=bot_user_id,
                 event_type=event_type,
             )

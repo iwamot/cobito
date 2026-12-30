@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import re
 from base64 import b64encode
-from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
 from itertools import product
@@ -22,7 +22,7 @@ from cobito._payload_logic import (
     file_payload_bytes,
     reply_payload_bytes,
 )
-from cobito._replies_logic import start_on_a_person
+from cobito._replies_logic import Masks, start_on_a_person
 
 OVERHEAD = 320
 
@@ -63,13 +63,13 @@ def test_a_file_costs_its_base64_and_the_overhead():
 def _cost(
     reply: dict,
     display_names: dict[str, str] | None = None,
-    rewrite: Callable[[str], str] | None = None,
+    masks: Masks = (),
 ) -> int:
     return reply_payload_bytes(
         reply,
         bot_user_id="UBOT",
         display_names=display_names or {},
-        rewrite=rewrite,
+        masks=masks,
     )
 
 
@@ -93,14 +93,15 @@ def test_a_reply_costs_what_is_sent_of_it_as_json_and_an_overhead():
             _cost(_reply("U0AAA", text), display_names={"U0AAA": "岩"})
             == cost + len("@: ") + 6
         )
-        # And what a rewrite makes of it is what counts.
-        assert _cost(_reply("UBOT", "secret"), rewrite=lambda _, t=text: t) == cost
+        # And what stands in for a masked word is what counts.
+        masks = [(re.compile("secret"), text)]
+        assert _cost(_reply("UBOT", "secret"), masks=masks) == cost
 
 
 # --- compaction --------------------------------------------------------------
 
 
-def test_a_rewrite_is_applied_before_what_fits_is_told():
+def test_masks_are_applied_before_what_fits_is_told():
     long, short = "a" * 100, "b"
     for texts in product((long, short), repeat=3):
         replies = [_reply("U0AAA", text) for text in texts]
@@ -113,12 +114,12 @@ def test_a_rewrite_is_applied_before_what_fits_is_told():
                     bot_user_id="UBOT",
                     display_names={},
                     file_overhead_bytes=OVERHEAD,
-                    rewrite=rewrite,
+                    masks=masks,
                     max_payload_bytes=budget,
                 )[0]
-                for given, rewrite in (
-                    (replies, lambda text: text.replace(long, short)),
-                    (rewritten, None),
+                for given, masks in (
+                    (replies, [(re.compile(long), short)]),
+                    (rewritten, []),
                 )
             ]
             assert len(kept[0]) == len(kept[1]), (texts, budget)
@@ -156,6 +157,19 @@ def test_without_slots_given_five_documents_stay():
     ) == (replies, files[:5])
 
 
+def test_a_conversation_of_no_replies_stays_one_whatever_the_ceiling():
+    for budget in (-1, 0, 10**9):
+        kept, _ = compact_to_payload_budget(
+            [],
+            [_selection("A")],
+            bot_user_id="UBOT",
+            display_names={},
+            file_overhead_bytes=OVERHEAD,
+            max_payload_bytes=budget,
+        )
+        assert kept == []
+
+
 # --- the parts of the cut, each on its own ----------------------------------------
 
 MODALITY: dict[str, Modality] = {"A": "image", "B": "image", "C": "video"}
@@ -179,6 +193,7 @@ def _listing(names: str) -> dict:
 def test_a_replys_files_are_read_in_order_with_the_sizes_slack_names():
     # A deleted file, and one an event tells by its ID alone, name no size.
     unsized = [{"id": "D", "mode": "tombstone"}, {"id": "E", "mode": "file_access"}]
+    odd: list[object] = ["A", None, {}, {"id": 1, "size": 1}, {"size": 1}]
     for names in ("", "A", "BA", "ABC"):
         reply = _listing(names)
         sizes = {name: SIZES[name] for name in names}
@@ -187,7 +202,12 @@ def test_a_replys_files_are_read_in_order_with_the_sizes_slack_names():
         more = {"files": [*reply["files"], *unsized]}
         assert _file_ids_of(more) == [*names, "D", "E"]
         assert _file_sizes_by_id([more, reply]) == sizes
-    for reply in ({}, {"files": None}):
+        # What names no file counts for nothing.
+        for files in ([*odd, *reply["files"]], [*reply["files"], *odd]):
+            assert _file_ids_of({"files": files}) == list(names)
+            assert _file_sizes_by_id([{"files": files}]) == sizes
+    assert _file_sizes_by_id([{"files": [{"id": "A", "size": "1"}]}]) == {}
+    for reply in ({}, {"files": None}, {"files": "nonsense"}):
         assert _file_ids_of(reply) == []
         assert _file_sizes_by_id([reply]) == {}
 
@@ -207,6 +227,10 @@ def test_files_cost_their_bytes_once_for_every_reply_listing_them():
             cost = _attached_bytes(replies, kept, SIZES, OVERHEAD)
             assert cost == sum(
                 "".join(names).count(name) * _file_bytes(SIZES[name]) for name in ids
+            )
+            # One whose size is not known costs what goes around it.
+            assert _attached_bytes(replies, kept, {}, OVERHEAD) == sum(
+                "".join(names).count(name) * OVERHEAD for name in ids
             )
 
 
@@ -259,6 +283,7 @@ def test_the_oldest_file_of_a_modality_goes_that_no_newer_reply_lists():
         for modalities in every:
             ours = [name for name in listed if MODALITY.get(name) in modalities]
             if not ours:
+                assert _without_oldest_file_in(replies, KEPT, modalities) == KEPT
                 continue
             dropped = _dropped(KEPT, _without_oldest_file_in(replies, KEPT, modalities))
 

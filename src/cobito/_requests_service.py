@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from slack_sdk.web.async_client import AsyncWebClient
 
+from cobito._fields_logic import NoTimestampError
 from cobito._replies_logic import OPENING_METADATA
 from cobito._requests_logic import QueuedRequest, opening_text, thread_of_answer
 
@@ -31,4 +32,7 @@ async def post_opening(client: AsyncWebClient, request: QueuedRequest) -> str:
         thread_ts=request.thread_ts,
         metadata=OPENING_METADATA,
     )
-    return thread_of_answer(request, response["ts"])
+    thread_ts = thread_of_answer(request, response.data)
+    if isinstance(thread_ts, NoTimestampError):
+        raise thread_ts
+    return thread_ts

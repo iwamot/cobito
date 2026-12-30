@@ -63,9 +63,9 @@ class DisplayNames:
     async def _look_up(self, client: AsyncWebClient, user_id: str) -> None:
         """Look one up, and remember what that tells."""
         try:
-            found = await client.users_info(user=user_id)
+            user = (await client.users_info(user=user_id)).get("user")
         except Exception as error:
             logger.debug("Failed to look up %s", user_id, exc_info=True)
             self._known = with_failure(self._known, user_id, error)
         else:
-            self._known = with_user(self._known, user_id, found["user"])
+            self._known = with_user(self._known, user_id, user)

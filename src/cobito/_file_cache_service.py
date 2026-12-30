@@ -45,11 +45,13 @@ class S3FileCache:
         """
         key = file_key(self._team_id, selection)
         try:
-            return await read_object(self._s3, bucket=self._bucket, key=key)
+            content = await read_object(self._s3, bucket=self._bucket, key=key)
         except Exception as error:
             if not is_not_kept(error):
                 logger.exception("Failed to read a kept file (key: %s)", key)
             return None
+        logger.debug("Read a kept file (key: %s)", key)
+        return content
 
     def put(self, selection: FileToFetch, content: bytes) -> None:
         """
@@ -74,6 +76,8 @@ class S3FileCache:
             )
         except Exception:
             logger.exception("Failed to keep a file (key: %s)", key)
+            return
+        logger.debug("Kept a file (key: %s)", key)
 
     async def _see_through(self) -> None:
         """Wait for the copies being kept."""
