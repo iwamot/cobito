@@ -58,6 +58,9 @@ from cobito._form_schema_logic import (
             },
             Form((FormField("b", "b", "text", required=False),)),
         ),
+        # MCP asks for approval alone this way.
+        ({"type": "object", "properties": {}}, Form(())),
+        ({"type": "object", "properties": {}, "required": []}, Form(())),
     ],
 )
 def test_parse_form(schema: object, expected: Form):
@@ -76,9 +79,15 @@ def test_parse_form(schema: object, expected: Form):
             {"properties": {"f": {"type": "string"}}},
             "the answer it asks for is not an object of fields",
         ),
-        ({"type": "object"}, "it asks for no fields"),
-        ({"type": "object", "properties": {}}, "it asks for no fields"),
-        ({"type": "object", "properties": None}, "it asks for no fields"),
+        ({"type": "object"}, "it does not say which fields it asks for"),
+        (
+            {"type": "object", "properties": None},
+            "it does not say which fields it asks for",
+        ),
+        (
+            {"type": "object", "properties": []},
+            "it does not say which fields it asks for",
+        ),
         (
             {
                 "type": "object",
