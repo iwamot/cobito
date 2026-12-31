@@ -62,6 +62,9 @@ def parse_form(schema: object) -> Form | ValueError:
     """
     Read a schema as a form that a Slack message can ask.
 
+    A schema whose `properties` are empty is a form without fields: it asks
+    for approval alone, as MCP has it.
+
     Args:
         schema (object): A flat JSON Schema object, such as an MCP
             elicitation's `requestedSchema`.
@@ -73,8 +76,8 @@ def parse_form(schema: object) -> Form | ValueError:
     if not isinstance(schema, Mapping) or schema.get("type") != "object":
         return ValueError("the answer it asks for is not an object of fields")
     properties = schema.get("properties")
-    if not isinstance(properties, Mapping) or not properties:
-        return ValueError("it asks for no fields")
+    if not isinstance(properties, Mapping):
+        return ValueError("it does not say which fields it asks for")
     required = schema.get("required") or []
     if not isinstance(required, list):
         return ValueError("its required fields are not a list")

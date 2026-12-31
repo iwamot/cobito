@@ -68,6 +68,9 @@ def _pressed(a: str, b: str, c: str) -> dict:
         (NUMBERS, None, ["A: required.", "C: required."]),
         # Nothing is required.
         (Form((field_of("text"),)), {"values": {}}, {}),
+        # A form without fields asks for approval alone.
+        (Form(()), {"values": {}}, {}),
+        (Form(()), None, {}),
         # In UTC, with no time zone given.
         (MOMENT, PICKED, {"f": "2026-12-13T21:00:00Z"}),
     ],

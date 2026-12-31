@@ -299,7 +299,7 @@ A receive waits up to 20 seconds, so a request is taken up as soon as it arrives
 
 ### Asking a form
 
-An agent can stop to ask for an answer in a given shape: an MCP server's elicitation asks with a JSON Schema object (`requestedSchema`), and so can an AG-UI interrupt (`responseSchema`). `parse_form` reads such a schema as a `Form`, or returns a `ValueError` saying why a message cannot ask it, such as a field with more than `MAX_FORM_CHOICES` (100) options or of a type with no input. A form that cannot be asked whole is not asked in part, so give the reason back to the agent instead.
+An agent can stop to ask for an answer in a given shape: an MCP server's elicitation asks with a JSON Schema object (`requestedSchema`), and so can an AG-UI interrupt (`responseSchema`). `parse_form` reads such a schema as a `Form`, or returns a `ValueError` saying why a message cannot ask it, such as a field with more than `MAX_FORM_CHOICES` (100) options or of a type with no input. A form that cannot be asked whole is not asked in part, so give the reason back to the agent instead. A schema whose `properties` are empty asks for approval alone, and reads as a `Form` without fields: only your buttons are shown, and `read_form` gives an empty answer.
 
 ```python
 from cobito import FormButton, build_form_blocks, parse_form
