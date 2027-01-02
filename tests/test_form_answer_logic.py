@@ -521,6 +521,9 @@ def test_describe_answer(answer: dict[str, FormValue], expected: str):
         (NUMBER, 3.0, "3"),
         (NUMBER, 2.5, "2.5"),
         (NUMBER, 10**400, "1" + "0" * 400),
+        pytest.param(
+            NUMBER, 10**5000, "(a number too long to write)", id="5001 digits"
+        ),
     ],
 )
 def test_shown_value(form_field: FormField, value: FormValue, expected: str):

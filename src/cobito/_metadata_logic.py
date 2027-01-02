@@ -15,7 +15,7 @@ import json
 METADATA_MAX_BYTES = 4000
 
 
-def metadata_bytes(metadata: dict) -> int:
+def metadata_bytes(metadata: dict) -> int | ValueError:
     """
     Measure message metadata the way Slack counts it against its limit.
 
@@ -25,7 +25,11 @@ def metadata_bytes(metadata: dict) -> int:
         metadata (dict): The `metadata` argument of chat.postMessage.
 
     Returns:
-        int: Its size in bytes.
+        int | ValueError: Its size in bytes; or, returned rather than raised,
+            that it is no JSON.
     """
-    encoded = json.dumps(metadata, separators=(",", ":"))
+    try:
+        encoded = json.dumps(metadata, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError):
+        return ValueError("Message metadata is JSON.")
     return len(encoded) + encoded.count("/")

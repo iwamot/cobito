@@ -21,6 +21,8 @@ FieldKind = Literal[
 ]
 # The most options a Slack select holds.
 MAX_FORM_CHOICES = 100
+# The least number that Python does not write out, as it has over 4300 digits.
+_TOO_LONG = 10**4300
 
 
 @dataclass(frozen=True)
@@ -83,9 +85,10 @@ def parse_form(schema: object) -> Form | ValueError:
         return ValueError("its required fields are not a list")
     fields: list[FormField] = []
     for name, spec in properties.items():
-        parsed = _parse_field(str(name), spec, required=name in required)
+        text = name if isinstance(name, str) else _written(name)
+        parsed = _parse_field(text, spec, required=name in required)
         if isinstance(parsed, str):
-            return ValueError(f"field {name!r}: {parsed}")
+            return ValueError(f"field {_written(name)}: {parsed}")
         fields.append(parsed)
     return Form(fields=tuple(fields))
 
@@ -127,7 +130,15 @@ def _parse_field(name: str, spec: object, *, required: bool) -> FormField | str:
         )
     if kind == "array":
         return _parse_array_field(spec, base)
-    return f"its type {kind!r} cannot be asked"
+    return f"its type {_written(kind)} cannot be asked"
+
+
+def _written(value: object) -> str:
+    """Write a value as Python does, or say that Python cannot."""
+    try:
+        return repr(value)
+    except (ValueError, RecursionError):
+        return "(too long to write)"
 
 
 def _parse_array_field(spec: Mapping, base: FormField) -> FormField | str:
@@ -272,10 +283,15 @@ def _checked_choices(choices: list[FormChoice]) -> tuple[FormChoice, ...] | str:
 
 
 def _number(value: object) -> float | None:
-    """Read a schema's number, which bool is not."""
+    """Read a schema's number, which bool is not, if it can be written out."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return value
+    return None if is_too_long(value) else value
+
+
+def is_too_long(number: float) -> bool:
+    """Whether a number has more digits than Python writes out."""
+    return isinstance(number, int) and abs(number) >= _TOO_LONG
 
 
 def _count(value: object) -> int | None:

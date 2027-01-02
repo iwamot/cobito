@@ -19,6 +19,8 @@ from cobito._form_schema_logic import (
     _string_choices,
     _titled_choices,
     _untitled_choices,
+    _written,
+    is_too_long,
     parse_form,
     unix_time,
 )
@@ -123,6 +125,10 @@ def test_parse_form(schema: object, expected: Form):
                 },
             },
             "field 'bad': it has no options",
+        ),
+        (
+            {"type": "object", "properties": {10**5000: {"type": 1}}},
+            "field (too long to write): its type 1 cannot be asked",
         ),
         # The first of them is told.
         (
@@ -275,6 +281,7 @@ def test_parse_field(name: str, spec: object, required: bool, expected: FormFiel
         ({"type": None}, "its type None cannot be asked"),
         ({"type": "object"}, "its type 'object' cannot be asked"),
         ({"type": ["string", "null"]}, "its type ['string', 'null'] cannot be asked"),
+        ({"type": 10**5000}, "its type (too long to write) cannot be asked"),
         ({"type": "string", "oneOf": ["a"]}, "an option has no string value"),
         ({"type": "array"}, "its items are not a schema"),
     ],
@@ -665,10 +672,48 @@ def test_checked_choices(
         (None, None),
         ([1], None),
         ({}, None),
+        # Nobody can be told of a limit that Python cannot write out.
+        pytest.param(10**4299, 10**4299, id="4300 digits"),
+        pytest.param(10**4300, None, id="4301 digits"),
+        pytest.param(-(10**5000), None, id="-5001 digits"),
     ],
 )
 def test_number(value: object, expected: float | None):
     assert _number(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("number", "expected"),
+    [
+        (0, False),
+        (-3, False),
+        (2.5, False),
+        (float("inf"), False),
+        (float("nan"), False),
+        # Python writes no more than 4300 digits.
+        pytest.param(10**4300 - 1, False, id="4300 digits"),
+        pytest.param(10**4300, True, id="4301 digits"),
+        pytest.param(1 - 10**4300, False, id="-4300 digits"),
+        pytest.param(-(10**4300), True, id="-4301 digits"),
+    ],
+)
+def test_is_too_long(number: float, expected: bool):
+    assert is_too_long(number) is expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, "None"),
+        ("it's", '"it\'s"'),
+        (["string", "null"], "['string', 'null']"),
+        (1, "1"),
+        pytest.param(10**5000, "(too long to write)", id="5001 digits"),
+        ([10**5000], "(too long to write)"),
+    ],
+)
+def test_written(value: object, expected: str):
+    assert _written(value) == expected
 
 
 @pytest.mark.parametrize(
