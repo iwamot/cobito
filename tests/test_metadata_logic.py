@@ -26,3 +26,22 @@ from cobito import metadata_bytes
 )
 def test_metadata_bytes(metadata: dict, expected: int):
     assert metadata_bytes(metadata) == expected
+
+
+CYCLE: dict = {}
+CYCLE["k"] = CYCLE
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"k": object()},
+        {"k": {1}},
+        {"k": b"a"},
+        {("a", "b"): 1},
+        {"k": 10**5000},
+        CYCLE,
+    ],
+)
+def test_metadata_bytes_of_no_json(metadata: dict):
+    assert str(metadata_bytes(metadata)) == "Message metadata is JSON."

@@ -494,6 +494,30 @@ def test_rule(form_field: FormField, expected: str):
         (2, 2, "Use 2 characters."),
         (0, 1, "Use 0 to 1 character."),
         (2, 3, "Use 2 to 3 characters."),
+        pytest.param(
+            0,
+            10**4300,
+            "Use 0 to (a number too long to write) characters.",
+            id="to 4301 digits",
+        ),
+        pytest.param(
+            10**4300,
+            None,
+            "Use at least (a number too long to write) characters.",
+            id="from 4301 digits",
+        ),
+        pytest.param(
+            None,
+            10**4300,
+            "Use up to (a number too long to write) characters.",
+            id="up to 4301 digits",
+        ),
+        pytest.param(
+            10**4300,
+            10**4300,
+            "Use (a number too long to write) characters.",
+            id="4301 digits",
+        ),
     ],
 )
 def test_range_text(low: int | None, high: int | None, expected: str):
@@ -527,6 +551,11 @@ def test_plural(count: int, expected: str):
         (1e-7, "1e-07"),
         (1e15, "1000000000000000"),
         (10**20, "100000000000000000000"),
+        # Python writes no more than 4300 digits.
+        pytest.param(10**4299, "1" + "0" * 4299, id="4300 digits"),
+        pytest.param(10**4300, "(a number too long to write)", id="4301 digits"),
+        pytest.param(-(10**5000), "(a number too long to write)", id="-5001 digits"),
+        (float("inf"), "inf"),
     ],
 )
 def test_number_text(value: float, expected: str):

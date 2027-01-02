@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Literal, Never
 
 from cobito._fields_logic import text_in
-from cobito._form_schema_logic import Form, FormField, unix_time
+from cobito._form_schema_logic import Form, FormField, is_too_long, unix_time
 
 # Slack's caps on the text of an input block's label and hint, an option's
 # label, and a plain-text input's length.
@@ -244,12 +244,14 @@ def rule(form_field: FormField) -> str:
 def _range_text(low: int | None, high: int | None, verb: str, noun: str) -> str:
     if low is not None and high is not None:
         if low == high:
-            return f"{verb} {low} {_plural(noun, low)}."
-        return f"{verb} {low} to {high} {_plural(noun, high)}."
+            return f"{verb} {number_text(low)} {_plural(noun, low)}."
+        return (
+            f"{verb} {number_text(low)} to {number_text(high)} {_plural(noun, high)}."
+        )
     if low is not None:
-        return f"{verb} at least {low} {_plural(noun, low)}."
+        return f"{verb} at least {number_text(low)} {_plural(noun, low)}."
     if high is not None:
-        return f"{verb} up to {high} {_plural(noun, high)}."
+        return f"{verb} up to {number_text(high)} {_plural(noun, high)}."
     return ""
 
 
@@ -259,6 +261,8 @@ def _plural(noun: str, count: int) -> str:
 
 def number_text(value: float) -> str:
     """Write a number as a person would, a whole one without a fraction."""
+    if is_too_long(value):
+        return "(a number too long to write)"
     return str(int(value)) if value.is_integer() else str(value)
 
 

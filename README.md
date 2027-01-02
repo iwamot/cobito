@@ -342,7 +342,7 @@ else:
 
 ### Keeping a paused run
 
-An app that keeps no state of its own can keep what a paused run needs to go on in the metadata of the message that asks its question. Slack keeps at most `METADATA_MAX_BYTES` (4,000) there, and posts a message whose metadata is over it without any; `metadata_bytes` measures metadata the way Slack counts it. What does not fit can go to an Amazon S3 bucket with `S3PausedRuns`, through an S3 client you make, and the metadata names the key it gives. `store` raises a `ValueError` for a run that is no JSON value, and `load` for an object that holds none. Nothing in cobito deletes a run: give the bucket a lifecycle rule on `PAUSED_RUN_KEY_PREFIX` (`paused-runs/`), which also clears the runs nobody answers.
+An app that keeps no state of its own can keep what a paused run needs to go on in the metadata of the message that asks its question. Slack keeps at most `METADATA_MAX_BYTES` (4,000) there, and posts a message whose metadata is over it without any; `metadata_bytes` measures metadata the way Slack counts it, and gives a `ValueError` for metadata that is no JSON. What does not fit can go to an Amazon S3 bucket with `S3PausedRuns`, through an S3 client you make, and the metadata names the key it gives. `store` raises a `ValueError` for a run that is no JSON value, and `load` for an object that holds none. Nothing in cobito deletes a run: give the bucket a lifecycle rule on `PAUSED_RUN_KEY_PREFIX` (`paused-runs/`), which also clears the runs nobody answers.
 
 ```python
 from cobito import METADATA_MAX_BYTES, S3PausedRuns, metadata_bytes
